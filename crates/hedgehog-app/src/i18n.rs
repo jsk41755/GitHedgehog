@@ -1,6 +1,6 @@
 use hedgehog_auth::AppBackendConfig;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// UI language supported by GitHedgehog (`English` and `한국어`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -14,6 +14,8 @@ pub enum AppLanguage {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct UserPreferences {
     language: Option<AppLanguage>,
+    #[serde(default)]
+    dark_mode: Option<bool>,
 }
 
 impl AppLanguage {
@@ -45,31 +47,29 @@ impl AppLanguage {
             }
         }
 
-        if let Some(saved) = Self::load_saved() {
+        if let Some(saved) = load_prefs_from(&prefs_path()).language {
             return saved;
         }
 
         Self::detect_system()
     }
 
-    fn prefs_path() -> PathBuf {
-        AppBackendConfig::data_dir().join("preferences.json")
-    }
-
-    fn load_saved() -> Option<Self> {
-        let raw = std::fs::read_to_string(Self::prefs_path()).ok()?;
-        let prefs: UserPreferences = serde_json::from_str(&raw).ok()?;
-        prefs.language
-    }
-
     pub fn save(self) {
-        let dir = AppBackendConfig::data_dir();
-        if std::fs::create_dir_all(&dir).is_ok() {
-            let prefs = UserPreferences { language: Some(self) };
-            if let Ok(json) = serde_json::to_string_pretty(&prefs) {
-                let _ = std::fs::write(Self::prefs_path(), json);
-            }
-        }
+        let path = prefs_path();
+        let mut prefs = load_prefs_from(&path);
+        prefs.language = Some(self);
+        save_prefs_to(&path, &prefs);
+    }
+
+    pub fn load_dark_mode() -> bool {
+        load_prefs_from(&prefs_path()).dark_mode.unwrap_or(false)
+    }
+
+    pub fn save_dark_mode(is_dark: bool) {
+        let path = prefs_path();
+        let mut prefs = load_prefs_from(&path);
+        prefs.dark_mode = Some(is_dark);
+        save_prefs_to(&path, &prefs);
     }
 
     fn detect_system() -> Self {
@@ -96,5 +96,59 @@ impl AppLanguage {
                 .to_ascii_lowercase();
             if loc.starts_with("ko") { Self::Ko } else { Self::En }
         }
+    }
+}
+
+fn prefs_path() -> PathBuf {
+    AppBackendConfig::data_dir().join("preferences.json")
+}
+
+fn load_prefs_from(path: &Path) -> UserPreferences {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return UserPreferences::default();
+    };
+    let clean = raw.trim_start_matches('\u{feff}').trim();
+    serde_json::from_str(clean).unwrap_or_default()
+}
+
+fn save_prefs_to(path: &Path, prefs: &UserPreferences) {
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        tracing::warn!("Failed to create preferences dir {}: {e}", parent.display());
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs)
+        && let Err(e) = std::fs::write(path, json)
+    {
+        tracing::warn!("Failed to save preferences {}: {e}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_language_and_theme_including_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_prefs_test_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("preferences.json");
+
+        let p1 = UserPreferences {
+            language: Some(AppLanguage::En),
+            dark_mode: Some(true),
+        };
+        save_prefs_to(&path, &p1);
+        let loaded = load_prefs_from(&path);
+        assert_eq!(loaded.language, Some(AppLanguage::En));
+        assert_eq!(loaded.dark_mode, Some(true));
+
+        // Ensure UTF-8 BOM files still deserialize cleanly
+        std::fs::write(&path, "\u{feff}{\"language\":\"en\",\"dark_mode\":false}").unwrap();
+        let loaded_bom = load_prefs_from(&path);
+        assert_eq!(loaded_bom.language, Some(AppLanguage::En));
+        assert_eq!(loaded_bom.dark_mode, Some(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -211,17 +211,64 @@ fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> 
                 .justify_end()
                 .gap_1()
                 .child(
-                    Button::new("login-lang-toggle")
-                        .ghost()
-                        .xsmall()
-                        .label(l.t("한국어", "English"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let next = match l {
-                                crate::i18n::AppLanguage::En => crate::i18n::AppLanguage::Ko,
-                                crate::i18n::AppLanguage::Ko => crate::i18n::AppLanguage::En,
-                            };
-                            this.set_language(next, cx);
-                        })),
+                    div()
+                        .id("login-lang-en")
+                        .px_2()
+                        .py(px(3.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if l == crate::i18n::AppLanguage::En {
+                            p.accent_blue
+                        } else {
+                            p.bg_surface
+                        })
+                        .border_1()
+                        .border_color(if l == crate::i18n::AppLanguage::En {
+                            p.accent_blue
+                        } else {
+                            p.border
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if l == crate::i18n::AppLanguage::En {
+                            rgb(0xFFFFFF).into()
+                        } else {
+                            p.text_secondary
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_language(crate::i18n::AppLanguage::En, cx);
+                        }))
+                        .child("English"),
+                )
+                .child(
+                    div()
+                        .id("login-lang-ko")
+                        .px_2()
+                        .py(px(3.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if l == crate::i18n::AppLanguage::Ko {
+                            p.accent_blue
+                        } else {
+                            p.bg_surface
+                        })
+                        .border_1()
+                        .border_color(if l == crate::i18n::AppLanguage::Ko {
+                            p.accent_blue
+                        } else {
+                            p.border
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if l == crate::i18n::AppLanguage::Ko {
+                            rgb(0xFFFFFF).into()
+                        } else {
+                            p.text_secondary
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_language(crate::i18n::AppLanguage::Ko, cx);
+                        }))
+                        .child("한국어"),
                 ),
         )
         .child(img(HEDGEHOG_LOGO_PNG).size(px(76.)).rounded(px(16.)))

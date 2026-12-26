@@ -7,10 +7,60 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use url::Url;
+
+struct ActiveOAuthServer {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+static ACTIVE_OAUTH_SERVER: OnceLock<AsyncMutex<Option<ActiveOAuthServer>>> = OnceLock::new();
+
+fn active_oauth_slot() -> &'static AsyncMutex<Option<ActiveOAuthServer>> {
+    ACTIVE_OAUTH_SERVER.get_or_init(|| AsyncMutex::new(None))
+}
+
+async fn stop_active_oauth_server() {
+    let prev = {
+        let mut guard = active_oauth_slot().lock().await;
+        guard.take()
+    };
+    if let Some(mut srv) = prev {
+        if let Some(tx) = srv.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(600), srv.handle).await;
+    }
+}
+
+async fn bind_oauth_listener() -> anyhow::Result<TcpListener> {
+    let primary = SocketAddr::from(([127, 0, 0, 1], OAUTH_LOOPBACK_PORT));
+    let mut last_err = None;
+    for attempt in 0..10 {
+        match TcpListener::bind(primary).await {
+            Ok(l) => return Ok(l),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 9 {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                }
+            }
+        }
+    }
+    let fallback = SocketAddr::from(([127, 0, 0, 1], 0));
+    TcpListener::bind(fallback).await.with_context(|| {
+        format!(
+            "Failed to start local OAuth callback listener (port {} error: {:?})",
+            OAUTH_LOOPBACK_PORT, last_err
+        )
+    })
+}
 
 /// Unified authenticated session powered solely by GitHub OAuth 2.0 (PKCE).
 /// Grants both Cloud Sync (Workspaces / Cloud Patches) and GitHub Private Repo (`repo`) access in one sign-in.
@@ -192,6 +242,11 @@ impl CloudClient {
             .await
     }
 
+    /// Cancels any active OAuth callback or post-login `/focus` loopback server so port 54329 is freed immediately.
+    pub async fn cancel_active_oauth() {
+        stop_active_oauth_server().await;
+    }
+
     /// Signs in via GitHub OAuth 2.0 PKCE using callback page styling synced with the desktop app's
     /// active theme, language, and mascot icon, while keeping a short-lived `/focus` endpoint alive.
     pub async fn sign_in_github_only_with_options(
@@ -202,12 +257,10 @@ impl CloudClient {
             return Err(anyhow!("Authentication service is not configured."));
         }
 
-        let listener = match TcpListener::bind(("127.0.0.1", OAUTH_LOOPBACK_PORT)).await {
-            Ok(l) => l,
-            Err(_) => TcpListener::bind("127.0.0.1:0")
-                .await
-                .context("Failed to start local OAuth callback listener")?,
-        };
+        // Release any previous OAuth callback or post-login `/focus` listener on port 54329 first.
+        stop_active_oauth_server().await;
+
+        let listener = bind_oauth_listener().await?;
         let port = listener.local_addr()?.port();
         let redirect_to = format!("http://127.0.0.1:{port}/callback");
 
@@ -225,23 +278,54 @@ impl CloudClient {
 
         open::that(auth_url.as_str()).context("Failed to open browser for GitHub sign-in")?;
 
-        let (auth_code, listener) = tokio::time::timeout(
-            std::time::Duration::from_secs(180),
-            wait_for_oauth_callback(listener, &ui),
-        )
-        .await
-        .map_err(|_| anyhow!("GitHub sign-in timed out (3 minutes)"))??;
+        let (code_tx, code_rx) = oneshot::channel::<anyhow::Result<String>>();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let ui_task = ui.clone();
 
-        // Keep the loopback listener briefly alive for 90s to serve `/focus` button clicks from the callback page
-        if let Some(focus_cb) = ui.on_focus {
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(90),
-                    serve_focus_requests(listener, focus_cb),
-                )
-                .await;
+        let handle = tokio::spawn(async move {
+            let outcome = tokio::select! {
+                _ = &mut shutdown_rx => {
+                    let _ = code_tx.send(Err(anyhow!("GitHub sign-in cancelled")));
+                    return;
+                }
+                res = tokio::time::timeout(
+                    std::time::Duration::from_secs(180),
+                    wait_for_oauth_callback(listener, &ui_task),
+                ) => res,
+            };
+
+            match outcome {
+                Ok(Ok((auth_code, listener))) => {
+                    let _ = code_tx.send(Ok(auth_code));
+                    // Keep `/focus` alive briefly for browser button clicks, but stop immediately on shutdown signal
+                    if let Some(focus_cb) = ui_task.on_focus {
+                        tokio::select! {
+                            _ = &mut shutdown_rx => {}
+                            _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(90),
+                                serve_focus_requests(listener, focus_cb),
+                            ) => {}
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    let _ = code_tx.send(Err(e));
+                }
+                Err(_) => {
+                    let _ = code_tx.send(Err(anyhow!("GitHub sign-in timed out (3 minutes)")));
+                }
+            }
+        });
+
+        {
+            let mut guard = active_oauth_slot().lock().await;
+            *guard = Some(ActiveOAuthServer {
+                shutdown_tx: Some(shutdown_tx),
+                handle,
             });
         }
+
+        let auth_code = code_rx.await.map_err(|_| anyhow!("GitHub sign-in cancelled"))??;
 
         let token_url = format!("{}/auth/v1/token?grant_type=pkce", self.config.supabase_url);
         let resp = self
@@ -981,4 +1065,37 @@ fn save_local_db(db: &LocalFallbackDb) -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir)?;
     std::fs::write(local_db_path(), serde_json::to_string_pretty(db)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rebinds_oauth_loopback_port_cleanly_after_cancel() {
+        stop_active_oauth_server().await;
+        let first = bind_oauth_listener().await.expect("first bind");
+        let port = first.local_addr().unwrap().port();
+        assert_eq!(port, OAUTH_LOOPBACK_PORT);
+
+        let (tx, mut rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut rx => {}
+                _ = first.accept() => {}
+            }
+        });
+        {
+            let mut guard = active_oauth_slot().lock().await;
+            *guard = Some(ActiveOAuthServer {
+                shutdown_tx: Some(tx),
+                handle,
+            });
+        }
+
+        // Stopping active server must immediately free port 54329 for instant re-login
+        stop_active_oauth_server().await;
+        let second = bind_oauth_listener().await.expect("second bind after cancel");
+        assert_eq!(second.local_addr().unwrap().port(), OAUTH_LOOPBACK_PORT);
+    }
 }

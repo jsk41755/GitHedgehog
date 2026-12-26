@@ -314,6 +314,7 @@ pub struct GitHedgehogApp {
     pub toast: Option<ToastMessage>,
     pub is_busy: bool,
     pub busy_label: String,
+    pub auth_attempt_id: u64,
 
     // Shared GPUI Kit Input / Textarea states (NO credential input fields!)
     pub search_input: Entity<InputState>,
@@ -505,6 +506,11 @@ impl GitHedgehogApp {
         })
         .detach();
 
+        let initial_dark = crate::i18n::AppLanguage::load_dark_mode();
+        if initial_dark {
+            Theme::change(ThemeMode::Dark, Some(window), cx);
+        }
+
         Self {
             runtime,
             backend_config,
@@ -516,7 +522,11 @@ impl GitHedgehogApp {
             cloud_patches: Vec::new(),
             launchpad_items: Vec::new(),
             launchpad_filter: None,
-            palette: HedgehogPalette::light(), // Crisp Light theme by default (1-click Dark toggle)
+            palette: if initial_dark {
+                HedgehogPalette::dark()
+            } else {
+                HedgehogPalette::light()
+            },
             language: crate::i18n::AppLanguage::load_or_detect(),
             active_main_tab: MainTab::Repository,
             sidebar_sections: SidebarSections::default(),
@@ -528,6 +538,7 @@ impl GitHedgehogApp {
             toast: None,
             is_busy: false,
             busy_label: String::new(),
+            auth_attempt_id: 0,
             search_input,
             commit_summary_input,
             commit_body_input,
@@ -576,13 +587,11 @@ impl GitHedgehogApp {
             self.palette = HedgehogPalette::dark();
             Theme::change(ThemeMode::Dark, Some(window), cx);
         }
+        crate::i18n::AppLanguage::save_dark_mode(self.palette.is_dark);
         cx.notify();
     }
 
     pub fn set_language(&mut self, lang: crate::i18n::AppLanguage, cx: &mut Context<Self>) {
-        if self.language == lang {
-            return;
-        }
         self.language = lang;
         lang.save();
         self.notify_toast(
@@ -1636,9 +1645,18 @@ impl GitHedgehogApp {
     // --- Unified GitHub OAuth Sign-In (App Auth + Cloud Sync + Private Repos) ---
 
     pub fn sign_in_with_github(&mut self, cx: &mut Context<Self>) {
+        self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
+        let attempt_id = self.auth_attempt_id;
         let cfg = self.backend_config.clone();
         self.is_busy = true;
-        self.busy_label = "Waiting for GitHub sign-in in browser...".into();
+        self.toast = None;
+        self.busy_label = self
+            .language
+            .t(
+                "Waiting for GitHub sign-in in browser...",
+                "브라우저에서 GitHub 로그인을 기다리는 중...",
+            )
+            .into();
         cx.notify();
 
         let rt = Arc::clone(&self.runtime);
@@ -1670,6 +1688,10 @@ impl GitHedgehogApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
+                // Ignore stale/superseded sign-in attempts cleanly
+                if app.auth_attempt_id != attempt_id {
+                    return;
+                }
                 app.is_busy = false;
                 app.busy_label.clear();
                 match res {
@@ -1701,7 +1723,7 @@ impl GitHedgehogApp {
                         );
                     }
                     Ok(Err(e)) => {
-                        app.notify_toast(ToastKind::Error, format!("GitHub sign-in failed: {e}"), cx)
+                        app.notify_toast(ToastKind::Error, format!("GitHub sign-in failed: {e:#}"), cx)
                     }
                     Err(e) => app.notify_toast(ToastKind::Error, format!("Auth task error: {e}"), cx),
                 }
@@ -1711,6 +1733,14 @@ impl GitHedgehogApp {
     }
 
     pub fn enter_offline_local_mode(&mut self, cx: &mut Context<Self>) {
+        self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
+        self.is_busy = false;
+        self.busy_label.clear();
+        let rt_cancel = Arc::clone(&self.runtime);
+        rt_cancel.spawn(async {
+            CloudClient::cancel_active_oauth().await;
+        });
+
         let session = AuthSession::offline_local();
         let cfg = self.backend_config.clone();
         let s_clone = session.clone();
@@ -1741,6 +1771,14 @@ impl GitHedgehogApp {
     }
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
+        self.is_busy = false;
+        self.busy_label.clear();
+        let rt_cancel = Arc::clone(&self.runtime);
+        rt_cancel.spawn(async {
+            CloudClient::cancel_active_oauth().await;
+        });
+
         CloudClient::new(self.backend_config.clone()).sign_out();
         self.auth_session = None;
         self.github_token = None;
@@ -1752,7 +1790,11 @@ impl GitHedgehogApp {
             r.repo_prs.clear();
         }
         self.modal = ModalKind::LoginGate;
-        self.notify_toast(ToastKind::Info, "Signed out", cx);
+        self.notify_toast(
+            ToastKind::Info,
+            self.language.t("Signed out", "로그아웃되었습니다"),
+            cx,
+        );
     }
 
     pub fn refresh_repo_github_prs(&mut self, cx: &mut Context<Self>) {

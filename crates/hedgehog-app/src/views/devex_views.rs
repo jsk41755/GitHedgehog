@@ -560,18 +560,8 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             .into()
         });
 
-    let btn_en = Button::new("set-lang-en").xsmall().label("English");
-    let btn_en = if l == crate::i18n::AppLanguage::En {
-        btn_en.primary()
-    } else {
-        btn_en.secondary()
-    };
-    let btn_ko = Button::new("set-lang-ko").xsmall().label("한국어");
-    let btn_ko = if l == crate::i18n::AppLanguage::Ko {
-        btn_ko.primary()
-    } else {
-        btn_ko.secondary()
-    };
+    let is_en = l == crate::i18n::AppLanguage::En;
+    let is_ko = l == crate::i18n::AppLanguage::Ko;
 
     v_flex()
         .id("settings-scroll")
@@ -701,12 +691,50 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         .child(
                             h_flex()
                                 .gap_1p5()
-                                .child(btn_en.on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_language(crate::i18n::AppLanguage::En, cx);
-                                })))
-                                .child(btn_ko.on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_language(crate::i18n::AppLanguage::Ko, cx);
-                                }))),
+                                .child(
+                                    div()
+                                        .id("set-lang-en")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(if is_en { p.accent_blue } else { p.bg_surface })
+                                        .border_1()
+                                        .border_color(if is_en { p.accent_blue } else { p.border })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_en {
+                                            rgb(0xFFFFFF).into()
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_language(crate::i18n::AppLanguage::En, cx);
+                                        }))
+                                        .child(if is_en { "✓ English" } else { "English" }),
+                                )
+                                .child(
+                                    div()
+                                        .id("set-lang-ko")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(if is_ko { p.accent_blue } else { p.bg_surface })
+                                        .border_1()
+                                        .border_color(if is_ko { p.accent_blue } else { p.border })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_ko {
+                                            rgb(0xFFFFFF).into()
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_language(crate::i18n::AppLanguage::Ko, cx);
+                                        }))
+                                        .child(if is_ko { "✓ 한국어" } else { "한국어" }),
+                                ),
                         ),
                 )
                 .child(
