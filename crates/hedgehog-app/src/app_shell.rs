@@ -701,17 +701,11 @@ impl GitHedgehogApp {
                     .child("GitHedgehog"),
             )
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(render_arc_spinner(20.0, 2.5, p.accent_blue, track_col, epoch))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_muted)
-                            .child(self.startup_status.clone()),
-                    ),
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_muted)
+                    .child(self.startup_status.clone()),
             )
             .child(render_splash_progress_bar(
                 188.0,
