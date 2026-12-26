@@ -635,20 +635,18 @@ pub fn render_settings_view(
                         .child(
                             h_flex()
                                 .gap_2()
-                                .child(
-                                    Button::new("set-gh-login")
-                                        .primary()
-                                        .xsmall()
-                                        .label(if is_github_signed_in {
-                                            l.t("Reconnect GitHub", "GitHub 다시 연결")
-                                        } else {
-                                            l.t("Sign in with GitHub", "GitHub 로그인")
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sign_in_with_github(cx);
-                                        })),
-                                )
-                                .when(session.is_some(), |row| {
+                                .when(!is_github_signed_in, |row| {
+                                    row.child(
+                                        Button::new("set-gh-login")
+                                            .primary()
+                                            .xsmall()
+                                            .label(l.t("Sign in with GitHub", "GitHub 로그인"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sign_in_with_github(cx);
+                                            })),
+                                    )
+                                })
+                                .when(is_github_signed_in, |row| {
                                     row.child(
                                         Button::new("set-signout")
                                             .danger()

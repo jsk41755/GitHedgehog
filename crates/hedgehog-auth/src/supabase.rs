@@ -81,6 +81,18 @@ pub struct CloudPatchRecord {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSessionMeta {
+    user_id: String,
+    github_username: String,
+    email: String,
+    display_name: String,
+    avatar_url: Option<String>,
+    expires_at: i64,
+    provider: String,
+    is_offline_local: bool,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LocalFallbackDb {
     workspaces: Vec<WorkspaceRecord>,
@@ -108,8 +120,7 @@ impl CloudClient {
     /// Restores a previously saved GitHub OAuth session from OS Keyring,
     /// refreshing expired cloud JWTs while preserving the stored GitHub `provider_token`.
     pub async fn restore_session(&self) -> Option<AuthSession> {
-        let raw = KeyringStore::get_secret(KeyringStore::KEY_AUTH_SESSION_JSON)?;
-        let mut session: AuthSession = serde_json::from_str(&raw).ok()?;
+        let mut session = self.load_persisted_session()?;
         if session.is_offline_local {
             return Some(session);
         }
@@ -123,8 +134,10 @@ impl CloudClient {
             .clone()
             .or_else(|| KeyringStore::get_secret(KeyringStore::KEY_GITHUB_TOKEN));
 
-        if session.is_expired() {
-            if let Ok(mut refreshed) = self.refresh_session(&session).await {
+        if session.access_token.is_empty() || session.is_expired() {
+            if !session.refresh_token.is_empty()
+                && let Ok(mut refreshed) = self.refresh_session(&session).await
+            {
                 if refreshed.github_provider_token.is_none() {
                     refreshed.github_provider_token = saved_gh_token;
                 }
@@ -137,6 +150,31 @@ impl CloudClient {
             session.github_provider_token = saved_gh_token;
         }
         Some(session)
+    }
+
+    fn load_persisted_session(&self) -> Option<AuthSession> {
+        if let Some(meta_raw) = KeyringStore::get_secret(KeyringStore::KEY_AUTH_META)
+            && let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&meta_raw)
+        {
+            return Some(AuthSession {
+                user_id: meta.user_id,
+                github_username: meta.github_username,
+                email: meta.email,
+                display_name: meta.display_name,
+                avatar_url: meta.avatar_url,
+                access_token: KeyringStore::get_secret(KeyringStore::KEY_ACCESS_TOKEN)
+                    .unwrap_or_default(),
+                refresh_token: KeyringStore::get_secret(KeyringStore::KEY_AUTH_REFRESH)
+                    .unwrap_or_default(),
+                github_provider_token: KeyringStore::get_secret(KeyringStore::KEY_GITHUB_TOKEN),
+                expires_at: meta.expires_at,
+                provider: meta.provider,
+                is_offline_local: meta.is_offline_local,
+            });
+        }
+        // Fallback for legacy single-entry sessions
+        let raw = KeyringStore::get_secret(KeyringStore::KEY_AUTH_SESSION_JSON)?;
+        serde_json::from_str(&raw).ok()
     }
 
     /// Signs in strictly via **GitHub OAuth 2.0 PKCE (S256)** with `repo read:user user:email` scopes.
@@ -204,7 +242,9 @@ impl CloudClient {
             ));
         }
 
-        self.persist_session(&session)?;
+        if let Err(err) = self.persist_session(&session) {
+            tracing::warn!("Failed to persist session to OS Keyring (continuing in memory): {err}");
+        }
         let _ = self.upsert_profile(&session).await;
         Ok(session)
     }
@@ -230,23 +270,40 @@ impl CloudClient {
     }
 
     pub fn persist_session(&self, session: &AuthSession) -> anyhow::Result<()> {
-        let raw = serde_json::to_string(session)?;
-        KeyringStore::set_secret(KeyringStore::KEY_AUTH_SESSION_JSON, &raw)?;
+        let meta = PersistedSessionMeta {
+            user_id: session.user_id.clone(),
+            github_username: session.github_username.clone(),
+            email: session.email.clone(),
+            display_name: session.display_name.clone(),
+            avatar_url: session.avatar_url.clone(),
+            expires_at: session.expires_at,
+            provider: session.provider.clone(),
+            is_offline_local: session.is_offline_local,
+        };
+        let meta_raw = serde_json::to_string(&meta)?;
+        KeyringStore::set_secret(KeyringStore::KEY_AUTH_META, &meta_raw)?;
+        if !session.access_token.is_empty() {
+            KeyringStore::set_secret(KeyringStore::KEY_ACCESS_TOKEN, &session.access_token)?;
+        }
         if !session.refresh_token.is_empty() {
-            let _ = KeyringStore::set_secret(KeyringStore::KEY_AUTH_REFRESH, &session.refresh_token);
+            KeyringStore::set_secret(KeyringStore::KEY_AUTH_REFRESH, &session.refresh_token)?;
         }
         if let Some(ref gh_tok) = session.github_provider_token
             && !gh_tok.is_empty()
         {
-            let _ = KeyringStore::set_secret(KeyringStore::KEY_GITHUB_TOKEN, gh_tok);
+            KeyringStore::set_secret(KeyringStore::KEY_GITHUB_TOKEN, gh_tok)?;
         }
         if !session.github_username.is_empty() {
             let _ = KeyringStore::set_secret(KeyringStore::KEY_GITHUB_USER, &session.github_username);
         }
+        // Clean up legacy monolithic entry if present
+        KeyringStore::delete_secret(KeyringStore::KEY_AUTH_SESSION_JSON);
         Ok(())
     }
 
     pub fn sign_out(&self) {
+        KeyringStore::delete_secret(KeyringStore::KEY_AUTH_META);
+        KeyringStore::delete_secret(KeyringStore::KEY_ACCESS_TOKEN);
         KeyringStore::delete_secret(KeyringStore::KEY_AUTH_SESSION_JSON);
         KeyringStore::delete_secret(KeyringStore::KEY_AUTH_REFRESH);
         KeyringStore::delete_secret(KeyringStore::KEY_GITHUB_TOKEN);
@@ -439,10 +496,22 @@ async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<String
             return Err(anyhow!("GitHub sign-in error: {err}"));
         }
 
-        let html = "<!doctype html><html><body style='background:#0A1222;color:#F8FAFC;font-family:-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'>\
-            <div style='background:#13223D;border:1px solid #2684FF;border-radius:14px;padding:36px 48px;text-align:center'>\
+        let Some(auth_code) = code else {
+            let html = "<!doctype html><html><body style='background:#0F1724;color:#F1F5F9;font-family:-apple-system,Segoe UI,sans-serif;text-align:center;padding:56px'>\
+                <h2>GitHedgehog Sign-In Incomplete</h2><p style='color:#94A3B8'>No authorization code was received. Please try signing in again from GitHedgehog.</p></body></html>";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            return Err(anyhow!("No authorization code returned"));
+        };
+
+        let html = "<!doctype html><html><body style='background:#0F1724;color:#F1F5F9;font-family:-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'>\
+            <div style='background:#13223D;border:1px solid #1D6FE8;border-radius:14px;padding:36px 48px;text-align:center'>\
             <h2 style='color:#FFFFFF;margin-top:0'>GitHedgehog Signed In</h2>\
-            <p style='color:#94A3B8'>GitHub sign-in succeeded.<br/>You can close this tab and return to GitHedgehog.</p>\
+            <p style='color:#CBD5E1'>GitHub sign-in succeeded.<br/>You can close this tab and return to GitHedgehog.</p>\
             </div></body></html>";
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
@@ -451,7 +520,7 @@ async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<String
         );
         let _ = socket.write_all(resp.as_bytes()).await;
 
-        return code.ok_or_else(|| anyhow!("No authorization code returned"));
+        return Ok(auth_code);
     }
 }
 

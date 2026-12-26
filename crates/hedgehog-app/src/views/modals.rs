@@ -190,6 +190,14 @@ pub fn render_modal_overlay(
 fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
+    let is_signing_in = app.is_busy;
+    let error_msg = app.toast.as_ref().and_then(|t| {
+        if t.kind == crate::state::ToastKind::Error {
+            Some(t.text.clone())
+        } else {
+            None
+        }
+    });
 
     v_flex()
         .w(px(440.))
@@ -237,6 +245,38 @@ fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> 
                     "GitHub 계정으로 로그인하면 Private 레포지토리 접근, PR/이슈 관리,\nWorkspaces 및 Cloud Patches 동기화가 한 번에 활성화됩니다.",
                 )),
         )
+        .when(is_signing_in, |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(p.bg_selected)
+                    .text_xs()
+                    .text_center()
+                    .text_color(p.accent_blue)
+                    .child(l.t(
+                        "Waiting for GitHub sign-in in your browser...",
+                        "브라우저에서 GitHub 로그인 완료를 기다리는 중입니다...",
+                    )),
+            )
+        })
+        .when_some(error_msg, |col, err| {
+            col.child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(p.diff_del_bg)
+                    .border_1()
+                    .border_color(p.accent_red)
+                    .text_xs()
+                    .text_color(p.accent_red)
+                    .child(err),
+            )
+        })
         .child(
             v_flex()
                 .w_full()
@@ -244,9 +284,15 @@ fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> 
                 .child(
                     Button::new("login-github-only")
                         .primary()
-                        .label(l.t("Continue with GitHub", "GitHub로 계속하기"))
+                        .label(if is_signing_in {
+                            l.t("Waiting for Browser...", "브라우저 로그인 대기 중...")
+                        } else {
+                            l.t("Continue with GitHub", "GitHub로 계속하기")
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.sign_in_with_github(cx);
+                            if !this.is_busy {
+                                this.sign_in_with_github(cx);
+                            }
                         })),
                 )
                 .when(app.backend_config.allow_offline_local, |col| {
