@@ -1,0 +1,1892 @@
+use crate::theme::HedgehogPalette;
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::*;
+use hedgehog_auth::{
+    AppBackendConfig, AuthSession, CloudClient, CloudPatchRecord, GitHubClient, GitHubRepo,
+    LaunchpadItem, ProviderKind, WorkspaceRecord, parse_github_owner_repo,
+};
+use hedgehog_core::merge::load_conflict_file;
+use hedgehog_core::rebase::{
+    execute_interactive_rebase, plan_interactive_rebase, rebase_abort, rebase_continue, rebase_skip,
+};
+use hedgehog_core::{
+    BlameLine, CommitNode, ConflictChoice, ConflictFile, FileDiff, GitEngine, GitFlow,
+    GitFlowConfig, GitRef, HookInfo, LfsFileInfo, PullMode, RebaseTodoItem, RemoteInfo,
+    RepoSummary, RepoWatcher, ResetMode, StashEntry, SubmoduleInfo, UndoActionKind, UndoManager,
+    WorkingTreeStatus, WorktreeInfo,
+};
+use hedgehog_terminal::TerminalSession;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const COMMIT_PAGE_SIZE: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainTab {
+    Repository,
+    Workspaces,
+    Launchpad,
+    CloudPatches,
+    Settings,
+}
+
+/// Primary Repository Workspace views
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceView {
+    /// History view: Top Commit Graph + Bottom Split Details & Diff
+    History,
+    /// File Status view: Left Staged/Unstaged + Right Live Diff/Editor + Bottom Commit Box
+    FileStatus,
+    /// 3-Way Merge Conflict Editor
+    MergeConflict,
+    /// Interactive Rebase Planner
+    InteractiveRebase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffViewMode {
+    Inline,
+    Split,
+    Editor,
+    Blame,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModalKind {
+    None,
+    LoginGate,
+    CloneRepo,
+    CreateBranch { from_ref: Option<String> },
+    MergeBranchPicker,
+    CreateTag { target_oid: String },
+    CreateStash,
+    CreatePullRequest,
+    GitFlowMenu,
+    AddWorktree,
+    CreateCloudPatch,
+    CreateWorkspace,
+    CommandPalette,
+    DropNonGitFolder(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastMessage {
+    pub kind: ToastKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SidebarSections {
+    pub branches: bool,
+    pub tags: bool,
+    pub remotes: bool,
+    pub stashes: bool,
+    pub worktrees: bool,
+    pub submodules: bool,
+    pub pull_requests: bool,
+    pub lfs_hooks: bool,
+}
+
+impl Default for SidebarSections {
+    fn default() -> Self {
+        Self {
+            branches: true,
+            tags: true,
+            remotes: true,
+            stashes: true,
+            worktrees: true,
+            submodules: false,
+            pull_requests: true,
+            lfs_hooks: false,
+        }
+    }
+}
+
+pub struct OpenRepoTab {
+    pub engine: GitEngine,
+    pub summary: RepoSummary,
+    pub refs: Vec<GitRef>,
+    pub remotes: Vec<RemoteInfo>,
+    pub commits: Vec<CommitNode>,
+    pub commit_limit: usize,
+    pub status: WorkingTreeStatus,
+    pub stashes: Vec<StashEntry>,
+    pub submodules: Vec<SubmoduleInfo>,
+    pub worktrees: Vec<WorktreeInfo>,
+    pub lfs_files: Vec<LfsFileInfo>,
+    pub hooks: Vec<HookInfo>,
+    pub repo_prs: Vec<LaunchpadItem>,
+    pub undo: UndoManager,
+    pub watcher: Option<RepoWatcher>,
+
+    // Workspace View & Selection State
+    pub workspace_view: WorkspaceView,
+    pub selected_commit_idx: Option<usize>,
+    pub selected_commit_file_idx: usize,
+    pub active_commit_diffs: Vec<FileDiff>,
+
+    pub diff_mode: DiffViewMode,
+    pub active_file_diff: Option<FileDiff>,
+    pub active_diff_staged: bool,
+    pub active_diff_untracked: bool,
+    pub active_blame: Vec<BlameLine>,
+
+    pub active_conflict: Option<ConflictFile>,
+    pub rebase_onto: String,
+    pub rebase_items: Vec<RebaseTodoItem>,
+
+    // Worktree-aware embedded terminals
+    pub terminals: Vec<TerminalSession>,
+    pub active_terminal_idx: usize,
+
+    // Commit options
+    pub amend_commit: bool,
+    pub sign_commit: bool,
+    pub scroll_handle: UniformListScrollHandle,
+}
+
+impl OpenRepoTab {
+    pub fn open(
+        path: PathBuf,
+        gh_user: Option<String>,
+        gh_token: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let mut engine = GitEngine::open(path)?;
+        engine.set_github_token(gh_user, gh_token);
+        let summary = engine.summary()?;
+        let refs = engine.list_refs().unwrap_or_default();
+        let remotes = engine.list_remotes().unwrap_or_default();
+        let commits = engine.load_commit_graph(COMMIT_PAGE_SIZE, 0, None).unwrap_or_default();
+        let status = engine.working_tree_status().unwrap_or_default();
+        let stashes = engine.list_stashes().unwrap_or_default();
+        let submodules = engine.list_submodules().unwrap_or_default();
+        let worktrees = engine.list_worktrees().unwrap_or_default();
+        let lfs_files = engine.list_lfs_files().unwrap_or_default();
+        let hooks = engine.list_hooks().unwrap_or_default();
+        let watcher = RepoWatcher::watch(&engine.repo_path).ok();
+        let sign_commit = summary.signing_enabled;
+
+        let default_term = TerminalSession::spawn("main", "main", engine.repo_path.clone()).ok();
+        let terminals = default_term.into_iter().collect();
+
+        let (selected_commit_idx, active_commit_diffs) = if let Some(first) = commits.first() {
+            let diffs = engine.commit_diff(&first.oid).unwrap_or_default();
+            (Some(0), diffs)
+        } else {
+            (None, Vec::new())
+        };
+
+        let workspace_view = if commits.is_empty() && status.total_changes() > 0 {
+            WorkspaceView::FileStatus
+        } else {
+            WorkspaceView::History
+        };
+
+        Ok(Self {
+            engine,
+            summary,
+            refs,
+            remotes,
+            commits,
+            commit_limit: COMMIT_PAGE_SIZE,
+            status,
+            stashes,
+            submodules,
+            worktrees,
+            lfs_files,
+            hooks,
+            repo_prs: Vec::new(),
+            undo: UndoManager::new(),
+            watcher,
+            workspace_view,
+            selected_commit_idx,
+            selected_commit_file_idx: 0,
+            active_commit_diffs,
+            diff_mode: DiffViewMode::Inline,
+            active_file_diff: None,
+            active_diff_staged: false,
+            active_diff_untracked: false,
+            active_blame: Vec::new(),
+            active_conflict: None,
+            rebase_onto: String::new(),
+            rebase_items: Vec::new(),
+            terminals,
+            active_terminal_idx: 0,
+            amend_commit: false,
+            sign_commit,
+            scroll_handle: UniformListScrollHandle::new(),
+        })
+    }
+
+    pub fn refresh(&mut self, search_query: Option<&str>) {
+        if let Ok(s) = self.engine.summary() {
+            self.summary = s;
+        }
+        if let Ok(r) = self.engine.list_refs() {
+            self.refs = r;
+        }
+        if let Ok(rm) = self.engine.list_remotes() {
+            self.remotes = rm;
+        }
+        if let Ok(c) = self.engine.load_commit_graph(self.commit_limit, 0, search_query) {
+            self.commits = c;
+        }
+        if let Ok(st) = self.engine.working_tree_status() {
+            self.status = st;
+        }
+        if let Ok(sh) = self.engine.list_stashes() {
+            self.stashes = sh;
+        }
+        if let Ok(sm) = self.engine.list_submodules() {
+            self.submodules = sm;
+        }
+        if let Ok(wt) = self.engine.list_worktrees() {
+            self.worktrees = wt;
+        }
+        if let Ok(lfs) = self.engine.list_lfs_files() {
+            self.lfs_files = lfs;
+        }
+        if let Ok(hk) = self.engine.list_hooks() {
+            self.hooks = hk;
+        }
+        if let Some(idx) = self.selected_commit_idx {
+            if idx >= self.commits.len() {
+                self.selected_commit_idx = if self.commits.is_empty() { None } else { Some(0) };
+            }
+            if let Some(i) = self.selected_commit_idx
+                && let Some(c) = self.commits.get(i)
+            {
+                self.active_commit_diffs = self.engine.commit_diff(&c.oid).unwrap_or_default();
+                if self.selected_commit_file_idx >= self.active_commit_diffs.len() {
+                    self.selected_commit_file_idx = 0;
+                }
+            }
+        }
+    }
+
+    pub fn github_owner_repo(&self) -> Option<(String, String)> {
+        self.remotes
+            .iter()
+            .find_map(|r| parse_github_owner_repo(&r.fetch_url))
+    }
+
+    pub fn selected_commit(&self) -> Option<&CommitNode> {
+        self.selected_commit_idx.and_then(|idx| self.commits.get(idx))
+    }
+}
+
+pub struct GitHedgehogApp {
+    pub runtime: Arc<tokio::runtime::Runtime>,
+    /// Loaded purely from in-code configuration (`supabase_config.rs` / build env) — never edited in Settings UI.
+    pub backend_config: AppBackendConfig,
+    pub auth_session: Option<AuthSession>,
+    pub github_token: Option<String>,
+    pub github_username: Option<String>,
+    pub github_repos: Vec<GitHubRepo>,
+    pub workspaces: Vec<WorkspaceRecord>,
+    pub cloud_patches: Vec<CloudPatchRecord>,
+    pub launchpad_items: Vec<LaunchpadItem>,
+    pub launchpad_filter: Option<ProviderKind>,
+
+    pub palette: HedgehogPalette,
+    pub language: crate::i18n::AppLanguage,
+    pub active_main_tab: MainTab,
+    pub sidebar_sections: SidebarSections,
+    pub open_repos: Vec<OpenRepoTab>,
+    pub active_repo_idx: usize,
+    pub show_terminal: bool,
+    pub modal: ModalKind,
+    pub toast: Option<ToastMessage>,
+    pub is_busy: bool,
+    pub busy_label: String,
+
+    // Shared GPUI Kit Input / Textarea states (NO credential input fields!)
+    pub search_input: Entity<InputState>,
+    pub commit_summary_input: Entity<InputState>,
+    pub commit_body_input: Entity<TextareaState>,
+    pub editor_textarea: Entity<TextareaState>,
+    pub terminal_input: Entity<InputState>,
+    pub modal_primary_input: Entity<InputState>,
+    pub modal_secondary_input: Entity<InputState>,
+    pub command_palette_input: Entity<InputState>,
+
+    pub _subscriptions: Vec<Subscription>,
+}
+
+impl GitHedgehogApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+                .expect("Failed to create Tokio runtime"),
+        );
+
+        let backend_config = AppBackendConfig::load_from_code();
+        let github_token: Option<String> = None;
+        let github_username: Option<String> = None;
+
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search commits, SHA, author..."));
+        let commit_summary_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Commit message summary..."));
+        let commit_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Extended commit description (optional)...")
+                .rows(2)
+        });
+        let editor_textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Select a file to edit...")
+                .rows(22)
+        });
+        let terminal_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Enter git or shell command and press Enter...")
+        });
+        let modal_primary_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Enter value..."));
+        let modal_secondary_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional details..."));
+        let command_palette_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Type command (fetch, pull, push, branch, stash, terminal, theme)...")
+        });
+
+        let mut subscriptions = Vec::new();
+
+        subscriptions.push(cx.subscribe_in(
+            &terminal_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let cmd = state.read(cx).value().to_string();
+                    if !cmd.trim().is_empty() {
+                        this.send_terminal_command(&cmd, cx);
+                        state.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Change) {
+                    this.refresh_active_repo(cx);
+                }
+            },
+        ));
+
+        let mut open_repos = Vec::new();
+        if let Ok(cwd) = std::env::current_dir()
+            && let Ok(tab) = OpenRepoTab::open(cwd, github_username.clone(), github_token.clone())
+        {
+            open_repos.push(tab);
+        }
+
+        // Low-frequency background watcher + terminal poll (350ms)
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(350)).await;
+                let keep_going = this.update(cx, |app, cx| {
+                    let mut dirty = app.show_terminal;
+                    if let Some(repo) = app.open_repos.get_mut(app.active_repo_idx)
+                        && repo.watcher.as_ref().is_some_and(|w| w.poll_changed())
+                    {
+                        let q = app.search_input.read(cx).value().to_string();
+                        repo.refresh(if q.trim().is_empty() { None } else { Some(&q) });
+                        dirty = true;
+                    }
+                    if dirty {
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Restore persisted unified GitHub OAuth session from OS Keyring
+        let rt_boot = Arc::clone(&runtime);
+        let cfg_boot = backend_config.clone();
+        cx.spawn(async move |this, cx| {
+            let restored = rt_boot
+                .spawn(async move {
+                    let cloud = CloudClient::new(cfg_boot);
+                    let session = cloud.restore_session().await;
+                    let (ws, patches, gh_repos) = if let Some(ref s) = session {
+                        let w = cloud.list_workspaces(s).await.unwrap_or_default();
+                        let p = cloud.list_cloud_patches(s).await.unwrap_or_default();
+                        let repos = if let Some(ref tok) = s.github_provider_token {
+                            GitHubClient::new().list_repositories(tok).await.unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        (w, p, repos)
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new())
+                    };
+                    (session, ws, patches, gh_repos)
+                })
+                .await
+                .ok();
+
+            if let Some((session, ws, patches, gh_repos)) = restored {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(s) = session {
+                        let gh_tok = s.github_provider_token.clone();
+                        let gh_user = if s.github_username.is_empty() {
+                            None
+                        } else {
+                            Some(s.github_username.clone())
+                        };
+                        app.github_token = gh_tok.clone();
+                        app.github_username = gh_user.clone();
+                        for r in &mut app.open_repos {
+                            r.engine.set_github_token(gh_user.clone(), gh_tok.clone());
+                        }
+                        app.auth_session = Some(s);
+                        app.workspaces = ws;
+                        app.cloud_patches = patches;
+                        app.github_repos = gh_repos;
+                        if app.modal == ModalKind::LoginGate {
+                            app.modal = ModalKind::None;
+                        }
+                        app.refresh_repo_github_prs(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        Self {
+            runtime,
+            backend_config,
+            auth_session: None,
+            github_token,
+            github_username,
+            github_repos: Vec::new(),
+            workspaces: Vec::new(),
+            cloud_patches: Vec::new(),
+            launchpad_items: Vec::new(),
+            launchpad_filter: None,
+            palette: HedgehogPalette::light(), // Crisp Light theme by default (1-click Dark toggle)
+            language: crate::i18n::AppLanguage::load_or_detect(),
+            active_main_tab: MainTab::Repository,
+            sidebar_sections: SidebarSections::default(),
+            open_repos,
+            active_repo_idx: 0,
+            show_terminal: false,
+            modal: ModalKind::LoginGate,
+            toast: None,
+            is_busy: false,
+            busy_label: String::new(),
+            search_input,
+            commit_summary_input,
+            commit_body_input,
+            editor_textarea,
+            terminal_input,
+            modal_primary_input,
+            modal_secondary_input,
+            command_palette_input,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn active_repo(&self) -> Option<&OpenRepoTab> {
+        self.open_repos.get(self.active_repo_idx)
+    }
+
+    pub fn active_repo_mut(&mut self) -> Option<&mut OpenRepoTab> {
+        self.open_repos.get_mut(self.active_repo_idx)
+    }
+
+    pub fn notify_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some(ToastMessage {
+            kind,
+            text: msg.into(),
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_dark {
+            self.palette = HedgehogPalette::light();
+            Theme::change(ThemeMode::Light, Some(window), cx);
+        } else {
+            self.palette = HedgehogPalette::dark();
+            Theme::change(ThemeMode::Dark, Some(window), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, lang: crate::i18n::AppLanguage, cx: &mut Context<Self>) {
+        if self.language == lang {
+            return;
+        }
+        self.language = lang;
+        lang.save();
+        self.notify_toast(
+            ToastKind::Info,
+            lang.t(
+                "Language switched to English",
+                "언어가 한국어로 변경되었습니다",
+            ),
+            cx,
+        );
+    }
+
+    // --- Repository Opening / Cloning / Refreshing ---
+
+    pub fn open_repo_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(idx) = self.open_repos.iter().position(|r| r.engine.repo_path == path) {
+            self.active_repo_idx = idx;
+            self.active_main_tab = MainTab::Repository;
+            cx.notify();
+            return;
+        }
+        match OpenRepoTab::open(path, self.github_username.clone(), self.github_token.clone()) {
+            Ok(tab) => {
+                let name = tab.summary.name.clone();
+                self.open_repos.push(tab);
+                self.active_repo_idx = self.open_repos.len() - 1;
+                self.active_main_tab = MainTab::Repository;
+                self.refresh_repo_github_prs(cx);
+                self.notify_toast(ToastKind::Success, format!("Opened repository: {name}"), cx);
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Cannot open repo: {e}"), cx),
+        }
+    }
+
+    pub fn open_repo_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open Git Repository".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(folder) = paths.pop()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_repo_path(folder, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn init_repo_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Initialize New Git Repository".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(folder) = paths.pop()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.init_and_open_path(folder, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn init_and_open_path(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.modal = ModalKind::None;
+        match GitEngine::init_repo(&folder, "main") {
+            Ok(_) => self.open_repo_path(folder, cx),
+            Err(e) => self.notify_toast(ToastKind::Error, format!("git init failed: {e}"), cx),
+        }
+    }
+
+    /// Handles OS file/folder Drag & Drop onto the GitHedgehog window.
+    /// - Single or multiple Git repositories (or files inside them) open immediately in tabs.
+    /// - A non-Git project folder offers one-click `git init` and open.
+    pub fn handle_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+
+        let mut opened_count = 0usize;
+        let mut first_non_git_dir: Option<PathBuf> = None;
+        let mut seen_roots: Vec<PathBuf> = Vec::new();
+
+        for raw in paths {
+            let candidate = if raw.is_file() {
+                raw.parent().map(PathBuf::from)
+            } else if raw.is_dir() {
+                Some(raw.clone())
+            } else {
+                None
+            };
+            let Some(dir) = candidate else { continue };
+
+            match GitEngine::open(&dir) {
+                Ok(engine) => {
+                    let root = engine.repo_path;
+                    if !seen_roots.contains(&root) {
+                        seen_roots.push(root.clone());
+                        self.open_repo_path(root, cx);
+                        opened_count += 1;
+                    }
+                }
+                Err(_) => {
+                    if first_non_git_dir.is_none() {
+                        first_non_git_dir = Some(dir);
+                    }
+                }
+            }
+        }
+
+        if opened_count > 1 {
+            self.notify_toast(
+                ToastKind::Success,
+                format!("Opened {opened_count} repositories via Drag & Drop"),
+                cx,
+            );
+        } else if opened_count == 0
+            && let Some(dir) = first_non_git_dir
+        {
+            self.modal = ModalKind::DropNonGitFolder(dir);
+            cx.notify();
+        }
+    }
+
+    pub fn clone_repository(&mut self, url: String, cx: &mut Context<Self>) {
+        let url = url.trim().to_string();
+        if url.is_empty() {
+            self.notify_toast(ToastKind::Error, "Repository URL is required", cx);
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose Destination Folder for Clone".into()),
+        });
+
+        let token = self.github_token.clone();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(parent) = paths.pop() else {
+                return;
+            };
+
+            let repo_name = url
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("cloned-repo")
+                .trim_end_matches(".git")
+                .to_string();
+            let dest = parent.join(&repo_name);
+
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = true;
+                app.busy_label = format!("Cloning {repo_name}...");
+                app.modal = ModalKind::None;
+                cx.notify();
+            });
+
+            let dest_c = dest.clone();
+            let res = rt
+                .spawn_blocking(move || GitEngine::clone_repo(&url, &dest_c, token.as_deref()))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                match res {
+                    Ok(Ok(_)) => app.open_repo_path(dest, cx),
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Clone failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_active_repo(&mut self, cx: &mut Context<Self>) {
+        let q = self.search_input.read(cx).value().to_string();
+        let filter = if q.trim().is_empty() { None } else { Some(q.as_str()) };
+        if let Some(repo) = self.open_repos.get_mut(self.active_repo_idx) {
+            repo.refresh(filter);
+        }
+        cx.notify();
+    }
+
+    pub fn load_more_commits(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.open_repos.get_mut(self.active_repo_idx) {
+            repo.commit_limit += COMMIT_PAGE_SIZE;
+        }
+        self.refresh_active_repo(cx);
+    }
+
+    // --- Staging, Diff, Blame, Built-in File Editor ---
+
+    pub fn open_working_file_diff(
+        &mut self,
+        path: String,
+        staged: bool,
+        untracked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.open_repos.get_mut(self.active_repo_idx) else {
+            return;
+        };
+        match repo.engine.file_diff(&path, staged, untracked) {
+            Ok(diff) => {
+                let raw_file = repo.engine.read_working_file(&path).unwrap_or_default();
+                let blame = if !untracked {
+                    repo.engine.blame_file(&path).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                repo.active_file_diff = Some(diff);
+                repo.active_diff_staged = staged;
+                repo.active_diff_untracked = untracked;
+                repo.active_blame = blame;
+                repo.workspace_view = WorkspaceView::FileStatus;
+                self.editor_textarea
+                    .update(cx, |s, cx| s.set_value(raw_file, window, cx));
+                cx.notify();
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Diff error: {e}"), cx),
+        }
+    }
+
+    pub fn save_editor_file(&mut self, cx: &mut Context<Self>) {
+        let content = self.editor_textarea.read(cx).value().to_string();
+        let path = self
+            .active_repo()
+            .and_then(|r| r.active_file_diff.as_ref().map(|d| d.path.clone()));
+        let Some(path) = path else { return; };
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.write_working_file(&path, &content) {
+                Ok(_) => {
+                    let staged = repo.active_diff_staged;
+                    let untracked = repo.active_diff_untracked;
+                    if let Ok(d) = repo.engine.file_diff(&path, staged, untracked) {
+                        repo.active_file_diff = Some(d);
+                    }
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, format!("Saved {path}"), cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Save failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn stage_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.stage_file(path) {
+                Ok(_) => self.refresh_active_repo(cx),
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Stage failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn unstage_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.unstage_file(path) {
+                Ok(_) => self.refresh_active_repo(cx),
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Unstage failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn stage_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.stage_all() {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Info, "Staged all changes", cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Stage all failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.unstage_all() {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Info, "Unstaged all changes", cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Unstage all failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn discard_file(&mut self, path: &str, is_untracked: bool, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            if !is_untracked
+                && let Ok(patch) = repo.engine.run_git(&["diff", "--no-color", "--", path])
+            {
+                repo.undo.push(
+                    format!("Discard {path}"),
+                    UndoActionKind::DiscardPatch {
+                        file_path: path.to_string(),
+                        patch,
+                    },
+                );
+            }
+            match repo.engine.discard_file(path, is_untracked) {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Info, format!("Discarded {path} (Undo available)"), cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Discard failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn stage_or_unstage_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else { return; };
+        let Some(diff) = repo.active_file_diff.clone() else { return; };
+        let staged = repo.active_diff_staged;
+        let res = if staged {
+            repo.engine.unstage_hunk(&diff, hunk_idx)
+        } else {
+            repo.engine.stage_hunk(&diff, hunk_idx)
+        };
+        match res {
+            Ok(_) => {
+                if let Ok(updated) = repo.engine.file_diff(&diff.path, staged, false) {
+                    repo.active_file_diff = Some(updated);
+                }
+                self.refresh_active_repo(cx);
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Hunk action failed: {e}"), cx),
+        }
+    }
+
+    pub fn discard_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else { return; };
+        let Some(diff) = repo.active_file_diff.clone() else { return; };
+        match repo.engine.discard_hunk(&diff, hunk_idx) {
+            Ok(_) => {
+                if let Ok(updated) = repo.engine.file_diff(&diff.path, false, false) {
+                    repo.active_file_diff = Some(updated);
+                }
+                self.refresh_active_repo(cx);
+                self.notify_toast(ToastKind::Info, format!("Discarded hunk #{}", hunk_idx + 1), cx);
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Discard hunk failed: {e}"), cx),
+        }
+    }
+
+    pub fn stage_or_unstage_line(&mut self, hunk_idx: usize, line_idx: usize, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else { return; };
+        let Some(diff) = repo.active_file_diff.clone() else { return; };
+        let staged = repo.active_diff_staged;
+        let res = if staged {
+            repo.engine.unstage_lines(&diff, hunk_idx, &[line_idx])
+        } else {
+            repo.engine.stage_lines(&diff, hunk_idx, &[line_idx])
+        };
+        match res {
+            Ok(_) => {
+                if let Ok(updated) = repo.engine.file_diff(&diff.path, staged, false) {
+                    repo.active_file_diff = Some(updated);
+                }
+                self.refresh_active_repo(cx);
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Line action failed: {e}"), cx),
+        }
+    }
+
+    // --- Commit & Undo/Redo ---
+
+    pub fn commit_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let summary = self.commit_summary_input.read(cx).value().trim().to_string();
+        if summary.is_empty() {
+            self.notify_toast(ToastKind::Error, "Please enter a commit message", cx);
+            return;
+        }
+        let body = self.commit_body_input.read(cx).value().trim().to_string();
+        let full_msg = if body.is_empty() {
+            summary.clone()
+        } else {
+            format!("{summary}\n\n{body}")
+        };
+
+        let Some(repo) = self.active_repo_mut() else { return; };
+        let prev_oid = repo.summary.head_oid.clone().unwrap_or_default();
+        let amend = repo.amend_commit;
+        let sign = repo.sign_commit;
+
+        match repo.engine.commit(&full_msg, amend, sign) {
+            Ok(_) => {
+                let new_oid = repo
+                    .engine
+                    .run_git(&["rev-parse", "HEAD"])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !prev_oid.is_empty() && !amend {
+                    repo.undo.push(
+                        format!("Commit '{summary}'"),
+                        UndoActionKind::Commit {
+                            prev_oid,
+                            commit_oid: new_oid,
+                            message: full_msg,
+                        },
+                    );
+                }
+                repo.amend_commit = false;
+                repo.active_file_diff = None;
+                self.commit_summary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                self.commit_body_input.update(cx, |s, cx| s.set_value("", window, cx));
+                self.refresh_active_repo(cx);
+                self.notify_toast(ToastKind::Success, format!("Committed: {summary}"), cx);
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Commit failed: {e}"), cx),
+        }
+    }
+
+    pub fn undo_last(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else { return; };
+        match repo.undo.undo(&repo.engine) {
+            Ok(msg) => {
+                self.refresh_active_repo(cx);
+                self.notify_toast(ToastKind::Success, msg, cx);
+            }
+            Err(e) => self.notify_toast(ToastKind::Info, e.to_string(), cx),
+        }
+    }
+
+    pub fn redo_last(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else { return; };
+        match repo.undo.redo(&repo.engine) {
+            Ok(msg) => {
+                self.refresh_active_repo(cx);
+                self.notify_toast(ToastKind::Success, msg, cx);
+            }
+            Err(e) => self.notify_toast(ToastKind::Info, e.to_string(), cx),
+        }
+    }
+
+    // --- Branches, Merge, Rebase, Cherry-pick, Revert, Reset, Tags ---
+
+    pub fn checkout_ref(&mut self, target: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else { return; };
+        let from_ref = repo
+            .summary
+            .head_branch
+            .clone()
+            .or_else(|| repo.summary.head_oid.clone())
+            .unwrap_or_else(|| "HEAD".into());
+        match repo.engine.checkout(target) {
+            Ok(_) => {
+                repo.undo.push(
+                    format!("Checkout {target}"),
+                    UndoActionKind::Checkout {
+                        from_ref,
+                        to_ref: target.to_string(),
+                    },
+                );
+                self.refresh_active_repo(cx);
+                self.notify_toast(ToastKind::Success, format!("Checked out {target}"), cx);
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Checkout failed: {e}"), cx),
+        }
+    }
+
+    pub fn create_branch(&mut self, name: &str, from_ref: Option<&str>, cx: &mut Context<Self>) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.create_branch(name, from_ref, true) {
+                Ok(_) => {
+                    self.modal = ModalKind::None;
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, format!("Created & checked out '{name}'"), cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Branch failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn delete_branch(&mut self, name: &str, oid: &str, force: bool, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.delete_branch(name, force) {
+                Ok(_) => {
+                    repo.undo.push(
+                        format!("Delete branch '{name}'"),
+                        UndoActionKind::DeleteBranch {
+                            branch_name: name.to_string(),
+                            branch_oid: oid.to_string(),
+                        },
+                    );
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Info, format!("Deleted branch '{name}' (Undo available)"), cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Delete branch failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn merge_branch(&mut self, branch: &str, cx: &mut Context<Self>) {
+        self.modal = ModalKind::None;
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.merge(branch, false) {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, format!("Merged '{branch}'"), cx);
+                }
+                Err(e) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Error, format!("Merge conflict or error ({branch}): {e}"), cx);
+                }
+            }
+        }
+    }
+
+    pub fn cherry_pick_commit(&mut self, oid: &str, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.cherry_pick(oid) {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, format!("Cherry-picked {}", &oid[..7.min(oid.len())]), cx);
+                }
+                Err(e) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Error, format!("Cherry-pick failed: {e}"), cx);
+                }
+            }
+        }
+    }
+
+    pub fn revert_commit(&mut self, oid: &str, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.revert_commit(oid) {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, format!("Reverted {}", &oid[..7.min(oid.len())]), cx);
+                }
+                Err(e) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Error, format!("Revert failed: {e}"), cx);
+                }
+            }
+        }
+    }
+
+    pub fn reset_to_commit(&mut self, oid: &str, mode: ResetMode, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            let prev_oid = repo.summary.head_oid.clone().unwrap_or_default();
+            match repo.engine.reset(oid, mode) {
+                Ok(_) => {
+                    if !prev_oid.is_empty() {
+                        repo.undo.push(
+                            format!("Reset ({:?}) to {}", mode, &oid[..7.min(oid.len())]),
+                            UndoActionKind::Reset {
+                                prev_oid,
+                                target_oid: oid.to_string(),
+                            },
+                        );
+                    }
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, format!("Reset ({:?}) completed", mode), cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Reset failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn create_tag(&mut self, name: &str, oid: &str, msg: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.create_tag(name, oid, msg) {
+                Ok(_) => {
+                    self.modal = ModalKind::None;
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, format!("Created tag '{name}'"), cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Tag failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn delete_tag(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.delete_tag(name) {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Info, format!("Deleted tag '{name}'"), cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Delete tag failed: {e}"), cx),
+            }
+        }
+    }
+
+    // --- Network: Fetch / Pull / Push ---
+
+    pub fn fetch_all(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else { return; };
+        let engine = repo.engine.clone();
+        self.is_busy = true;
+        self.busy_label = "Fetching all remotes...".into();
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.fetch_all()).await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_active_repo(cx);
+                        app.notify_toast(ToastKind::Success, "Fetched all remotes", cx);
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Fetch failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Fetch task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn pull_current(&mut self, mode: PullMode, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else { return; };
+        let engine = repo.engine.clone();
+        self.is_busy = true;
+        self.busy_label = format!("Pulling ({mode:?})...");
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.pull(mode)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.refresh_active_repo(cx);
+                match res {
+                    Ok(Ok(_)) => app.notify_toast(ToastKind::Success, "Pull completed", cx),
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Pull failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Pull task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn push_current(&mut self, force_with_lease: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else { return; };
+        let engine = repo.engine.clone();
+        let branch = repo.summary.head_branch.clone();
+        let remote = repo
+            .remotes
+            .first()
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "origin".into());
+
+        self.is_busy = true;
+        self.busy_label = format!("Pushing to {remote}...");
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.push(force_with_lease, true, &remote, branch.as_deref()))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.refresh_active_repo(cx);
+                match res {
+                    Ok(Ok(_)) => app.notify_toast(ToastKind::Success, "Push succeeded", cx),
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Push failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Push task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    // --- 3-Way Merge Conflict Editor ---
+
+    pub fn open_merge_conflict(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else { return; };
+        match load_conflict_file(&repo.engine.repo_path, path) {
+            Ok(cf) => {
+                repo.active_conflict = Some(cf);
+                repo.workspace_view = WorkspaceView::MergeConflict;
+                cx.notify();
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Cannot open conflict file: {e}"), cx),
+        }
+    }
+
+    pub fn set_conflict_choice(&mut self, hunk_id: usize, choice: ConflictChoice, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut()
+            && let Some(cf) = repo.active_conflict.as_mut()
+        {
+            cf.set_choice(hunk_id, choice, None);
+        }
+        cx.notify();
+    }
+
+    pub fn resolve_all_conflicts(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut()
+            && let Some(cf) = repo.active_conflict.as_mut()
+        {
+            let total = cf.total_conflicts();
+            for id in 0..total {
+                cf.set_choice(id, choice, None);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn save_and_mark_resolved(&mut self, cx: &mut Context<Self>) {
+        let Some((unresolved, path, repo_root, cf)) = self.active_repo().and_then(|repo| {
+            repo.active_conflict.as_ref().map(|cf| {
+                (
+                    cf.unresolved_count(),
+                    cf.path.clone(),
+                    repo.engine.repo_path.clone(),
+                    cf.clone(),
+                )
+            })
+        }) else {
+            return;
+        };
+        if unresolved > 0 {
+            self.notify_toast(ToastKind::Error, format!("{unresolved} conflict(s) still unresolved"), cx);
+            return;
+        }
+        if let Err(e) = cf.save_to_disk(&repo_root) {
+            self.notify_toast(ToastKind::Error, format!("Failed saving resolved file: {e}"), cx);
+            return;
+        }
+        let stage_res = self.active_repo_mut().map(|repo| {
+            let res = repo.engine.stage_file(&path);
+            if res.is_ok() {
+                repo.active_conflict = None;
+                repo.workspace_view = WorkspaceView::FileStatus;
+            }
+            res
+        });
+        match stage_res {
+            Some(Ok(_)) => {
+                self.refresh_active_repo(cx);
+                self.notify_toast(ToastKind::Success, format!("Marked '{path}' resolved & staged"), cx);
+            }
+            Some(Err(e)) => self.notify_toast(ToastKind::Error, format!("git add failed: {e}"), cx),
+            None => {}
+        }
+    }
+
+    // --- Interactive Rebase ---
+
+    pub fn open_interactive_rebase(&mut self, onto_oid: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else { return; };
+        match plan_interactive_rebase(&repo.engine, onto_oid) {
+            Ok(items) if !items.is_empty() => {
+                repo.rebase_onto = onto_oid.to_string();
+                repo.rebase_items = items;
+                repo.workspace_view = WorkspaceView::InteractiveRebase;
+                cx.notify();
+            }
+            Ok(_) => self.notify_toast(ToastKind::Info, "No commits between selected base and HEAD", cx),
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Rebase plan failed: {e}"), cx),
+        }
+    }
+
+    pub fn execute_rebase(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else { return; };
+        let engine = repo.engine.clone();
+        let onto = repo.rebase_onto.clone();
+        let items = repo.rebase_items.clone();
+        match execute_interactive_rebase(&engine, &onto, &items) {
+            Ok(_) => {
+                if let Some(r) = self.active_repo_mut() {
+                    r.workspace_view = WorkspaceView::History;
+                }
+                self.refresh_active_repo(cx);
+                self.notify_toast(ToastKind::Success, "Interactive rebase completed!", cx);
+            }
+            Err(e) => {
+                self.refresh_active_repo(cx);
+                self.notify_toast(ToastKind::Error, format!("Rebase paused/failed: {e}"), cx);
+            }
+        }
+    }
+
+    pub fn rebase_control(&mut self, action: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else { return; };
+        let res = match action {
+            "continue" => rebase_continue(&repo.engine),
+            "skip" => rebase_skip(&repo.engine),
+            _ => rebase_abort(&repo.engine),
+        };
+        match res {
+            Ok(_) => {
+                if action == "abort"
+                    && let Some(r) = self.active_repo_mut()
+                {
+                    r.workspace_view = WorkspaceView::History;
+                }
+                self.refresh_active_repo(cx);
+                self.notify_toast(ToastKind::Success, format!("Rebase {action} succeeded"), cx);
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Rebase {action} failed: {e}"), cx),
+        }
+    }
+
+    // --- Stashes, GitFlow, Worktrees, Submodules, LFS ---
+
+    pub fn stash_push(&mut self, message: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.stash_push(message, true) {
+                Ok(_) => {
+                    self.modal = ModalKind::None;
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, "Stashed working changes", cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Stash failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn stash_action(&mut self, index: usize, action: &str, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            let res = match action {
+                "pop" => repo.engine.stash_pop(index),
+                "apply" => repo.engine.stash_apply(index),
+                _ => repo.engine.stash_drop(index),
+            };
+            match res {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, format!("Stash {action} succeeded"), cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Stash {action} failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn gitflow_init(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match GitFlow::init(&repo.engine, &GitFlowConfig::default()) {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, "GitFlow initialized (main / develop)", cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("GitFlow init failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn gitflow_start(&mut self, kind: &str, name: &str, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            let res = match kind {
+                "feature" => GitFlow::start_feature(&repo.engine, name),
+                "release" => GitFlow::start_release(&repo.engine, name),
+                _ => GitFlow::start_hotfix(&repo.engine, name),
+            };
+            match res {
+                Ok(branch) => {
+                    self.modal = ModalKind::None;
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, format!("Started GitFlow branch '{branch}'"), cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("GitFlow start failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn add_worktree(&mut self, branch: &str, cx: &mut Context<Self>) {
+        let branch = branch.to_string();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose Directory for New Git Worktree".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(folder) = paths.pop() else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if let Some(repo) = app.active_repo_mut() {
+                    let wt_dir = folder.join(branch.replace('/', "-"));
+                    match repo.engine.add_worktree(&wt_dir, &branch, true) {
+                        Ok(_) => {
+                            app.modal = ModalKind::None;
+                            app.refresh_active_repo(cx);
+                            app.notify_toast(
+                                ToastKind::Success,
+                                format!("Created worktree at {}", wt_dir.display()),
+                                cx,
+                            );
+                        }
+                        Err(e) => app.notify_toast(ToastKind::Error, format!("Worktree failed: {e}"), cx),
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn remove_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.remove_worktree(&path, true) {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Info, "Removed worktree", cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Remove worktree failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn submodule_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.submodule_update_init() {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, "Updated submodules recursively", cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Submodule update failed: {e}"), cx),
+            }
+        }
+    }
+
+    pub fn lfs_pull(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            match repo.engine.lfs_pull() {
+                Ok(_) => {
+                    self.refresh_active_repo(cx);
+                    self.notify_toast(ToastKind::Success, "Git LFS pull completed", cx);
+                }
+                Err(e) => self.notify_toast(ToastKind::Error, format!("Git LFS pull failed: {e}"), cx),
+            }
+        }
+    }
+
+    // --- Embedded Terminal ---
+
+    pub fn spawn_terminal_session(&mut self, title: String, cwd: PathBuf, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else { return; };
+        let id = uuid::Uuid::new_v4().to_string();
+        match TerminalSession::spawn(id, title, cwd) {
+            Ok(session) => {
+                repo.terminals.push(session);
+                repo.active_terminal_idx = repo.terminals.len() - 1;
+                self.show_terminal = true;
+                cx.notify();
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Failed to spawn shell: {e}"), cx),
+        }
+    }
+
+    pub fn send_terminal_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut()
+            && let Some(term) = repo.terminals.get(repo.active_terminal_idx)
+            && let Err(e) = term.send_command(cmd)
+        {
+            self.notify_toast(ToastKind::Error, format!("Terminal error: {e}"), cx);
+        }
+        cx.notify();
+    }
+
+    // --- Unified GitHub OAuth Sign-In (App Auth + Cloud Sync + Private Repos) ---
+
+    pub fn sign_in_with_github(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.backend_config.clone();
+        self.is_busy = true;
+        self.busy_label = "Waiting for GitHub sign-in in browser...".into();
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let cloud = CloudClient::new(cfg);
+                    let session = cloud.sign_in_github_only().await?;
+                    let ws = cloud.list_workspaces(&session).await.unwrap_or_default();
+                    let patches = cloud.list_cloud_patches(&session).await.unwrap_or_default();
+                    let repos = if let Some(ref tok) = session.github_provider_token {
+                        GitHubClient::new().list_repositories(tok).await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    anyhow::Ok((session, ws, patches, repos))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                match res {
+                    Ok(Ok((session, ws, patches, repos))) => {
+                        let uname = session.github_username.clone();
+                        let gh_tok = session.github_provider_token.clone();
+                        let gh_user = if uname.is_empty() { None } else { Some(uname.clone()) };
+                        app.github_token = gh_tok.clone();
+                        app.github_username = gh_user.clone();
+                        for r in &mut app.open_repos {
+                            r.engine.set_github_token(gh_user.clone(), gh_tok.clone());
+                        }
+                        app.auth_session = Some(session);
+                        app.workspaces = ws;
+                        app.cloud_patches = patches;
+                        app.github_repos = repos;
+                        app.modal = ModalKind::None;
+                        app.refresh_repo_github_prs(cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            format!("Signed in with GitHub (@{uname}) — Private Repos & Cloud Sync active!"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("GitHub sign-in failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Auth task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn enter_offline_local_mode(&mut self, cx: &mut Context<Self>) {
+        let session = AuthSession::offline_local();
+        let cfg = self.backend_config.clone();
+        let s_clone = session.clone();
+        self.auth_session = Some(session);
+        self.modal = ModalKind::None;
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let loaded = rt
+                .spawn(async move {
+                    let cloud = CloudClient::new(cfg);
+                    let ws = cloud.list_workspaces(&s_clone).await.unwrap_or_default();
+                    let patches = cloud.list_cloud_patches(&s_clone).await.unwrap_or_default();
+                    (ws, patches)
+                })
+                .await
+                .ok();
+            if let Some((ws, patches)) = loaded {
+                let _ = this.update(cx, |app, cx| {
+                    app.workspaces = ws;
+                    app.cloud_patches = patches;
+                    app.notify_toast(ToastKind::Info, "Local offline mode active", cx);
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        CloudClient::new(self.backend_config.clone()).sign_out();
+        self.auth_session = None;
+        self.github_token = None;
+        self.github_username = None;
+        self.github_repos.clear();
+        self.launchpad_items.clear();
+        for r in &mut self.open_repos {
+            r.engine.set_github_token(None, None);
+            r.repo_prs.clear();
+        }
+        self.modal = ModalKind::LoginGate;
+        self.notify_toast(ToastKind::Info, "Signed out", cx);
+    }
+
+    pub fn refresh_repo_github_prs(&mut self, cx: &mut Context<Self>) {
+        let Some(token) = self.github_token.clone() else { return; };
+        let owner_repo = self.active_repo().and_then(|r| r.github_owner_repo());
+        let Some((owner, repo_name)) = owner_repo else { return; };
+
+        let rt = Arc::clone(&self.runtime);
+        let full = format!("{owner}/{repo_name}");
+        cx.spawn(async move |this, cx| {
+            let fetched = rt
+                .spawn(async move {
+                    let gh = GitHubClient::new();
+                    let prs = gh.list_pull_requests(&token, &owner, &repo_name).await.unwrap_or_default();
+                    let issues = gh.list_issues(&token, &owner, &repo_name).await.unwrap_or_default();
+                    (prs, issues)
+                })
+                .await
+                .ok();
+
+            if let Some((prs, issues)) = fetched {
+                let _ = this.update(cx, |app, cx| {
+                    let mut items = Vec::new();
+                    let mut repo_prs = Vec::new();
+                    for pr in prs {
+                        let item = LaunchpadItem {
+                            id: format!("gh-pr-{}", pr.number),
+                            provider: ProviderKind::GitHub,
+                            is_pr: true,
+                            repo_full_name: full.clone(),
+                            number: format!("#{}", pr.number),
+                            title: pr.title,
+                            author: pr.user.login,
+                            status: if pr.draft.unwrap_or(false) { "Draft".into() } else { pr.state },
+                            head_branch: Some(pr.head.branch_name),
+                            base_branch: Some(pr.base.branch_name),
+                            web_url: pr.html_url,
+                            updated_at: pr.updated_at,
+                        };
+                        repo_prs.push(item.clone());
+                        items.push(item);
+                    }
+                    for iss in issues {
+                        items.push(LaunchpadItem {
+                            id: format!("gh-issue-{}", iss.number),
+                            provider: ProviderKind::GitHub,
+                            is_pr: false,
+                            repo_full_name: full.clone(),
+                            number: format!("#{}", iss.number),
+                            title: iss.title,
+                            author: iss.user.login,
+                            status: iss.state,
+                            head_branch: None,
+                            base_branch: None,
+                            web_url: iss.html_url,
+                            updated_at: iss.updated_at,
+                        });
+                    }
+                    if let Some(r) = app.active_repo_mut() {
+                        r.repo_prs = repo_prs;
+                    }
+                    app.launchpad_items = items;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn create_github_pr(&mut self, title: String, base: String, cx: &mut Context<Self>) {
+        let Some(token) = self.github_token.clone() else {
+            self.notify_toast(ToastKind::Error, "Connect GitHub first", cx);
+            return;
+        };
+        let Some(repo) = self.active_repo() else { return; };
+        let Some((owner, repo_name)) = repo.github_owner_repo() else {
+            self.notify_toast(ToastKind::Error, "Current repository has no GitHub remote", cx);
+            return;
+        };
+        let head = repo.summary.head_branch.clone().unwrap_or_else(|| "main".into());
+        let base = if base.trim().is_empty() { "main".into() } else { base.trim().to_string() };
+
+        self.modal = ModalKind::None;
+        self.is_busy = true;
+        self.busy_label = "Creating GitHub Pull Request...".into();
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    GitHubClient::new()
+                        .create_pull_request(&token, &owner, &repo_name, &title, "", &head, &base)
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                match res {
+                    Ok(Ok(pr)) => {
+                        app.refresh_repo_github_prs(cx);
+                        app.notify_toast(ToastKind::Success, format!("Created PR #{}: {}", pr.number, pr.title), cx);
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("PR error: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    // --- Workspaces & Cloud Patches ---
+
+    pub fn create_workspace(&mut self, name: String, desc: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let session = self
+            .auth_session
+            .clone()
+            .unwrap_or_else(AuthSession::offline_local);
+        let repo_paths: Vec<String> = self
+            .open_repos
+            .iter()
+            .map(|r| r.engine.repo_path.to_string_lossy().to_string())
+            .collect();
+        let ws = WorkspaceRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: session.user_id.clone(),
+            name: name.clone(),
+            description: desc,
+            repo_paths,
+            updated_at: chrono::Utc::now().timestamp(),
+        };
+        self.workspaces.insert(0, ws.clone());
+        self.modal = ModalKind::None;
+
+        let cfg = self.backend_config.clone();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { CloudClient::new(cfg).save_workspace(&session, &ws).await })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(())) => app.notify_toast(ToastKind::Success, format!("Workspace '{name}' saved"), cx),
+                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cloud sync error: {e}"), cx),
+                Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn batch_fetch_workspace(&mut self, ws_idx: usize, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspaces.get(ws_idx) else { return; };
+        let paths = ws.repo_paths.clone();
+        let gh_u = self.github_username.clone();
+        let gh_t = self.github_token.clone();
+        self.is_busy = true;
+        self.busy_label = format!("Batch fetching {} repos...", paths.len());
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let count = rt
+                .spawn_blocking(move || {
+                    let mut ok = 0usize;
+                    for p in paths {
+                        if let Ok(mut eng) = GitEngine::open(&p) {
+                            eng.set_github_token(gh_u.clone(), gh_t.clone());
+                            if eng.fetch_all().is_ok() {
+                                ok += 1;
+                            }
+                        }
+                    }
+                    ok
+                })
+                .await
+                .unwrap_or(0);
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.refresh_active_repo(cx);
+                app.notify_toast(ToastKind::Success, format!("Batch fetched {count} repositories"), cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn publish_cloud_patch(&mut self, title: String, desc: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else {
+            self.notify_toast(ToastKind::Error, "Open a repository first", cx);
+            return;
+        };
+        let patch_content = match repo.engine.export_wip_patch() {
+            Ok(p) if !p.trim().is_empty() => p,
+            _ => {
+                self.notify_toast(ToastKind::Error, "No working-tree diff to package into a Cloud Patch", cx);
+                return;
+            }
+        };
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let share_code = format!("HEDGE-{}", &id[..8].to_uppercase());
+        let session = self
+            .auth_session
+            .clone()
+            .unwrap_or_else(AuthSession::offline_local);
+
+        let record = CloudPatchRecord {
+            id,
+            share_code: share_code.clone(),
+            title: if title.trim().is_empty() {
+                "WIP Cloud Patch".into()
+            } else {
+                title.trim().to_string()
+            },
+            description: desc,
+            repo_name: repo.summary.name.clone(),
+            base_branch: repo.summary.head_branch.clone().unwrap_or_else(|| "HEAD".into()),
+            author_id: session.user_id.clone(),
+            author_email: session.email.clone(),
+            patch_content,
+            created_at: chrono::Utc::now().timestamp(),
+        };
+
+        self.cloud_patches.insert(0, record.clone());
+        self.modal = ModalKind::None;
+
+        let cfg = self.backend_config.clone();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { CloudClient::new(cfg).create_cloud_patch(&session, &record).await })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(())) => app.notify_toast(
+                    ToastKind::Success,
+                    format!("Cloud Patch published! Code: {share_code}"),
+                    cx,
+                ),
+                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cloud sync error: {e}"), cx),
+                Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_cloud_patch(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(patch) = self.cloud_patches.get(idx).cloned() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            self.notify_toast(ToastKind::Error, "Open target repository first", cx);
+            return;
+        };
+        match repo.engine.apply_patch(&patch.patch_content) {
+            Ok(_) => {
+                self.refresh_active_repo(cx);
+                self.notify_toast(
+                    ToastKind::Success,
+                    format!("Applied Cloud Patch '{}' ({})", patch.title, patch.share_code),
+                    cx,
+                );
+            }
+            Err(e) => self.notify_toast(ToastKind::Error, format!("Apply patch failed: {e}"), cx),
+        }
+    }
+}

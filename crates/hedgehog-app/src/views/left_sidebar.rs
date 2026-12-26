@@ -1,0 +1,707 @@
+use crate::state::{GitHedgehogApp, ModalKind, WorkspaceView};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use hedgehog_core::RefKind;
+
+/// Repository Left Navigation Sidebar:
+/// - Pinned WORKSPACE switcher (`File Status`, `History`, `Search`)
+/// - Structured Tree sections: `BRANCHES`, `TAGS`, `REMOTES`, `STASHES`, `WORKTREES`, `SUBMODULES`, `PULL REQUESTS`, `LFS & HOOKS`.
+pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
+    let p = app.palette;
+    let l = app.language;
+    let Some(repo) = app.active_repo() else {
+        return v_flex()
+            .w(px(236.))
+            .h_full()
+            .bg(p.bg_sidebar)
+            .border_r_1()
+            .border_color(p.border)
+            .p_3()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text_muted)
+                    .child(l.t("WORKSPACE", "작업 공간")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(l.t(
+                        "Open or clone a repository to inspect File Status, History, Branches, and Remotes.",
+                        "저장소를 열거나 클론하면 파일 상태, 히스토리, 브랜치 및 원격 저장소를 확인할 수 있습니다.",
+                    )),
+            )
+            .into_any_element();
+    };
+
+    let view = repo.workspace_view;
+    let dirty = repo.status.total_changes();
+    let has_conflicts = repo.status.has_conflicts();
+
+    let local_branches: Vec<_> = repo
+        .refs
+        .iter()
+        .filter(|r| r.kind == RefKind::LocalBranch)
+        .cloned()
+        .collect();
+    let remote_branches: Vec<_> = repo
+        .refs
+        .iter()
+        .filter(|r| r.kind == RefKind::RemoteBranch)
+        .cloned()
+        .collect();
+    let tags: Vec<_> = repo
+        .refs
+        .iter()
+        .filter(|r| r.kind == RefKind::Tag)
+        .cloned()
+        .collect();
+    let stashes = repo.stashes.clone();
+    let submodules = repo.submodules.clone();
+    let worktrees = repo.worktrees.clone();
+    let lfs_files = repo.lfs_files.clone();
+    let hooks = repo.hooks.clone();
+    let prs = repo.repo_prs.clone();
+    let lfs_installed = repo.summary.lfs_installed;
+    let sec = app.sidebar_sections.clone();
+
+    v_flex()
+        .id("workspace-sidebar")
+        .w(px(238.))
+        .flex_shrink_0()
+        .h_full()
+        .bg(p.bg_sidebar)
+        .border_r_1()
+        .border_color(p.border)
+        .overflow_y_scroll()
+        .py_2()
+        .px_2()
+        .gap_0p5()
+        // === WORKSPACE NAVIGATION BLOCK ===
+        .child(
+            div()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_muted)
+                .child(l.t("WORKSPACE", "작업 공간")),
+        )
+        .child(workspace_nav_row(
+            "ws-file-status",
+            "▤",
+            l.t("File Status", "파일 상태"),
+            if dirty > 0 { Some(dirty.to_string()) } else { None },
+            has_conflicts,
+            view == WorkspaceView::FileStatus || view == WorkspaceView::MergeConflict,
+            p,
+            cx.listener(|this, _, _, cx| {
+                if let Some(r) = this.active_repo_mut() {
+                    r.workspace_view = WorkspaceView::FileStatus;
+                }
+                cx.notify();
+            }),
+        ))
+        .child(workspace_nav_row(
+            "ws-history",
+            "⑂",
+            l.t("History", "히스토리"),
+            None,
+            false,
+            view == WorkspaceView::History || view == WorkspaceView::InteractiveRebase,
+            p,
+            cx.listener(|this, _, _, cx| {
+                if let Some(r) = this.active_repo_mut() {
+                    r.workspace_view = WorkspaceView::History;
+                }
+                cx.notify();
+            }),
+        ))
+        .child(workspace_nav_row(
+            "ws-search",
+            "⌕",
+            l.t("Search", "검색"),
+            None,
+            false,
+            false,
+            p,
+            cx.listener(|this, _, window, cx| {
+                if let Some(r) = this.active_repo_mut() {
+                    r.workspace_view = WorkspaceView::History;
+                }
+                this.search_input.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
+            }),
+        ))
+        .child(div().h(px(1.)).w_full().bg(p.border_subtle).my_1p5())
+        // === BRANCHES ===
+        .child(tree_header(
+            "sec-branches",
+            "BRANCHES",
+            local_branches.len(),
+            sec.branches,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.sidebar_sections.branches = !this.sidebar_sections.branches;
+                cx.notify();
+            }),
+        ))
+        .when(sec.branches, |el| {
+            el.children(local_branches.into_iter().enumerate().map(|(i, b)| {
+                let name = b.name.clone();
+                let oid = b.oid.clone();
+                let is_cur = b.is_current;
+                let name_merge = name.clone();
+                let name_del = name.clone();
+                let oid_del = oid.clone();
+
+                h_flex()
+                    .id(("st-branch", i))
+                    .h(px(26.))
+                    .pl_3()
+                    .pr_1()
+                    .rounded_md()
+                    .items_center()
+                    .justify_between()
+                    .bg(if is_cur { p.bg_selected } else { gpui_kit::transparent_black() })
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !is_cur {
+                            this.checkout_ref(&name, cx);
+                        }
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_cur { p.accent_blue } else { p.text_muted })
+                                    .child(if is_cur { "●" } else { "○" }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(if is_cur { FontWeight::BOLD } else { FontWeight::NORMAL })
+                                    .text_color(if is_cur { p.text_primary } else { p.text_secondary })
+                                    .child(b.name.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .when(b.ahead > 0 || b.behind > 0, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.accent_blue)
+                                        .child(format!("↑{}↓{}", b.ahead, b.behind)),
+                                )
+                            })
+                            .when(!is_cur, |row| {
+                                row.child(
+                                    Button::new(("br-m", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("⑂")
+                                        .tooltip("Merge into HEAD")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.merge_branch(&name_merge, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("br-d", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .tooltip("Delete branch")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.delete_branch(&name_del, &oid_del, false, cx);
+                                        })),
+                                )
+                            }),
+                    )
+            }))
+        })
+        // === TAGS ===
+        .child(tree_header(
+            "sec-tags",
+            "TAGS",
+            tags.len(),
+            sec.tags,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.sidebar_sections.tags = !this.sidebar_sections.tags;
+                cx.notify();
+            }),
+        ))
+        .when(sec.tags, |el| {
+            el.children(tags.into_iter().take(30).enumerate().map(|(i, t)| {
+                let tname = t.name.clone();
+                let tdel = t.name.clone();
+                h_flex()
+                    .id(("st-tag", i))
+                    .h(px(24.))
+                    .pl_3()
+                    .pr_1()
+                    .rounded_md()
+                    .items_center()
+                    .justify_between()
+                    .hover(|s| s.bg(p.bg_hover))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(format!("🏷 {tname}")),
+                    )
+                    .child(
+                        Button::new(("tag-d", i))
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(move |this, _, _, cx| this.delete_tag(&tdel, cx))),
+                    )
+            }))
+        })
+        // === REMOTES ===
+        .child(tree_header(
+            "sec-remotes",
+            "REMOTES",
+            remote_branches.len(),
+            sec.remotes,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.sidebar_sections.remotes = !this.sidebar_sections.remotes;
+                cx.notify();
+            }),
+        ))
+        .when(sec.remotes, |el| {
+            el.children(remote_branches.into_iter().take(40).enumerate().map(|(i, b)| {
+                let name = b.name.clone();
+                h_flex()
+                    .id(("st-rem", i))
+                    .h(px(24.))
+                    .pl_3()
+                    .pr_2()
+                    .rounded_md()
+                    .items_center()
+                    .gap_1p5()
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.checkout_ref(&name, cx)))
+                    .child(div().text_xs().text_color(p.text_muted).child("☁"))
+                    .child(div().truncate().text_xs().text_color(p.text_secondary).child(b.name))
+            }))
+        })
+        // === STASHES ===
+        .child(tree_header(
+            "sec-stashes",
+            "STASHES",
+            stashes.len(),
+            sec.stashes,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.sidebar_sections.stashes = !this.sidebar_sections.stashes;
+                cx.notify();
+            }),
+        ))
+        .when(sec.stashes, |el| {
+            el.children(stashes.into_iter().map(|st| {
+                let idx = st.index;
+                h_flex()
+                    .id(("st-stash", idx))
+                    .h(px(26.))
+                    .pl_3()
+                    .pr_1()
+                    .rounded_md()
+                    .items_center()
+                    .justify_between()
+                    .hover(|s| s.bg(p.bg_hover))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(st.message),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(
+                                Button::new(("st-spop", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Pop")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stash_action(idx, "pop", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("st-sdrop", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stash_action(idx, "drop", cx);
+                                    })),
+                            ),
+                    )
+            }))
+        })
+        // === WORKTREES ===
+        .child(tree_header(
+            "sec-wt",
+            "WORKTREES",
+            worktrees.len(),
+            sec.worktrees,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.sidebar_sections.worktrees = !this.sidebar_sections.worktrees;
+                cx.notify();
+            }),
+        ))
+        .when(sec.worktrees, |el| {
+            el.child(
+                div().pl_3().pb_1().child(
+                    Button::new("st-add-wt")
+                        .ghost()
+                        .xsmall()
+                        .label("+ Add Worktree")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal = ModalKind::AddWorktree;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .children(worktrees.into_iter().enumerate().map(|(i, wt)| {
+                let label = wt.branch.clone().unwrap_or_else(|| {
+                    wt.path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string()
+                });
+                let wt_path = wt.path.clone();
+                let wt_term_path = wt.path.clone();
+                let wt_term_title = label.clone();
+                let is_main = wt.is_main;
+                h_flex()
+                    .id(("st-wt", i))
+                    .h(px(24.))
+                    .pl_3()
+                    .pr_1()
+                    .rounded_md()
+                    .items_center()
+                    .justify_between()
+                    .hover(|s| s.bg(p.bg_hover))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(if is_main { format!("★ {label}") } else { format!("⎇ {label}") }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(
+                                Button::new(("st-wt-t", i))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(">_")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.spawn_terminal_session(
+                                            wt_term_title.clone(),
+                                            wt_term_path.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(!is_main, |row| {
+                                row.child(
+                                    Button::new(("st-wt-rm", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_worktree(wt_path.clone(), cx);
+                                        })),
+                                )
+                            }),
+                    )
+            }))
+        })
+        // === SUBMODULES ===
+        .child(tree_header(
+            "sec-sub",
+            "SUBMODULES",
+            submodules.len(),
+            sec.submodules,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.sidebar_sections.submodules = !this.sidebar_sections.submodules;
+                cx.notify();
+            }),
+        ))
+        .when(sec.submodules, |el| {
+            el.child(
+                div().pl_3().pb_1().child(
+                    Button::new("st-sub-upd")
+                        .ghost()
+                        .xsmall()
+                        .label("↻ Update --init")
+                        .on_click(cx.listener(|this, _, _, cx| this.submodule_update(cx))),
+                ),
+            )
+            .children(submodules.into_iter().enumerate().map(|(i, sm)| {
+                div()
+                    .id(("st-sm", i))
+                    .pl_3()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(format!("📦 {}", sm.path))
+            }))
+        })
+        // === PULL REQUESTS ===
+        .child(tree_header(
+            "sec-prs",
+            "PULL REQUESTS",
+            prs.len(),
+            sec.pull_requests,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.sidebar_sections.pull_requests = !this.sidebar_sections.pull_requests;
+                cx.notify();
+            }),
+        ))
+        .when(sec.pull_requests, |el| {
+            el.child(
+                h_flex()
+                    .pl_3()
+                    .pr_1()
+                    .justify_between()
+                    .child(
+                        Button::new("st-new-pr")
+                            .ghost()
+                            .xsmall()
+                            .label("+ Create PR")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                this.modal_secondary_input.update(cx, |s, cx| s.set_value("main", window, cx));
+                                this.modal = ModalKind::CreatePullRequest;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("st-sync-pr")
+                            .ghost()
+                            .xsmall()
+                            .label("↻")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_repo_github_prs(cx))),
+                    ),
+            )
+            .children(prs.into_iter().enumerate().map(|(i, pr)| {
+                let branch = pr.head_branch.clone();
+                let url = pr.web_url.clone();
+                h_flex()
+                    .id(("st-pr", i))
+                    .h(px(24.))
+                    .pl_3()
+                    .pr_2()
+                    .rounded_md()
+                    .items_center()
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(ref br) = branch {
+                            this.checkout_ref(br, cx);
+                        } else {
+                            let _ = open::that(&url);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.accent_green)
+                            .child(format!("{} {}", pr.number, pr.title)),
+                    )
+            }))
+        })
+        // === LFS & HOOKS ===
+        .child(tree_header(
+            "sec-lfs",
+            "GIT LFS & HOOKS",
+            lfs_files.len() + hooks.iter().filter(|h| h.enabled).count(),
+            sec.lfs_hooks,
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.sidebar_sections.lfs_hooks = !this.sidebar_sections.lfs_hooks;
+                cx.notify();
+            }),
+        ))
+        .when(sec.lfs_hooks, |el| {
+            el.child(
+                v_flex()
+                    .pl_3()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(if lfs_installed { "LFS: Active" } else { "LFS: Not Installed" }),
+                            )
+                            .when(lfs_installed, |r| {
+                                r.child(
+                                    Button::new("st-lfs-pull")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Pull")
+                                        .on_click(cx.listener(|this, _, _, cx| this.lfs_pull(cx))),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!("Hooks: {}", hooks.iter().filter(|h| h.enabled).count())),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn workspace_nav_row(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    badge: Option<String>,
+    urgent: bool,
+    active: bool,
+    p: crate::theme::HedgehogPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .h(px(30.))
+        .px_2p5()
+        .rounded_md()
+        .items_center()
+        .justify_between()
+        .cursor_pointer()
+        .bg(if active { p.accent_blue } else { gpui_kit::transparent_black() })
+        .hover(|s| {
+            if active {
+                s.bg(p.accent_blue)
+            } else {
+                s.bg(p.bg_hover)
+            }
+        })
+        .on_click(on_click)
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if active { rgb(0xFFFFFF).into() } else { p.accent_blue })
+                        .child(icon),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                        .text_color(if active { rgb(0xFFFFFF).into() } else { p.text_primary })
+                        .child(label),
+                ),
+        )
+        .when_some(badge, |row, b| {
+            row.child(
+                div()
+                    .px_1p5()
+                    .rounded_full()
+                    .bg(if urgent {
+                        p.accent_red
+                    } else if active {
+                        rgba(0xFFFFFF33).into()
+                    } else {
+                        p.accent_blue
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child(b),
+            )
+        })
+}
+
+fn tree_header(
+    id: &'static str,
+    title: &'static str,
+    count: usize,
+    expanded: bool,
+    p: crate::theme::HedgehogPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .h(px(26.))
+        .px_2()
+        .mt_1()
+        .rounded_md()
+        .items_center()
+        .justify_between()
+        .cursor_pointer()
+        .hover(|s| s.bg(p.bg_hover))
+        .on_click(on_click)
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(if expanded { "▾" } else { "▸" }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_muted)
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .px_1p5()
+                .rounded_full()
+                .bg(p.bg_elevated)
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(count.to_string()),
+        )
+}

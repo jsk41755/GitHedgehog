@@ -1,0 +1,213 @@
+<div align="center">
+  <img src="assets/icons/app-icon.png" width="112" height="112" alt="GitHedgehog Logo" />
+  <h1>GitHedgehog</h1>
+  <p>
+    <strong>Ultra-lightweight, cross-platform native Git GUI desktop client built with Rust &amp; GPUI.</strong>
+  </p>
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-2684FF.svg" alt="License: Apache 2.0" /></a>
+    <img src="https://img.shields.io/badge/Rust-Edition_2024-orange.svg" alt="Rust Edition 2024" />
+    <img src="https://img.shields.io/badge/UI-GPUI_GPU_Native-38BDF8.svg" alt="GPUI Native" />
+    <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Ubuntu%20%7C%20macOS-172B4D.svg" alt="Platforms" />
+  </p>
+  <p>
+    <strong>English</strong> · <a href="README.ko.md">한국어</a>
+  </p>
+</div>
+
+<br />
+
+<div align="center">
+  <img src="assets/screenshots/history-light.png" alt="GitHedgehog Commit Graph and Live Diff Preview (Classic Light Theme)" width="100%" />
+</div>
+
+---
+
+## Overview
+
+**GitHedgehog** is an ultra-lightweight, cross-platform native Git desktop client engineered from the ground up in **pure Rust** using the GPU-accelerated **GPUI** framework. It pairs an intuitive, information-dense classic desktop Git layout with complete power-user workflows (commit graph, interactive staging, 3-way merge editor, visual interactive rebase, Git Flow, worktrees, and integrated terminal) — with zero Electron overhead.
+
+Instead of bundling Chromium/Node.js, GitHedgehog renders directly on Direct3D 11 (Windows), Vulkan (Linux), and Metal (macOS) with a native `git` engine, keeping memory usage around **~85–100 MB**.
+
+### Highlights
+
+- **Native GPU Performance & Low Memory**: Virtualized commit graph (`uniform_list`), debounced filesystem watcher, and bounded buffers (50-step Undo/Redo, 2,000-line PTY ring buffer).
+- **Intuitive Classic Desktop Layout**: Big-icon action toolbar, structured left sidebar (`WORKSPACE`, `BRANCHES`, `TAGS`, `REMOTES`, `STASHES`, `WORKTREES`, `SUBMODULES`, `PULL REQUESTS`, `LFS & HOOKS`), and split commit/diff previews.
+- **One-Click Light / Dark Themes & Bilingual UI**: Instant switching between **Classic Light** and **Dark** themes, plus built-in **English / 한국어** language switching in Settings (auto-detects OS locale on first run).
+- **Native OS Drag & Drop**: Drop any Git repository folder directly onto the window to open it in a tab — or drop a regular folder for one-click `git init`.
+- **Unified GitHub OAuth (Private Repos Included)**: Single GitHub OAuth 2.0 (PKCE) sign-in unlocks Private repository Clone/Fetch/Pull/Push, Pull Requests & Issues, Multi-Repo Workspaces, and Cloud Patches — with tokens stored securely in your OS Keyring. Full **Local / Offline Mode** is also supported out of the box.
+
+---
+
+## Screenshots
+
+### Dark Theme & Multi-Lane Commit Graph
+<p>Straight-line swimlane DAG rendering with branch/tag badges, commit inspection, changed file statistics, and live inline/split diff preview.</p>
+<img src="assets/screenshots/history-dark.png" alt="GitHedgehog Dark Theme Commit Graph" width="100%" />
+
+### File Status, Interactive Hunk & Line Staging
+<p>Stage or discard individual hunks and single lines, switch between Inline Diff, Split Diff, built-in File Editor, and Git Blame, and commit with Amend or GPG/SSH signing.</p>
+<img src="assets/screenshots/file-status.png" alt="GitHedgehog File Status and Interactive Staging" width="100%" />
+
+### Drag & Drop Project Welcome Screen
+<p>Drag and drop any local project folder onto GitHedgehog to open existing Git repositories immediately or initialize new ones in one click.</p>
+<img src="assets/screenshots/welcome-dropzone.png" alt="GitHedgehog Welcome Screen and Drag-and-Drop" width="100%" />
+
+### Settings, GitHub Account & Language Switcher
+<p>Manage unified GitHub OAuth authentication, switch between English and Korean instantaneously, and toggle themes cleanly.</p>
+<img src="assets/screenshots/settings.png" alt="GitHedgehog Settings and Language Switcher" width="100%" />
+
+---
+
+## Feature Matrix
+
+| Category | Capabilities |
+| :--- | :--- |
+| **Visual Commit Graph** | GPU-rendered multi-lane DAG, branch/tag pills, commit search (message, SHA, author), commit details, changed file list, live Inline & Split diff |
+| **Staging & Editing** | Staged/Unstaged file status, Hunk-level & single-line interactive staging/discarding, built-in text editor, Git Blame view, Amend, GPG/SSH commit signing |
+| **Branching & History** | Branch create/checkout/merge/delete, Tags, Stash push/pop/apply/drop, **3-Way Merge Conflict Editor**, **Interactive Rebase GUI** (`pick`/`reword`/`squash`/`fixup`/`edit`/`drop`), 50-step Undo/Redo |
+| **Advanced Git** | **Git Flow** (`init`, `feature`, `release`, `hotfix`), **Worktrees** (add/remove/terminal), **Submodules**, **Git LFS** & **Git Hooks** inspection |
+| **Integrated Terminal** | Cross-platform `portable-pty` worktree-aware multi-session dockable terminal with bounded 2,000-line scrollback |
+| **GitHub & DevEx** | Unified GitHub OAuth 2.0 PKCE (`repo` scope for Private repos), **Launchpad** (PRs & Issues hub), **Multi-Repo Workspaces**, **Cloud Patches**, Command Palette, OS Keyring storage |
+| **Usability** | Native Drag & Drop repo opening, Classic Light & Dark themes, **English / 한국어** instant language toggle |
+
+---
+
+## Installation
+
+Pre-built binaries are published automatically on the **GitHub Releases** page for every tagged version (`v*`).
+
+### Windows (10 / 11, `x86_64`)
+1. Download `GitHedgehog-vX.Y.Z-windows-x86_64.zip` from Releases.
+2. Extract the archive and run `git-hedgehog.exe`.
+
+### Linux (Ubuntu 22.04 LTS & 24.04 LTS, `x86_64`)
+**Option A — Debian Package (`.deb`, Recommended):**
+```bash
+sudo apt install ./git-hedgehog_X.Y.Z_ubuntu-24.04_amd64.deb
+# Or for Ubuntu 22.04 LTS:
+# sudo apt install ./git-hedgehog_X.Y.Z_ubuntu-22.04_amd64.deb
+```
+
+**Option B — Portable Tarball (`.tar.gz`):**
+```bash
+tar -xzf GitHedgehog-vX.Y.Z-ubuntu-24.04-x86_64.tar.gz
+./git-hedgehog-vX.Y.Z-ubuntu-24.04-x86_64/bin/git-hedgehog
+```
+
+### macOS (Apple Silicon `arm64` & Intel `x86_64`)
+1. Download `GitHedgehog-vX.Y.Z-macos-arm64.zip` (Apple Silicon) or `GitHedgehog-vX.Y.Z-macos-x86_64.zip` (Intel).
+2. Unzip and drag `GitHedgehog.app` into `/Applications`.
+3. For ad-hoc signed builds before Apple Notarization is configured, right-click `GitHedgehog.app` → **Open** (or run `xattr -dr com.apple.quarantine /Applications/GitHedgehog.app`).
+
+### Verifying Downloads
+Every release includes `SHA256SUMS.txt` and cryptographic **GitHub Build Provenance Attestations**:
+```bash
+# Verify SHA-256 checksum
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# Verify GitHub Actions build provenance via GitHub CLI
+gh attestation verify <downloaded-archive> --repo jsk41755/GitHedgehog
+```
+
+> **Prerequisite**: Git (`git` CLI) must be installed and available on your `PATH`.
+
+---
+
+## Building from Source
+
+### Prerequisites
+- **Rust** (stable toolchain, Edition 2024)
+- **Git** CLI
+- **CMake** (required by `aws-lc-sys` for `rustls` TLS)
+
+### Windows
+```powershell
+cargo build --release --bin git-hedgehog
+.\target\release\git-hedgehog.exe
+```
+
+### Ubuntu 22.04 LTS / 24.04 LTS
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  build-essential cmake pkg-config clang \
+  libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+  libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
+  libsecret-1-dev libdbus-1-dev
+
+cargo build --release --bin git-hedgehog
+./target/release/git-hedgehog
+```
+
+### macOS
+```bash
+xcode-select --install
+cargo build --release --bin git-hedgehog
+./target/release/git-hedgehog
+```
+
+### Running Tests
+```bash
+cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
+```
+
+---
+
+## Workspace Architecture
+
+```text
+git-hedgehog/
+├── crates/
+│   ├── hedgehog-core/      # Native git engine, DAG swimlane layout, diff/hunk parser, 3-way merge, rebase, GitFlow, undo/redo, watcher
+│   ├── hedgehog-auth/      # GitHub OAuth 2.0 PKCE, OS Keyring storage, GitHub REST API (Private repos, PRs, Issues), cloud sync
+│   ├── hedgehog-terminal/  # Cross-platform portable-pty multi-session terminal with bounded ring buffer
+│   └── hedgehog-app/       # GPUI desktop UI, themes, i18n (EN/KO), commit graph, diff/merge/rebase views, drag & drop
+├── assets/
+│   ├── icons/              # Flat Hedgehog PNG/ICO app icons
+│   ├── packaging/          # Linux .desktop entry & macOS Info.plist
+│   └── screenshots/        # Documentation screenshots
+├── supabase/
+│   └── schema.sql          # Optional PostgreSQL schema & RLS policies for Workspaces and Cloud Patches
+└── .github/workflows/
+    ├── ci.yml              # Cross-platform CI tests & compilation checks (push/PR)
+    └── release.yml         # Automated multi-OS build, signing, provenance attestation & GitHub Release on v* tags
+```
+
+---
+
+## Automated Releases & Code Signing (GitHub Actions)
+
+GitHedgehog ships with a complete tag-driven release pipeline in [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+To publish a release:
+```bash
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin v0.1.0
+```
+
+GitHub Actions automatically:
+1. Runs workspace unit tests across platforms.
+2. Builds and packages release archives for **Windows (`x86_64`)**, **Ubuntu 22.04 & 24.04 LTS (`.deb` + `.tar.gz`)**, and **macOS (`arm64` + `x86_64` `.app.zip`)**.
+3. Attaches cryptographic **GitHub Artifact Build Provenance Attestations** to every release binary.
+4. Generates `SHA256SUMS.txt` and publishes a **GitHub Release** with auto-generated release notes (`v*-beta*` / `v*-rc*` tags are automatically marked as Pre-releases).
+
+### Optional Code Signing Secrets
+The release workflow automatically activates full OS code signing and notarization whenever the following repository Secrets are configured (otherwise falling back cleanly without failing):
+
+| Platform | GitHub Actions Secrets | Behavior When Configured |
+| :--- | :--- | :--- |
+| **All OSes (Default)** | *(None — automatic)* | Free GitHub Build Provenance Attestation (`actions/attest-build-provenance`) + `SHA256SUMS.txt` |
+| **Windows** | `WINDOWS_CERT_PFX_BASE64`, `WINDOWS_CERT_PASSWORD` | Authenticode SHA-256 signing via `signtool.exe` with DigiCert RFC-3161 timestamp |
+| **macOS** | `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `MACOS_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD` | Developer ID hardened-runtime `codesign` + Apple `notarytool` notarization & stapling |
+| **Linux & Checksums** | `RELEASE_GPG_PRIVATE_KEY`, `RELEASE_GPG_PASSPHRASE` *(optional)* | GPG detached `.asc` signatures for `SHA256SUMS.txt` and all Linux `.deb` / `.tar.gz` packages |
+
+---
+
+## License & Trademarks
+
+Copyright 2026 GitHedgehog Contributors.
+
+Licensed under the **Apache License, Version 2.0** (the "License"); you may not use this project except in compliance with the License. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full details and third-party attributions.
+
+*Git is a trademark of Software Freedom Conservancy. GitHub is a trademark of GitHub, Inc. GitHedgehog is an independent open-source project not affiliated with either organization.*

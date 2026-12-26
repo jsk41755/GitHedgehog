@@ -1,0 +1,333 @@
+name: Release GitHedgehog
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag label for packaging (e.g. v0.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      clean_version: ${{ steps.ver.outputs.clean_version }}
+      is_prerelease: ${{ steps.ver.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+          else
+            PKG_VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+            VERSION="v${PKG_VER}"
+          fi
+          CLEAN_VERSION="${VERSION#v}"
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "clean_version=${CLEAN_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace unit tests
+        run: cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
+      - name: Build Windows release binary
+        run: cargo build --release --bin git-hedgehog
+      - name: Sign Windows binary (optional Authenticode via Secrets)
+        shell: pwsh
+        env:
+          WIN_CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WIN_CERT_PWD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if (-not $env:WIN_CERT_B64) {
+            Write-Output "WINDOWS_CERT_PFX_BASE64 secret not set; skipping Authenticode signing."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERT_B64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found on runner" }
+          & $signtool.FullName sign /f $pfxPath /p $env:WIN_CERT_PWD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target\release\git-hedgehog.exe
+          $code = $LASTEXITCODE
+          Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
+          if ($code -ne 0) { exit $code }
+      - name: Package Windows portable ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $stage = "dist\GitHedgehog-$ver-windows-x86_64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target\release\git-hedgehog.exe $stage\
+          Copy-Item LICENSE, NOTICE, README.md $stage\
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\GitHedgehog-$ver-windows-x86_64.zip" -Force
+      - name: Attest Windows build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/GitHedgehog-*-windows-x86_64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows-x86_64
+          path: dist/GitHedgehog-*-windows-x86_64.zip
+
+  build-linux:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native GPUI & keyring build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake pkg-config clang \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
+            libsecret-1-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace unit tests
+        run: cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
+      - name: Build Linux release binary
+        run: cargo build --release --bin git-hedgehog
+      - name: Package Linux Tarball & Debian (.deb) package
+        shell: bash
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          CLEAN_VER="${{ needs.prepare.outputs.clean_version }}"
+          OS_SLUG="${{ matrix.os }}"
+
+          # 1. Portable .tar.gz
+          STAGE="dist/git-hedgehog-${VER}-${OS_SLUG}-x86_64"
+          mkdir -p "${STAGE}/bin" "${STAGE}/share/applications" "${STAGE}/share/icons/hicolor/512x512/apps"
+          cp target/release/git-hedgehog "${STAGE}/bin/"
+          cp assets/packaging/linux/git-hedgehog.desktop "${STAGE}/share/applications/"
+          cp assets/icons/app-icon.png "${STAGE}/share/icons/hicolor/512x512/apps/git-hedgehog.png"
+          cp LICENSE NOTICE README.md "${STAGE}/"
+          tar -czf "dist/GitHedgehog-${VER}-${OS_SLUG}-x86_64.tar.gz" -C dist "$(basename "${STAGE}")"
+
+          # 2. Native .deb installer
+          DEB_ROOT="dist/deb-root"
+          mkdir -p "${DEB_ROOT}/DEBIAN" \
+                   "${DEB_ROOT}/usr/bin" \
+                   "${DEB_ROOT}/usr/share/applications" \
+                   "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps" \
+                   "${DEB_ROOT}/usr/share/doc/git-hedgehog"
+          install -m 0755 target/release/git-hedgehog "${DEB_ROOT}/usr/bin/git-hedgehog"
+          install -m 0644 assets/packaging/linux/git-hedgehog.desktop "${DEB_ROOT}/usr/share/applications/git-hedgehog.desktop"
+          install -m 0644 assets/icons/app-icon.png "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/git-hedgehog.png"
+          install -m 0644 LICENSE "${DEB_ROOT}/usr/share/doc/git-hedgehog/LICENSE"
+          install -m 0644 NOTICE "${DEB_ROOT}/usr/share/doc/git-hedgehog/NOTICE"
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: git-hedgehog
+          Version: ${CLEAN_VER}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Depends: git, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, libsecret-1-0
+          Maintainer: GitHedgehog Contributors
+          Description: Ultra-lightweight native Rust & GPUI Git GUI client
+           GitHedgehog is a fast, cross-platform native desktop Git client
+           featuring a classic desktop layout, GPU-accelerated commit graph,
+           3-way merge conflict editor, interactive rebase GUI, and built-in terminal.
+          EOF
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "dist/git-hedgehog_${CLEAN_VER}_${OS_SLUG}_amd64.deb"
+      - name: Attest Linux build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/GitHedgehog-*-${{ matrix.os }}-x86_64.tar.gz
+            dist/git-hedgehog_*_${{ matrix.os }}_amd64.deb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.os }}-x86_64
+          path: |
+            dist/GitHedgehog-*-${{ matrix.os }}-x86_64.tar.gz
+            dist/git-hedgehog_*_${{ matrix.os }}_amd64.deb
+
+  build-macos:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace unit tests (host arch)
+        if: matrix.arch == 'arm64'
+        run: cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
+      - name: Build macOS release binary (${{ matrix.target }})
+        run: cargo build --release --target ${{ matrix.target }} --bin git-hedgehog
+      - name: Assemble, sign & optionally notarize macOS .app bundle
+        shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          CLEAN_VER="${{ needs.prepare.outputs.clean_version }}"
+          APP="dist/GitHedgehog.app"
+          ZIP_OUT="dist/GitHedgehog-${VER}-macos-${{ matrix.arch }}.zip"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/git-hedgehog" "$APP/Contents/MacOS/git-hedgehog"
+          chmod +x "$APP/Contents/MacOS/git-hedgehog"
+          cp assets/packaging/macos/Info.plist "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${CLEAN_VER}" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${CLEAN_VER}" "$APP/Contents/Info.plist"
+          cp LICENSE NOTICE "$APP/Contents/Resources/"
+
+          # Build full Retina macOS .icns iconset from app-icon.png
+          ICONSET="dist/AppIcon.iconset"
+          mkdir -p "$ICONSET"
+          sips -z 16 16     assets/icons/app-icon.png --out "$ICONSET/icon_16x16.png"
+          sips -z 32 32     assets/icons/app-icon.png --out "$ICONSET/icon_16x16@2x.png"
+          sips -z 32 32     assets/icons/app-icon.png --out "$ICONSET/icon_32x32.png"
+          sips -z 64 64     assets/icons/app-icon.png --out "$ICONSET/icon_32x32@2x.png"
+          sips -z 128 128   assets/icons/app-icon.png --out "$ICONSET/icon_128x128.png"
+          sips -z 256 256   assets/icons/app-icon.png --out "$ICONSET/icon_128x128@2x.png"
+          sips -z 256 256   assets/icons/app-icon.png --out "$ICONSET/icon_256x256.png"
+          sips -z 512 512   assets/icons/app-icon.png --out "$ICONSET/icon_256x256@2x.png"
+          sips -z 512 512   assets/icons/app-icon.png --out "$ICONSET/icon_512x512.png"
+          cp assets/icons/app-icon.png "$ICONSET/icon_512x512@2x.png"
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+
+          if [[ -n "$MACOS_CERT_P12_BASE64" && -n "$MACOS_SIGNING_IDENTITY" ]]; then
+            KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+            CERT_P12="$RUNNER_TEMP/cert.p12"
+            echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_P12"
+            security create-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN"
+            security unlock-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
+            security import "$CERT_P12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+            security list-keychain -d user -s "$KEYCHAIN"
+            codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$APP"
+            ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
+            if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+              xcrun notarytool submit "$ZIP_OUT" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                --wait
+              xcrun stapler staple "$APP"
+              rm -f "$ZIP_OUT"
+              ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
+            fi
+            rm -f "$CERT_P12"
+          else
+            codesign --force --deep --sign - "$APP"
+            ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
+          fi
+      - name: Attest macOS build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/GitHedgehog-*-macos-${{ matrix.arch }}.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/GitHedgehog-*-macos-${{ matrix.arch }}.zip
+
+  publish-release:
+    needs: [prepare, build-windows, build-linux, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums & optional GPG signatures
+        working-directory: release-assets
+        env:
+          GPG_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          GPG_PASS: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          if [[ -n "$GPG_KEY" ]]; then
+            echo "$GPG_KEY" | gpg --batch --import
+            GPG_ARGS=(--batch --yes --armor --detach-sign)
+            if [[ -n "$GPG_PASS" ]]; then
+              GPG_ARGS+=(--pinentry-mode loopback --passphrase "$GPG_PASS")
+            fi
+            gpg "${GPG_ARGS[@]}" SHA256SUMS.txt
+            for f in *.deb *.tar.gz; do
+              [[ -e "$f" ]] && gpg "${GPG_ARGS[@]}" "$f"
+            done
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: GitHedgehog ${{ needs.prepare.outputs.version }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease }}
+          generate_release_notes: true
+          body: |
+            ## GitHedgehog ${{ needs.prepare.outputs.version }}
+
+            Ultra-lightweight native **Rust + GPUI** desktop Git client (Apache-2.0).
+
+            ### Downloads
+            | Platform | Architecture | Package |
+            | :--- | :--- | :--- |
+            | **Windows 10 / 11** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-windows-x86_64.zip` |
+            | **Ubuntu 24.04 LTS** | `x86_64` | `git-hedgehog_${{ needs.prepare.outputs.clean_version }}_ubuntu-24.04_amd64.deb` / `.tar.gz` |
+            | **Ubuntu 22.04 LTS** | `x86_64` | `git-hedgehog_${{ needs.prepare.outputs.clean_version }}_ubuntu-22.04_amd64.deb` / `.tar.gz` |
+            | **macOS (Apple Silicon)** | `arm64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-macos-arm64.zip` |
+            | **macOS (Intel)** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-macos-x86_64.zip` |
+
+            ### Verification
+            ```bash
+            sha256sum -c SHA256SUMS.txt --ignore-missing
+            gh attestation verify <downloaded-file> --repo ${{ github.repository }}
+            ```
+          files: release-assets/*

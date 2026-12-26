@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="badgeBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#13223D"/>
+      <stop offset="100%" stop-color="#0A1222"/>
+    </linearGradient>
+    <linearGradient id="quillGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1D70F5"/>
+      <stop offset="55%" stop-color="#2684FF"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="bodyGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2ECF9"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Sleek Minimalist Squircle -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#badgeBg)"/>
+
+  <!-- Unified Swept 5-Quill Crest (anchored seamlessly behind body silhouette) -->
+  <path d="M126 164
+           L56 172 L34 134 L72 132
+           L46 92 L88 106
+           L78 58 L118 92
+           L126 50 L146 94
+           L174 68 L168 122 Z"
+        fill="url(#quillGrad)" stroke="url(#quillGrad)" stroke-width="5" stroke-linejoin="round"/>
+
+  <!-- Subtle Dark Seam Cut for Crisp Layer Separation -->
+  <path d="M62 175 C58 140, 84 106, 130 106 C168 106, 200 132, 220 158 C222 162, 220 168, 215 170 C190 183, 152 188, 108 188 C80 188, 65 184, 62 175 Z"
+        fill="#0A1222" stroke="#0A1222" stroke-width="10" stroke-linejoin="round"/>
+
+  <!-- Crisp Minimal Hedgehog Silhouette -->
+  <path d="M64 174
+           C60 142, 86 110, 130 110
+           C166 110, 198 134, 218 159
+           C220 162, 218 167, 214 169
+           C190 181, 152 186, 108 186
+           C82 186, 67 182, 64 174 Z"
+        fill="url(#bodyGrad)"/>
+
+  <!-- Single Minimal Eye -->
+  <circle cx="168" cy="147" r="7.2" fill="#0B1528"/>
+  <circle cx="170.4" cy="144.6" r="2.1" fill="#FFFFFF"/>
+
+  <!-- Signature Coral Nose Dot -->
+  <circle cx="217" cy="162" r="8" fill="#FF7A3D"/>
+</svg>

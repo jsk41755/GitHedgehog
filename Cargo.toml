@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hedgehog-core",
+    "crates/hedgehog-auth",
+    "crates/hedgehog-terminal",
+    "crates/hedgehog-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Ultra-lightweight, cross-platform native Git GUI client built with Rust and GPUI"
+
+[workspace.dependencies]
+# Core async & serialization
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "io-util", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "6"
+dotenvy = "0.15"
+
+# HTTP, OAuth2, Crypto, Keyring
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "charset", "http2", "system-proxy"] }
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+url = "2"
+open = "5.4"
+
+# Filesystem & Terminal
+notify = "9.0"
+portable-pty = "0.9"
+
+# UI (GPUI + GPUI Kit)
+gpui-kit = "1.1.0"
+
+# Internal crates
+hedgehog-core = { path = "crates/hedgehog-core" }
+hedgehog-auth = { path = "crates/hedgehog-auth" }
+hedgehog-terminal = { path = "crates/hedgehog-terminal" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

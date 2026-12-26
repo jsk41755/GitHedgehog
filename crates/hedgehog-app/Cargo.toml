@@ -1,0 +1,30 @@
+[package]
+name = "hedgehog-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "git-hedgehog"
+path = "src/main.rs"
+
+[dependencies]
+hedgehog-core.workspace = true
+hedgehog-auth.workspace = true
+hedgehog-terminal.workspace = true
+gpui-kit.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+directories.workspace = true
+open.workspace = true
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1.34"

@@ -1,0 +1,787 @@
+use crate::state::{GitHedgehogApp, ModalKind};
+use crate::theme::format_relative_time;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use hedgehog_auth::ProviderKind;
+use std::path::PathBuf;
+
+/// Multi-Repo Workspaces View (Synced with Supabase PostgreSQL or Local DB).
+pub fn render_workspaces_view(
+    app: &GitHedgehogApp,
+    cx: &mut Context<GitHedgehogApp>,
+) -> impl IntoElement {
+    let p = app.palette;
+    let l = app.language;
+    let workspaces = app.workspaces.clone();
+
+    v_flex()
+        .id("workspaces-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .p_6()
+        .gap_4()
+        .bg(p.bg_base)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child(l.t("Multi-Repo Workspaces", "멀티 저장소 워크스페이스")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(l.t(
+                                    "Group repositories for batch Fetch/Open and sync across Windows, Ubuntu & macOS.",
+                                    "여러 저장소를 그룹화하여 일괄 Fetch/열기 및 멀티 OS 동기화를 지원합니다.",
+                                )),
+                        ),
+                )
+                .child(
+                    Button::new("ws-create-btn")
+                        .primary()
+                        .small()
+                        .label(l.t("+ Create Workspace from Open Tabs", "+ 열린 탭으로 워크스페이스 생성"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal_secondary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal = ModalKind::CreateWorkspace;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .when(workspaces.is_empty(), |el| {
+            el.child(
+                v_flex()
+                    .p_6()
+                    .rounded_lg()
+                    .bg(p.bg_panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(l.t("No Workspaces yet", "생성된 워크스페이스가 없습니다")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(l.t(
+                                "Open repositories and click '+ Create Workspace' to group and sync them.",
+                                "저장소를 연 뒤 '+ 열린 탭으로 워크스페이스 생성' 버튼을 눌러 그룹을 만들어 보세요.",
+                            )),
+                    ),
+            )
+        })
+        .children(workspaces.into_iter().enumerate().map(|(idx, ws)| {
+            let paths = ws.repo_paths.clone();
+            v_flex()
+                .id(("ws-card", idx))
+                .p_4()
+                .rounded_lg()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.accent_blue)
+                                        .child(ws.name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(format!(
+                                            "{} · {} repo(s) · updated {}",
+                                            ws.description,
+                                            paths.len(),
+                                            format_relative_time(ws.updated_at)
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new(("ws-fetch", idx))
+                                        .secondary()
+                                        .xsmall()
+                                        .label("Batch Fetch All")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.batch_fetch_workspace(idx, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("ws-open-all", idx))
+                                        .primary()
+                                        .xsmall()
+                                        .label("Open All Repos")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            for p_str in &paths {
+                                                this.open_repo_path(PathBuf::from(p_str), cx);
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .children(ws.repo_paths.into_iter().map(|rp| {
+                    let rp_open = rp.clone();
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(p.bg_surface)
+                        .justify_between()
+                        .items_center()
+                        .child(div().text_xs().text_color(p.text_secondary).child(rp))
+                        .child(
+                            Button::new(SharedString::from(format!("open-ws-repo-{idx}-{rp_open}")))
+                                .ghost()
+                                .xsmall()
+                                .label("Open")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_repo_path(PathBuf::from(&rp_open), cx);
+                                })),
+                        )
+                }))
+        }))
+}
+
+/// Unified Launchpad View (GitHub Private Repos PRs & Issues + GitLab / Bitbucket / Jira / Trello tabs).
+pub fn render_launchpad_view(
+    app: &GitHedgehogApp,
+    cx: &mut Context<GitHedgehogApp>,
+) -> impl IntoElement {
+    let p = app.palette;
+    let l = app.language;
+    let filter = app.launchpad_filter;
+    let items: Vec<_> = app
+        .launchpad_items
+        .iter()
+        .filter(|it| filter.is_none_or(|f| it.provider == f))
+        .cloned()
+        .collect();
+    let gh_connected = app.github_token.is_some();
+
+    v_flex()
+        .id("launchpad-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .p_6()
+        .gap_4()
+        .bg(p.bg_base)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child(l.t("Launchpad — PRs & Issues Hub", "런치패드 — PR 및 이슈 허브")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(l.t(
+                                    "Review Pull Requests, checkout PR branches, or create branches directly from Issues.",
+                                    "Pull Request를 검토·체크아웃하거나 이슈에서 바로 브랜치를 생성하세요.",
+                                )),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .when(!gh_connected, |el| {
+                            el.child(
+                                Button::new("lp-connect-gh")
+                                    .primary()
+                                    .small()
+                                    .label(l.t("Sign in with GitHub", "GitHub 로그인"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.sign_in_with_github(cx))),
+                            )
+                        })
+                        .child(
+                            Button::new("lp-refresh")
+                                .secondary()
+                                .small()
+                                .label(l.t("↻ Sync PRs & Issues", "↻ PR 및 이슈 동기화"))
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh_repo_github_prs(cx))),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_1p5()
+                .child(provider_pill("lp-all", l.t("All", "전체"), filter.is_none(), None, cx))
+                .child(provider_pill("lp-gh", "GitHub", filter == Some(ProviderKind::GitHub), Some(ProviderKind::GitHub), cx))
+                .child(provider_pill("lp-gl", "GitLab", filter == Some(ProviderKind::GitLab), Some(ProviderKind::GitLab), cx))
+                .child(provider_pill("lp-bb", "Bitbucket", filter == Some(ProviderKind::Bitbucket), Some(ProviderKind::Bitbucket), cx))
+                .child(provider_pill("lp-jr", "Jira", filter == Some(ProviderKind::Jira), Some(ProviderKind::Jira), cx))
+                .child(provider_pill("lp-tr", "Trello", filter == Some(ProviderKind::Trello), Some(ProviderKind::Trello), cx)),
+        )
+        .when(items.is_empty(), |el| {
+            el.child(
+                v_flex()
+                    .p_6()
+                    .rounded_lg()
+                    .bg(p.bg_panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(l.t("No Pull Requests or Issues loaded", "불러온 PR이나 이슈가 없습니다")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(l.t(
+                                "Sign in with GitHub and open a GitHub repository (public or private) to populate Launchpad.",
+                                "GitHub 계정으로 로그인한 뒤 공개/비공개 GitHub 저장소를 열면 자동으로 표시됩니다.",
+                            )),
+                    ),
+            )
+        })
+        .children(items.into_iter().enumerate().map(|(i, item)| {
+            let web_url = item.web_url.clone();
+            let head_br = item.head_branch.clone();
+            let suggested = item.suggested_branch_name();
+            let is_pr = item.is_pr;
+
+            h_flex()
+                .id(("lp-item", i))
+                .p_3()
+                .rounded_md()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded_sm()
+                                        .bg(if is_pr { p.accent_green } else { p.accent_purple })
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(if is_pr { "PR" } else { "ISSUE" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.accent_blue)
+                                        .child(format!("{} {}", item.repo_full_name, item.number)),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(item.title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(format!(
+                                    "{} · by @{} · {}",
+                                    item.provider.label(),
+                                    item.author,
+                                    item.status
+                                )),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .when(is_pr && head_br.is_some(), |row| {
+                            let br = head_br.clone().unwrap();
+                            row.child(
+                                Button::new(("lp-co", i))
+                                    .secondary()
+                                    .xsmall()
+                                    .label("Checkout Branch")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.checkout_ref(&br, cx);
+                                    })),
+                            )
+                        })
+                        .when(!is_pr, |row| {
+                            row.child(
+                                Button::new(("lp-new-br", i))
+                                    .secondary()
+                                    .xsmall()
+                                    .label("Create Branch")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.create_branch(&suggested, None, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(("lp-web", i))
+                                .ghost()
+                                .xsmall()
+                                .label("Open Web ↗")
+                                .on_click(move |_, _, _| {
+                                    let _ = open::that(&web_url);
+                                }),
+                        ),
+                )
+        }))
+}
+
+fn provider_pill(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    target: Option<ProviderKind>,
+    cx: &mut Context<GitHedgehogApp>,
+) -> impl IntoElement {
+    let btn = Button::new(id).xsmall().label(label);
+    let btn = if active { btn.primary() } else { btn.secondary() };
+    btn.on_click(cx.listener(move |this, _, _, cx| {
+        this.launchpad_filter = target;
+        cx.notify();
+    }))
+}
+
+/// Cloud Patches View (Share & apply WIP patches securely via Supabase PostgreSQL).
+pub fn render_cloud_patches_view(
+    app: &GitHedgehogApp,
+    cx: &mut Context<GitHedgehogApp>,
+) -> impl IntoElement {
+    let p = app.palette;
+    let l = app.language;
+    let patches = app.cloud_patches.clone();
+
+    v_flex()
+        .id("cloud-patches-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .p_6()
+        .gap_4()
+        .bg(p.bg_base)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child(l.t("Cloud Patches", "클라우드 패치")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(l.t(
+                                    "Share WIP diffs securely without pushing temporary branches.",
+                                    "임시 브랜치를 푸시하지 않고 작업 중인 변경 사항(WIP Diff)을 안전하게 공유하세요.",
+                                )),
+                        ),
+                )
+                .child(
+                    Button::new("cp-create")
+                        .primary()
+                        .small()
+                        .label(l.t("+ Create Cloud Patch from WIP", "+ 현재 변경 사항으로 패치 생성"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal_secondary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal = ModalKind::CreateCloudPatch;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .when(patches.is_empty(), |el| {
+            el.child(
+                v_flex()
+                    .p_6()
+                    .rounded_lg()
+                    .bg(p.bg_panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(l.t("No Cloud Patches yet", "저장된 클라우드 패치가 없습니다")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(l.t(
+                                "Package uncommitted working-tree changes into a shareable Cloud Patch.",
+                                "커밋되지 않은 워킹 트리 변경 사항을 공유 가능한 클라우드 패치로 패키징할 수 있습니다.",
+                            )),
+                    ),
+            )
+        })
+        .children(patches.into_iter().enumerate().map(|(i, cp)| {
+            let line_count = cp.patch_content.lines().count();
+            v_flex()
+                .id(("cp-card", i))
+                .p_4()
+                .rounded_lg()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_sm()
+                                        .bg(p.accent_blue)
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(cp.share_code.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_primary)
+                                        .child(cp.title),
+                                ),
+                        )
+                        .child(
+                            Button::new(("cp-apply", i))
+                                .primary()
+                                .xsmall()
+                                .label("Apply to Active Repo")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_cloud_patch(i, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(format!(
+                            "Repo: {} ({}) · Author: {} · {} diff lines · {}",
+                            cp.repo_name,
+                            cp.base_branch,
+                            cp.author_email,
+                            line_count,
+                            format_relative_time(cp.created_at)
+                        )),
+                )
+        }))
+}
+
+/// Clean Settings View (ZERO credential/API-key text inputs).
+pub fn render_settings_view(
+    app: &GitHedgehogApp,
+    cx: &mut Context<GitHedgehogApp>,
+) -> impl IntoElement {
+    let p = app.palette;
+    let l = app.language;
+    let session = app.auth_session.clone();
+    let is_github_signed_in = session.as_ref().is_some_and(|s| !s.is_offline_local);
+    let gh_repo_count = app.github_repos.len();
+    let gh_private_count = app.github_repos.iter().filter(|r| r.private).count();
+    let repo_user = app
+        .active_repo()
+        .map(|r| {
+            format!(
+                "{} <{}> · {}: {} ({})",
+                r.summary.user_name,
+                r.summary.user_email,
+                l.t("Commit Signing", "커밋 서명"),
+                if r.summary.signing_enabled {
+                    l.t("Enabled", "활성화")
+                } else {
+                    l.t("Disabled", "비활성화")
+                },
+                r.summary.signing_format
+            )
+        })
+        .unwrap_or_else(|| {
+            l.t(
+                "Open a repository to view Git user & signing configuration.",
+                "저장소를 열면 Git 사용자 정보 및 서명 설정을 확인할 수 있습니다.",
+            )
+            .into()
+        });
+
+    let btn_en = Button::new("set-lang-en").xsmall().label("English");
+    let btn_en = if l == crate::i18n::AppLanguage::En {
+        btn_en.primary()
+    } else {
+        btn_en.secondary()
+    };
+    let btn_ko = Button::new("set-lang-ko").xsmall().label("한국어");
+    let btn_ko = if l == crate::i18n::AppLanguage::Ko {
+        btn_ko.primary()
+    } else {
+        btn_ko.secondary()
+    };
+
+    v_flex()
+        .id("settings-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .p_6()
+        .gap_4()
+        .bg(p.bg_base)
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_primary)
+                .child(l.t("Settings & Account", "설정 및 계정")),
+        )
+        // Card 1: Unified GitHub Account (App Login + Private Repos + PR/Issues + Cloud Sync)
+        .child(
+            v_flex()
+                .p_4()
+                .rounded_lg()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .gap_2p5()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_primary)
+                                        .child(l.t("GitHub Account", "GitHub 계정")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(l.t(
+                                            "Single sign-in for Private Repositories, Pull Requests, Issues, Workspaces, and Cloud Patches. Tokens are stored in your OS Keyring.",
+                                            "한 번의 로그인으로 Private 레포지토리, PR/이슈, 워크스페이스, 클라우드 패치를 모두 사용합니다. 토큰은 OS 키체인에 안전하게 보관됩니다.",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("set-gh-login")
+                                        .primary()
+                                        .xsmall()
+                                        .label(if is_github_signed_in {
+                                            l.t("Reconnect GitHub", "GitHub 다시 연결")
+                                        } else {
+                                            l.t("Sign in with GitHub", "GitHub 로그인")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sign_in_with_github(cx);
+                                        })),
+                                )
+                                .when(session.is_some(), |row| {
+                                    row.child(
+                                        Button::new("set-signout")
+                                            .danger()
+                                            .xsmall()
+                                            .label(l.t("Sign Out", "로그아웃"))
+                                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if is_github_signed_in { p.accent_green } else { p.text_secondary })
+                        .child(match &session {
+                            Some(s) if !s.is_offline_local => match l {
+                                crate::i18n::AppLanguage::En => format!(
+                                    "Signed in as @{} ({}) — {} repos ({} private) accessible",
+                                    s.github_username, s.email, gh_repo_count, gh_private_count
+                                ),
+                                crate::i18n::AppLanguage::Ko => format!(
+                                    "@{} ({}) 계정으로 로그인됨 — 저장소 {}개 (Private {}개) 접근 가능",
+                                    s.github_username, s.email, gh_repo_count, gh_private_count
+                                ),
+                            },
+                            Some(_) => l.t("Active Session: Local Offline Mode", "현재 세션: 로컬 오프라인 모드").into(),
+                            None => l.t("Not signed in", "로그인되지 않음").into(),
+                        }),
+                ),
+        )
+        // Card 2: Language Switcher (English / 한국어)
+        .child(
+            v_flex()
+                .p_4()
+                .rounded_lg()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_primary)
+                                        .child(l.t("Language", "언어 설정 (Language)")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(l.t(
+                                            "Switch display language immediately. Your preference is saved automatically.",
+                                            "앱 표시 언어를 즉시 전환합니다. 선택한 언어는 자동으로 저장됩니다.",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(btn_en.on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_language(crate::i18n::AppLanguage::En, cx);
+                                })))
+                                .child(btn_ko.on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_language(crate::i18n::AppLanguage::Ko, cx);
+                                }))),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(format!(
+                            "{}: {}",
+                            l.t("Current language", "현재 언어"),
+                            l.display_name()
+                        )),
+                ),
+        )
+        // Card 3: Git Identity & Appearance
+        .child(
+            v_flex()
+                .p_4()
+                .rounded_lg()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .gap_2p5()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child(l.t("Appearance & Native Git Engine", "화면 테마 및 네이티브 Git 엔진")),
+                        )
+                        .child(
+                            Button::new("set-toggle-theme")
+                                .secondary()
+                                .xsmall()
+                                .icon(if p.is_dark {
+                                    gpui_kit::component::IconName::Sun
+                                } else {
+                                    gpui_kit::component::IconName::Moon
+                                })
+                                .label(if p.is_dark {
+                                    l.t("Switch to Crisp Light", "라이트 테마로 전환")
+                                } else {
+                                    l.t("Switch to Midnight Dark", "다크 테마로 전환")
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_theme(window, cx);
+                                })),
+                        ),
+                )
+                .child(div().text_xs().text_color(p.text_secondary).child(repo_user))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(format!(
+                            "Runtime: Pure Rust + GPUI 0.3 GPU Renderer ({}) · Native Git Binary · Virtualized Commit Graph · OS Keyring · Apache-2.0",
+                            std::env::consts::OS
+                        )),
+                ),
+        )
+}

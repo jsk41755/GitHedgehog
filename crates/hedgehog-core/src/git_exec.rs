@@ -1,0 +1,1131 @@
+use crate::diff::{build_hunk_patch, build_line_patch, parse_unified_diff};
+use crate::error::{HedgehogError, Result};
+use crate::graph::compute_commit_graph_layout;
+use crate::models::{
+    BlameLine, CommitNode, FileChange, FileChangeKind, FileDiff, GitRef, HookInfo, LfsFileInfo,
+    PullMode, RefKind, RemoteInfo, RepoState, RepoSummary, ResetMode, StashEntry, SubmoduleInfo,
+    WorkingTreeStatus, WorktreeInfo,
+};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Core Git executable engine.
+/// Runs native `git` commands with zero console flash on Windows,
+/// machine-readable plumbing/porcelain flags, and optional ephemeral OAuth credentials.
+#[derive(Debug, Clone)]
+pub struct GitEngine {
+    pub repo_path: PathBuf,
+    git_binary: PathBuf,
+    auth_token: Option<String>,
+    auth_username: Option<String>,
+}
+
+impl GitEngine {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let git_binary = detect_git_binary()?;
+        let raw = path.as_ref().to_path_buf();
+        let engine = Self {
+            repo_path: raw.clone(),
+            git_binary,
+            auth_token: None,
+            auth_username: None,
+        };
+        let toplevel = engine
+            .run_git(&["rev-parse", "--show-toplevel"])
+            .map_err(|_| HedgehogError::NotARepository(raw.display().to_string()))?;
+        let root = PathBuf::from(toplevel.trim());
+        Ok(Self {
+            repo_path: root,
+            ..engine
+        })
+    }
+
+    pub fn with_github_token(mut self, username: impl Into<String>, token: impl Into<String>) -> Self {
+        self.auth_username = Some(username.into());
+        self.auth_token = Some(token.into());
+        self
+    }
+
+    pub fn set_github_token(&mut self, username: Option<String>, token: Option<String>) {
+        self.auth_username = username;
+        self.auth_token = token;
+    }
+
+    pub fn init_repo<P: AsRef<Path>>(path: P, default_branch: &str) -> Result<Self> {
+        let git_binary = detect_git_binary()?;
+        std::fs::create_dir_all(path.as_ref())?;
+        let mut cmd = base_command(&git_binary);
+        cmd.current_dir(path.as_ref())
+            .args(["init", "-b", default_branch]);
+        exec_checked(cmd, "git init")?;
+        Self::open(path)
+    }
+
+    /// Clones a public or private Git repository (supports GitHub OAuth token injection
+    /// via ephemeral GIT_ASKPASS without ever storing secrets in `.git/config`).
+    pub fn clone_repo<P: AsRef<Path>>(
+        url: &str,
+        dest: P,
+        github_token: Option<&str>,
+    ) -> Result<Self> {
+        let git_binary = detect_git_binary()?;
+        if let Some(parent) = dest.as_ref().parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let askpass = if let Some(tok) = github_token {
+            Some(EphemeralAskpass::create("x-access-token", tok)?)
+        } else {
+            None
+        };
+
+        let mut cmd = base_command(&git_binary);
+        cmd.args(["clone", "--progress", url])
+            .arg(dest.as_ref());
+        if let Some(ref ap) = askpass {
+            ap.apply(&mut cmd);
+        }
+        exec_checked(cmd, "git clone")?;
+        drop(askpass);
+        Self::open(dest)
+    }
+
+    /// Runs a git command in `self.repo_path` and returns UTF-8 stdout.
+    pub fn run_git(&self, args: &[&str]) -> Result<String> {
+        self.run_git_with_auth(args, false)
+    }
+
+    pub fn run_git_network(&self, args: &[&str]) -> Result<String> {
+        self.run_git_with_auth(args, true)
+    }
+
+    fn run_git_with_auth(&self, args: &[&str], use_auth: bool) -> Result<String> {
+        let askpass = if use_auth {
+            if let Some(ref token) = self.auth_token {
+                let user = self.auth_username.as_deref().unwrap_or("x-access-token");
+                Some(EphemeralAskpass::create(user, token)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut cmd = base_command(&self.git_binary);
+        cmd.current_dir(&self.repo_path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(args);
+        if let Some(ref ap) = askpass {
+            ap.apply(&mut cmd);
+        }
+        let label = format!("git {}", args.join(" "));
+        let out = exec_checked(cmd, &label);
+        drop(askpass);
+        out
+    }
+
+    pub fn run_git_with_stdin(&self, args: &[&str], stdin_data: &str) -> Result<String> {
+        let mut cmd = base_command(&self.git_binary);
+        cmd.current_dir(&self.repo_path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_data.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            return Err(HedgehogError::GitCommandFailed {
+                command: format!("git {}", args.join(" ")),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Reads repository summary (HEAD, branch, ahead/behind, state, GitFlow/LFS/signing config).
+    pub fn summary(&self) -> Result<RepoSummary> {
+        let name = self
+            .repo_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("repository")
+            .to_string();
+
+        let head_oid = self
+            .run_git(&["rev-parse", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let sym_branch = self
+            .run_git(&["symbolic-ref", "--short", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let is_detached = sym_branch.is_none() && head_oid.is_some();
+
+        let (ahead, behind) = self.head_ahead_behind().unwrap_or((0, 0));
+        let state = self.detect_repo_state();
+
+        let gitflow_initialized = self
+            .run_git(&["config", "--get", "gitflow.branch.master"])
+            .is_ok();
+        let lfs_installed = self.run_git(&["lfs", "version"]).is_ok();
+
+        let user_name = self
+            .run_git(&["config", "user.name"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let user_email = self
+            .run_git(&["config", "user.email"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let signing_enabled = self
+            .run_git(&["config", "--bool", "commit.gpgsign"])
+            .map(|s| s.trim() == "true")
+            .unwrap_or(false);
+        let signing_format = self
+            .run_git(&["config", "gpg.format"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "openpgp".to_string());
+
+        Ok(RepoSummary {
+            path: self.repo_path.clone(),
+            name,
+            head_branch: sym_branch,
+            head_oid,
+            is_detached,
+            state,
+            ahead,
+            behind,
+            gitflow_initialized,
+            lfs_installed,
+            user_name,
+            user_email,
+            signing_enabled,
+            signing_format,
+        })
+    }
+
+    fn head_ahead_behind(&self) -> Result<(usize, usize)> {
+        let out = self.run_git(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])?;
+        let mut parts = out.split_whitespace();
+        let ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        Ok((ahead, behind))
+    }
+
+    pub fn detect_repo_state(&self) -> RepoState {
+        let git_dir = self
+            .run_git(&["rev-parse", "--git-dir"])
+            .map(|s| {
+                let p = PathBuf::from(s.trim());
+                if p.is_absolute() {
+                    p
+                } else {
+                    self.repo_path.join(p)
+                }
+            })
+            .unwrap_or_else(|_| self.repo_path.join(".git"));
+
+        if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+            RepoState::Rebasing
+        } else if git_dir.join("MERGE_HEAD").exists() {
+            RepoState::Merging
+        } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+            RepoState::CherryPicking
+        } else if git_dir.join("REVERT_HEAD").exists() {
+            RepoState::Reverting
+        } else if git_dir.join("BISECT_LOG").exists() {
+            RepoState::Bisecting
+        } else {
+            RepoState::Clean
+        }
+    }
+
+    /// Lists all local branches, remote branches, and tags with ahead/behind info.
+    pub fn list_refs(&self) -> Result<Vec<GitRef>> {
+        let fmt = "%(refname)\x1f%(refname:short)\x1f%(objectname)\x1f%(HEAD)\x1f%(upstream:short)\x1f%(upstream:track)";
+        let out = self.run_git(&["for-each-ref", &format!("--format={fmt}"), "refs/heads", "refs/remotes", "refs/tags"])?;
+        let mut refs = Vec::new();
+        for line in out.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() < 6 {
+                continue;
+            }
+            let full_name = parts[0].to_string();
+            let name = parts[1].to_string();
+            let oid = parts[2].to_string();
+            let is_current = parts[3].trim() == "*";
+            let upstream = if parts[4].is_empty() {
+                None
+            } else {
+                Some(parts[4].to_string())
+            };
+            let (ahead, behind) = parse_track_counts(parts[5]);
+
+            let kind = if full_name.starts_with("refs/heads/") {
+                RefKind::LocalBranch
+            } else if full_name.starts_with("refs/remotes/") {
+                if name.ends_with("/HEAD") {
+                    continue;
+                }
+                RefKind::RemoteBranch
+            } else if full_name.starts_with("refs/tags/") {
+                RefKind::Tag
+            } else {
+                continue;
+            };
+
+            refs.push(GitRef {
+                name,
+                full_name,
+                kind,
+                oid,
+                is_current,
+                upstream,
+                ahead,
+                behind,
+            });
+        }
+        Ok(refs)
+    }
+
+    pub fn list_remotes(&self) -> Result<Vec<RemoteInfo>> {
+        let out = self.run_git(&["remote", "-v"])?;
+        let mut map: HashMap<String, RemoteInfo> = HashMap::new();
+        for line in out.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let name = parts[0].to_string();
+            let url = parts[1].to_string();
+            let dir = parts[2];
+            let entry = map.entry(name.clone()).or_insert(RemoteInfo {
+                name,
+                fetch_url: url.clone(),
+                push_url: url.clone(),
+            });
+            if dir.contains("fetch") {
+                entry.fetch_url = url;
+            } else if dir.contains("push") {
+                entry.push_url = url;
+            }
+        }
+        let mut list: Vec<_> = map.into_values().collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(list)
+    }
+
+    pub fn add_remote(&self, name: &str, url: &str) -> Result<()> {
+        self.run_git(&["remote", "add", name, url])?;
+        Ok(())
+    }
+
+    pub fn remove_remote(&self, name: &str) -> Result<()> {
+        self.run_git(&["remote", "remove", name])?;
+        Ok(())
+    }
+
+    /// Loads paginated commits (default 500 per page for low memory footprint)
+    /// and computes straight-line swimlane DAG graph layout.
+    pub fn load_commit_graph(
+        &self,
+        limit: usize,
+        skip: usize,
+        search_query: Option<&str>,
+    ) -> Result<Vec<CommitNode>> {
+        let all_refs = self.list_refs().unwrap_or_default();
+        let mut refs_by_oid: HashMap<String, Vec<GitRef>> = HashMap::new();
+        for r in all_refs {
+            refs_by_oid.entry(r.oid.clone()).or_default().push(r);
+        }
+
+        // Format fields separated by Unit Separator (\x1f) and records by Record Separator (\x1e)
+        let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s%x1f%b%x1f%G?%x1e";
+        let limit_str = limit.to_string();
+        let skip_str = skip.to_string();
+
+        let mut args = vec![
+            "log",
+            "--all",
+            "--topo-order",
+            "-n",
+            &limit_str,
+            "--skip",
+            &skip_str,
+            format_arg,
+        ];
+        let grep_flag;
+        if let Some(q) = search_query.filter(|s| !s.trim().is_empty()) {
+            grep_flag = format!("--grep={}", q.trim());
+            args.push("--regexp-ignore-case");
+            args.push(&grep_flag);
+        }
+
+        let raw = match self.run_git(&args) {
+            Ok(s) => s,
+            Err(HedgehogError::GitCommandFailed { ref stderr, .. })
+                if stderr.contains("does not have any commits yet") =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e),
+        };
+
+        let mut commits = Vec::new();
+        for record in raw.split('\x1e') {
+            let trimmed = record.trim_start_matches(['\n', '\r']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split('\x1f').collect();
+            if fields.len() < 9 {
+                continue;
+            }
+            let oid = fields[0].trim().to_string();
+            let short_oid = fields[1].trim().to_string();
+            let parents: Vec<String> = fields[2]
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
+            let author_name = fields[3].to_string();
+            let author_email = fields[4].to_string();
+            let timestamp = fields[5].trim().parse::<i64>().unwrap_or(0);
+            let subject = fields[6].to_string();
+            let body = fields[7].trim().to_string();
+            let sig_status = fields[8].trim();
+            let is_signed = matches!(sig_status, "G" | "U" | "X" | "Y" | "R");
+
+            let refs = refs_by_oid.remove(&oid).unwrap_or_default();
+
+            commits.push(CommitNode {
+                oid,
+                short_oid,
+                parents,
+                author_name,
+                author_email,
+                timestamp,
+                subject,
+                body,
+                refs,
+                is_signed,
+                lane: 0,
+                color_idx: 0,
+                incoming_edges: Vec::new(),
+                outgoing_edges: Vec::new(),
+                max_lanes: 1,
+            });
+        }
+
+        compute_commit_graph_layout(&mut commits);
+        Ok(commits)
+    }
+
+    /// Reads working tree status using `git status --porcelain=v1 -uall`.
+    pub fn working_tree_status(&self) -> Result<WorkingTreeStatus> {
+        let out = self.run_git(&["status", "--porcelain=v1", "-uall"])?;
+        let mut status = WorkingTreeStatus::default();
+
+        for line in out.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let bytes = line.as_bytes();
+            let x = bytes[0] as char;
+            let y = bytes[1] as char;
+            let raw_path = line[3..].trim();
+
+            let (old_path, path) = if let Some((a, b)) = raw_path.split_once(" -> ") {
+                (
+                    Some(unquote_git_path(a)),
+                    unquote_git_path(b),
+                )
+            } else {
+                (None, unquote_git_path(raw_path))
+            };
+
+            // Conflict combinations: DD, AU, UD, UA, DU, AA, UU
+            if matches!(
+                (x, y),
+                ('D', 'D')
+                    | ('A', 'U')
+                    | ('U', 'D')
+                    | ('U', 'A')
+                    | ('D', 'U')
+                    | ('A', 'A')
+                    | ('U', 'U')
+            ) {
+                status.conflicted.push(FileChange {
+                    path,
+                    old_path,
+                    kind: FileChangeKind::Unmerged,
+                    staged: false,
+                });
+                continue;
+            }
+
+            if x == '?' && y == '?' {
+                status.unstaged.push(FileChange {
+                    path,
+                    old_path: None,
+                    kind: FileChangeKind::Untracked,
+                    staged: false,
+                });
+                continue;
+            }
+
+            if x != ' ' && x != '?' {
+                status.staged.push(FileChange {
+                    path: path.clone(),
+                    old_path: old_path.clone(),
+                    kind: char_to_change_kind(x),
+                    staged: true,
+                });
+            }
+
+            if y != ' ' && y != '?' {
+                status.unstaged.push(FileChange {
+                    path,
+                    old_path,
+                    kind: char_to_change_kind(y),
+                    staged: false,
+                });
+            }
+        }
+
+        Ok(status)
+    }
+
+    // --- Staging & Diff ---
+
+    pub fn stage_file(&self, path: &str) -> Result<()> {
+        self.run_git(&["add", "--", path])?;
+        Ok(())
+    }
+
+    pub fn stage_all(&self) -> Result<()> {
+        self.run_git(&["add", "-A"])?;
+        Ok(())
+    }
+
+    pub fn unstage_file(&self, path: &str) -> Result<()> {
+        // Works even on initial unborn branch
+        if self.run_git(&["reset", "HEAD", "--", path]).is_err() {
+            self.run_git(&["rm", "--cached", "--", path])?;
+        }
+        Ok(())
+    }
+
+    pub fn unstage_all(&self) -> Result<()> {
+        if self.run_git(&["reset", "HEAD"]).is_err() {
+            self.run_git(&["rm", "-r", "--cached", "."])?;
+        }
+        Ok(())
+    }
+
+    pub fn discard_file(&self, path: &str, is_untracked: bool) -> Result<()> {
+        if is_untracked {
+            let full = self.repo_path.join(path);
+            if full.is_dir() {
+                std::fs::remove_dir_all(full)?;
+            } else if full.exists() {
+                std::fs::remove_file(full)?;
+            }
+        } else {
+            self.run_git(&["checkout", "--", path])?;
+        }
+        Ok(())
+    }
+
+    /// Returns the diff of a single working tree file (staged or unstaged).
+    pub fn file_diff(&self, path: &str, staged: bool, is_untracked: bool) -> Result<FileDiff> {
+        if is_untracked {
+            let full = self.repo_path.join(path);
+            let content = std::fs::read_to_string(&full).unwrap_or_default();
+            let lines: Vec<_> = content
+                .lines()
+                .enumerate()
+                .map(|(i, l)| crate::models::DiffLine {
+                    kind: crate::models::DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(i + 1),
+                    content: l.to_string(),
+                })
+                .collect();
+            let additions = lines.len();
+            return Ok(FileDiff {
+                path: path.to_string(),
+                old_path: None,
+                header_lines: vec![
+                    format!("diff --git a/{path} b/{path}"),
+                    "new file mode 100644".to_string(),
+                    "--- /dev/null".to_string(),
+                    format!("+++ b/{path}"),
+                ],
+                is_binary: false,
+                hunks: vec![crate::models::DiffHunk {
+                    index: 0,
+                    header: format!("@@ -0,0 +1,{additions} @@"),
+                    old_start: 0,
+                    old_count: 0,
+                    new_start: 1,
+                    new_count: additions,
+                    lines,
+                }],
+                additions,
+                deletions: 0,
+            });
+        }
+
+        let raw = if staged {
+            self.run_git(&["diff", "--cached", "--no-color", "-U3", "--", path])?
+        } else {
+            self.run_git(&["diff", "--no-color", "-U3", "--", path])?
+        };
+
+        let mut parsed = parse_unified_diff(&raw);
+        Ok(parsed.pop().unwrap_or(FileDiff {
+            path: path.to_string(),
+            old_path: None,
+            header_lines: Vec::new(),
+            is_binary: false,
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+        }))
+    }
+
+    pub fn stage_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
+        let patch = build_hunk_patch(file, hunk_index)?;
+        self.run_git_with_stdin(&["apply", "--cached", "--unidiff-zero"], &patch)?;
+        Ok(())
+    }
+
+    pub fn unstage_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
+        let patch = build_hunk_patch(file, hunk_index)?;
+        self.run_git_with_stdin(&["apply", "--cached", "-R", "--unidiff-zero"], &patch)?;
+        Ok(())
+    }
+
+    pub fn discard_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
+        let patch = build_hunk_patch(file, hunk_index)?;
+        self.run_git_with_stdin(&["apply", "-R", "--unidiff-zero"], &patch)?;
+        Ok(())
+    }
+
+    pub fn stage_lines(&self, file: &FileDiff, hunk_index: usize, line_indices: &[usize]) -> Result<()> {
+        let patch = build_line_patch(file, hunk_index, line_indices, false)?;
+        self.run_git_with_stdin(&["apply", "--cached", "--unidiff-zero"], &patch)?;
+        Ok(())
+    }
+
+    pub fn unstage_lines(&self, file: &FileDiff, hunk_index: usize, line_indices: &[usize]) -> Result<()> {
+        let patch = build_line_patch(file, hunk_index, line_indices, true)?;
+        self.run_git_with_stdin(&["apply", "--cached", "-R", "--unidiff-zero"], &patch)?;
+        Ok(())
+    }
+
+    /// Loads diff files for a specific commit (lazy-loaded only when selected).
+    pub fn commit_diff(&self, oid: &str) -> Result<Vec<FileDiff>> {
+        let raw = self.run_git(&["show", "--format=", "--no-color", "-U3", oid])?;
+        Ok(parse_unified_diff(&raw))
+    }
+
+    /// Creates a raw unified patch of all current working changes (for Cloud Patches / Undo).
+    pub fn export_wip_patch(&self) -> Result<String> {
+        let mut patch = self.run_git(&["diff", "HEAD", "--no-color"])?;
+        if patch.trim().is_empty() {
+            patch = self.run_git(&["diff", "--no-color"])?;
+        }
+        Ok(patch)
+    }
+
+    pub fn apply_patch(&self, patch_content: &str) -> Result<()> {
+        self.run_git_with_stdin(&["apply", "--3way"], patch_content)?;
+        Ok(())
+    }
+
+    // --- Commits, Branches, Tags, Remotes ---
+
+    pub fn commit(&self, message: &str, amend: bool, sign: bool) -> Result<String> {
+        let mut args = vec!["commit", "-m", message];
+        if amend {
+            args.push("--amend");
+        }
+        if sign {
+            args.push("-S");
+        }
+        self.run_git(&args)
+    }
+
+    pub fn checkout(&self, target: &str) -> Result<()> {
+        self.run_git(&["checkout", target])?;
+        Ok(())
+    }
+
+    pub fn create_branch(&self, name: &str, start_point: Option<&str>, checkout: bool) -> Result<()> {
+        if checkout {
+            if let Some(sp) = start_point {
+                self.run_git(&["checkout", "-b", name, sp])?;
+            } else {
+                self.run_git(&["checkout", "-b", name])?;
+            }
+        } else if let Some(sp) = start_point {
+            self.run_git(&["branch", name, sp])?;
+        } else {
+            self.run_git(&["branch", name])?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_branch(&self, name: &str, force: bool) -> Result<()> {
+        let flag = if force { "-D" } else { "-d" };
+        self.run_git(&["branch", flag, name])?;
+        Ok(())
+    }
+
+    pub fn rename_branch(&self, old_name: &str, new_name: &str) -> Result<()> {
+        self.run_git(&["branch", "-m", old_name, new_name])?;
+        Ok(())
+    }
+
+    pub fn create_tag(&self, name: &str, target_oid: &str, message: Option<&str>) -> Result<()> {
+        if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
+            self.run_git(&["tag", "-a", name, target_oid, "-m", msg])?;
+        } else {
+            self.run_git(&["tag", name, target_oid])?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_tag(&self, name: &str) -> Result<()> {
+        self.run_git(&["tag", "-d", name])?;
+        Ok(())
+    }
+
+    pub fn merge(&self, branch: &str, no_ff: bool) -> Result<String> {
+        let mut args = vec!["merge"];
+        if no_ff {
+            args.push("--no-ff");
+        }
+        args.push(branch);
+        self.run_git(&args)
+    }
+
+    pub fn merge_abort(&self) -> Result<()> {
+        self.run_git(&["merge", "--abort"])?;
+        Ok(())
+    }
+
+    pub fn cherry_pick(&self, oid: &str) -> Result<String> {
+        self.run_git(&["cherry-pick", oid])
+    }
+
+    pub fn revert_commit(&self, oid: &str) -> Result<String> {
+        self.run_git(&["revert", "--no-edit", oid])
+    }
+
+    pub fn reset(&self, oid: &str, mode: ResetMode) -> Result<()> {
+        self.run_git(&["reset", mode.flag(), oid])?;
+        Ok(())
+    }
+
+    pub fn fetch_all(&self) -> Result<String> {
+        self.run_git_network(&["fetch", "--all", "--prune", "--tags"])
+    }
+
+    pub fn pull(&self, mode: PullMode) -> Result<String> {
+        match mode {
+            PullMode::Merge => self.run_git_network(&["pull"]),
+            PullMode::Rebase => self.run_git_network(&["pull", "--rebase"]),
+            PullMode::FastForwardOnly => self.run_git_network(&["pull", "--ff-only"]),
+        }
+    }
+
+    pub fn push(&self, force_with_lease: bool, set_upstream: bool, remote: &str, branch: Option<&str>) -> Result<String> {
+        let mut args = vec!["push"];
+        if force_with_lease {
+            args.push("--force-with-lease");
+        }
+        if set_upstream {
+            args.push("-u");
+        }
+        args.push(remote);
+        if let Some(b) = branch {
+            args.push(b);
+        }
+        self.run_git_network(&args)
+    }
+
+    // --- Stashes ---
+
+    pub fn list_stashes(&self) -> Result<Vec<StashEntry>> {
+        let out = self.run_git(&["stash", "list", "--format=%gd%x1f%H%x1f%ct%x1f%gs"])?;
+        let mut list = Vec::new();
+        for (idx, line) in out.lines().enumerate() {
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            list.push(StashEntry {
+                index: idx,
+                ref_name: parts[0].to_string(),
+                oid: parts[1].to_string(),
+                timestamp: parts[2].parse().unwrap_or(0),
+                message: parts[3].to_string(),
+            });
+        }
+        Ok(list)
+    }
+
+    pub fn stash_push(&self, message: Option<&str>, include_untracked: bool) -> Result<String> {
+        let mut args = vec!["stash", "push"];
+        if include_untracked {
+            args.push("-u");
+        }
+        if let Some(m) = message.filter(|s| !s.trim().is_empty()) {
+            args.push("-m");
+            args.push(m);
+        }
+        self.run_git(&args)
+    }
+
+    pub fn stash_pop(&self, index: usize) -> Result<String> {
+        let r = format!("stash@{{{index}}}");
+        self.run_git(&["stash", "pop", &r])
+    }
+
+    pub fn stash_apply(&self, index: usize) -> Result<String> {
+        let r = format!("stash@{{{index}}}");
+        self.run_git(&["stash", "apply", &r])
+    }
+
+    pub fn stash_drop(&self, index: usize) -> Result<String> {
+        let r = format!("stash@{{{index}}}");
+        self.run_git(&["stash", "drop", &r])
+    }
+
+    // --- Submodules, Worktrees, LFS, Hooks, Blame ---
+
+    pub fn list_submodules(&self) -> Result<Vec<SubmoduleInfo>> {
+        let out = self.run_git(&["submodule", "status"]).unwrap_or_default();
+        let mut res = Vec::new();
+        for line in out.lines() {
+            if line.len() < 42 {
+                continue;
+            }
+            let status_char = line.chars().next().unwrap_or(' ');
+            let rest = &line[1..];
+            let mut parts = rest.split_whitespace();
+            let oid = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            let url = self
+                .run_git(&["config", "--file", ".gitmodules", &format!("submodule.{path}.url")])
+                .ok()
+                .map(|s| s.trim().to_string());
+            res.push(SubmoduleInfo {
+                name: path.clone(),
+                path,
+                oid,
+                status_char,
+                url,
+            });
+        }
+        Ok(res)
+    }
+
+    pub fn submodule_update_init(&self) -> Result<String> {
+        self.run_git_network(&["submodule", "update", "--init", "--recursive"])
+    }
+
+    pub fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>> {
+        let out = self.run_git(&["worktree", "list", "--porcelain"])?;
+        let mut worktrees = Vec::new();
+        let mut path = PathBuf::new();
+        let mut head_oid = String::new();
+        let mut branch: Option<String> = None;
+        let mut is_bare = false;
+        let mut is_detached = false;
+        let mut is_locked = false;
+
+        for line in out.lines().chain(std::iter::once("")) {
+            if line.is_empty() {
+                if !path.as_os_str().is_empty() {
+                    let is_main = worktrees.is_empty();
+                    worktrees.push(WorktreeInfo {
+                        path: std::mem::take(&mut path),
+                        head_oid: std::mem::take(&mut head_oid),
+                        branch: branch.take(),
+                        is_bare,
+                        is_detached,
+                        is_locked,
+                        is_main,
+                    });
+                    is_bare = false;
+                    is_detached = false;
+                    is_locked = false;
+                }
+            } else if let Some(p) = line.strip_prefix("worktree ") {
+                path = PathBuf::from(p);
+            } else if let Some(h) = line.strip_prefix("HEAD ") {
+                head_oid = h.to_string();
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                branch = Some(b.trim_start_matches("refs/heads/").to_string());
+            } else if line == "bare" {
+                is_bare = true;
+            } else if line == "detached" {
+                is_detached = true;
+            } else if line.starts_with("locked") {
+                is_locked = true;
+            }
+        }
+        Ok(worktrees)
+    }
+
+    pub fn add_worktree(&self, path: &Path, branch: &str, create_branch: bool) -> Result<String> {
+        let p = path.to_string_lossy().to_string();
+        if create_branch {
+            self.run_git(&["worktree", "add", "-b", branch, &p])
+        } else {
+            self.run_git(&["worktree", "add", &p, branch])
+        }
+    }
+
+    pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<String> {
+        let p = path.to_string_lossy().to_string();
+        if force {
+            self.run_git(&["worktree", "remove", "--force", &p])
+        } else {
+            self.run_git(&["worktree", "remove", &p])
+        }
+    }
+
+    pub fn list_lfs_files(&self) -> Result<Vec<LfsFileInfo>> {
+        let out = self.run_git(&["lfs", "ls-files"]).unwrap_or_default();
+        let mut files = Vec::new();
+        for line in out.lines() {
+            // Format: "<short_oid> * <path>" or "<short_oid> - <path>"
+            let parts: Vec<&str> = line.splitn(3, ' ').collect();
+            if parts.len() == 3 {
+                files.push(LfsFileInfo {
+                    oid: parts[0].to_string(),
+                    downloaded: parts[1] == "*",
+                    path: parts[2].to_string(),
+                });
+            }
+        }
+        Ok(files)
+    }
+
+    pub fn lfs_pull(&self) -> Result<String> {
+        self.run_git_network(&["lfs", "pull"])
+    }
+
+    pub fn lfs_track(&self, pattern: &str) -> Result<String> {
+        self.run_git(&["lfs", "track", pattern])
+    }
+
+    pub fn list_hooks(&self) -> Result<Vec<HookInfo>> {
+        let hooks_dir = self.repo_path.join(".git").join("hooks");
+        let mut hooks = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(hooks_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let enabled = !name.ends_with(".sample");
+                hooks.push(HookInfo {
+                    name,
+                    enabled,
+                    path: entry.path(),
+                });
+            }
+        }
+        hooks.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(hooks)
+    }
+
+    pub fn blame_file(&self, path: &str) -> Result<Vec<BlameLine>> {
+        let out = self.run_git(&["blame", "--line-porcelain", "--", path])?;
+        let mut result = Vec::new();
+        let mut oid = String::new();
+        let mut author = String::new();
+        let mut timestamp = 0i64;
+        let mut line_no = 0usize;
+
+        for line in out.lines() {
+            if let Some(content) = line.strip_prefix('\t') {
+                result.push(BlameLine {
+                    short_oid: oid.chars().take(7).collect(),
+                    oid: oid.clone(),
+                    author: author.clone(),
+                    timestamp,
+                    line_no,
+                    content: content.to_string(),
+                });
+            } else if let Some(a) = line.strip_prefix("author ") {
+                author = a.to_string();
+            } else if let Some(t) = line.strip_prefix("author-time ") {
+                timestamp = t.parse().unwrap_or(0);
+            } else if line.len() >= 40 && line.as_bytes()[..40].iter().all(|b| b.is_ascii_hexdigit()) {
+                let mut parts = line.split_whitespace();
+                oid = parts.next().unwrap_or("").to_string();
+                let _orig_ln = parts.next();
+                line_no = parts.next().and_then(|s| s.parse().ok()).unwrap_or(result.len() + 1);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn read_working_file(&self, rel_path: &str) -> Result<String> {
+        Ok(std::fs::read_to_string(self.repo_path.join(rel_path))?)
+    }
+
+    pub fn write_working_file(&self, rel_path: &str, content: &str) -> Result<()> {
+        std::fs::write(self.repo_path.join(rel_path), content)?;
+        Ok(())
+    }
+
+    pub fn configure_signing(&self, enable: bool, format: &str, key: Option<&str>) -> Result<()> {
+        self.run_git(&["config", "commit.gpgsign", if enable { "true" } else { "false" }])?;
+        self.run_git(&["config", "gpg.format", format])?;
+        if let Some(k) = key.filter(|s| !s.trim().is_empty()) {
+            self.run_git(&["config", "user.signingkey", k])?;
+        }
+        Ok(())
+    }
+}
+
+/// Ephemeral cross-platform `GIT_ASKPASS` script deleted immediately on Drop.
+struct EphemeralAskpass {
+    script_path: PathBuf,
+    username: String,
+    token: String,
+}
+
+impl EphemeralAskpass {
+    fn create(username: &str, token: &str) -> Result<Self> {
+        let dir = std::env::temp_dir();
+        let id = uuid::Uuid::new_v4();
+        #[cfg(target_os = "windows")]
+        let (script_path, body) = (
+            dir.join(format!("hedgehog_askpass_{id}.cmd")),
+            "@echo off\r\necho %~1 | findstr /I \"Username\" >nul\r\nif %errorlevel%==0 (\r\n  echo %HEDGEHOG_GIT_USER%\r\n) else (\r\n  echo %HEDGEHOG_GIT_PASS%\r\n)\r\n",
+        );
+
+        #[cfg(not(target_os = "windows"))]
+        let (script_path, body) = (
+            dir.join(format!("hedgehog_askpass_{id}.sh")),
+            "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' \"$HEDGEHOG_GIT_USER\" ;;\n  *) printf '%s\\n' \"$HEDGEHOG_GIT_PASS\" ;;\nesac\n",
+        );
+
+        std::fs::write(&script_path, body)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script_path)?.permissions();
+            perms.set_mode(0o700);
+            std::fs::set_permissions(&script_path, perms)?;
+        }
+
+        Ok(Self {
+            script_path,
+            username: username.to_string(),
+            token: token.to_string(),
+        })
+    }
+
+    fn apply(&self, cmd: &mut Command) {
+        cmd.env("GIT_ASKPASS", &self.script_path)
+            .env("HEDGEHOG_GIT_USER", &self.username)
+            .env("HEDGEHOG_GIT_PASS", &self.token)
+            .env("GCM_INTERACTIVE", "never");
+    }
+}
+
+impl Drop for EphemeralAskpass {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.script_path);
+    }
+}
+
+fn base_command(git_binary: &Path) -> Command {
+    let mut cmd = Command::new(git_binary);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn exec_checked(mut cmd: Command, label: &str) -> Result<String> {
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(HedgehogError::GitCommandFailed {
+            command: label.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn detect_git_binary() -> Result<PathBuf> {
+    let candidate = PathBuf::from("git");
+    let mut cmd = base_command(&candidate);
+    cmd.arg("--version");
+    if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
+        return Ok(candidate);
+    }
+    Err(HedgehogError::GitNotFound)
+}
+
+fn parse_track_counts(track: &str) -> (usize, usize) {
+    let mut ahead = 0;
+    let mut behind = 0;
+    let inner = track.trim().trim_matches(|c| c == '[' || c == ']');
+    for part in inner.split(',') {
+        let p = part.trim();
+        if let Some(n) = p.strip_prefix("ahead ") {
+            ahead = n.trim().parse().unwrap_or(0);
+        } else if let Some(n) = p.strip_prefix("behind ") {
+            behind = n.trim().parse().unwrap_or(0);
+        }
+    }
+    (ahead, behind)
+}
+
+fn char_to_change_kind(c: char) -> FileChangeKind {
+    match c {
+        'A' => FileChangeKind::Added,
+        'M' => FileChangeKind::Modified,
+        'D' => FileChangeKind::Deleted,
+        'R' => FileChangeKind::Renamed,
+        'C' => FileChangeKind::Copied,
+        'T' => FileChangeKind::TypeChanged,
+        'U' => FileChangeKind::Unmerged,
+        _ => FileChangeKind::Modified,
+    }
+}
+
+fn unquote_git_path(s: &str) -> String {
+    s.trim_matches('"').to_string()
+}

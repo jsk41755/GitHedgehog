@@ -1,0 +1,9 @@
+pub mod commit_graph;
+pub mod devex_views;
+pub mod diff_viewer;
+pub mod left_sidebar;
+pub mod merge_editor;
+pub mod modals;
+pub mod rebase_view;
+pub mod right_panel;
+pub mod terminal_panel;

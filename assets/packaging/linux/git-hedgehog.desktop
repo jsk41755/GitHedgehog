@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GitHedgehog
+GenericName=Git GUI Client
+Comment=Ultra-lightweight native Rust & GPUI Git client with Hedgehog branding
+Exec=git-hedgehog %F
+Icon=git-hedgehog
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;gui;vcs;github;commit;merge;rebase;
+StartupWMClass=git-hedgehog

@@ -1,0 +1,9 @@
+[package]
+name = "hedgehog-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+portable-pty.workspace = true
+anyhow.workspace = true

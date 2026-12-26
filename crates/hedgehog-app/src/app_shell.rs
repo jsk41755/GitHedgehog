@@ -1,0 +1,784 @@
+use crate::assets::HEDGEHOG_LOGO_PNG;
+use crate::state::{GitHedgehogApp, MainTab, ModalKind, ToastKind, WorkspaceView};
+use crate::views::{
+    commit_graph::render_history_view,
+    devex_views::{
+        render_cloud_patches_view, render_launchpad_view, render_settings_view,
+        render_workspaces_view,
+    },
+    left_sidebar::render_left_sidebar,
+    merge_editor::render_merge_editor,
+    modals::render_modal_overlay,
+    rebase_view::render_rebase_view,
+    right_panel::render_file_status_view,
+    terminal_panel::render_terminal_panel,
+};
+use gpui_kit::component::TitleBar;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use hedgehog_core::PullMode;
+
+impl Render for GitHedgehogApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+
+        let accent_blue = p.accent_blue;
+        let drop_tint = p.bg_selected;
+
+        v_flex()
+            .id("git-hedgehog-root")
+            .relative()
+            .size_full()
+            .bg(p.bg_base)
+            .text_color(p.text_primary)
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_color(accent_blue).bg(drop_tint)
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.handle_dropped_paths(paths.paths(), cx);
+            }))
+            // 1. Pure Non-Interactive Window TitleBar (Window Drag + OS Min/Max/Close ONLY!)
+            //    NO interactive menu buttons inside TitleBar -> eliminates Windows HTCAPTION left+right click bug!
+            .child(self.render_window_titlebar())
+            // 2. Top Repository Tab Bar & Main Menu Strip (100% HTCLIENT space -> instant single left-click!)
+            .child(self.render_top_tab_and_nav_bar(cx))
+            // 3. Big-Icon Git Action Toolbar (when viewing Repository)
+            .when(self.active_main_tab == MainTab::Repository, |el| {
+                el.child(self.render_action_toolbar(cx))
+            })
+            // 4. Main Content Area
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(match self.active_main_tab {
+                        MainTab::Repository => self.render_repository_workspace(cx).into_any_element(),
+                        MainTab::Workspaces => render_workspaces_view(self, cx).into_any_element(),
+                        MainTab::Launchpad => render_launchpad_view(self, cx).into_any_element(),
+                        MainTab::CloudPatches => render_cloud_patches_view(self, cx).into_any_element(),
+                        MainTab::Settings => render_settings_view(self, cx).into_any_element(),
+                    }),
+            )
+            // 5. Bottom Status Bar
+            .child(self.render_status_bar(cx))
+            // 6. Modal Layer
+            .children(render_modal_overlay(self, cx))
+    }
+}
+
+impl GitHedgehogApp {
+    /// Clean caption-only TitleBar. Keeping interactive buttons outside TitleBar guarantees
+    /// Windows `WM_NCHITTEST` (`HTCAPTION`) never intercepts single left-clicks on navigation menus.
+    fn render_window_titlebar(&self) -> impl IntoElement {
+        let p = self.palette;
+        let repo_subtitle = self.active_repo().map(|r| {
+            let br = r.summary.head_branch.as_deref().unwrap_or("detached");
+            format!("—  {}  ({})", r.summary.name, br)
+        });
+
+        TitleBar::new().child(
+            h_flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .gap_2()
+                .child(img(HEDGEHOG_LOGO_PNG).size(px(20.)).rounded(px(4.)))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child("GitHedgehog"),
+                )
+                .when_some(repo_subtitle, |row, subtitle| {
+                    row.child(div().text_xs().text_color(p.text_muted).child(subtitle))
+                }),
+        )
+    }
+
+    /// Repository Tab Strip + Top Menu Navigation (in pure client area for instant 1-click).
+    fn render_top_tab_and_nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let l = self.language;
+        let user_label = match &self.auth_session {
+            Some(s) if !s.is_offline_local => format!("@{}", s.github_username),
+            Some(_) => l.t("Local Mode", "로컬 모드").into(),
+            None => l.t("Sign in with GitHub", "GitHub 로그인").into(),
+        };
+
+        h_flex()
+            .h(px(36.))
+            .w_full()
+            .px_2()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .bg(p.bg_sidebar)
+            .border_b_1()
+            .border_color(p.border)
+            // Left: Repository Tabs
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_end()
+                    .gap_1()
+                    .overflow_hidden()
+                    .children(self.open_repos.iter().enumerate().map(|(i, repo)| {
+                        let is_active =
+                            self.active_main_tab == MainTab::Repository && i == self.active_repo_idx;
+                        let name = repo.summary.name.clone();
+                        let dirty = repo.status.total_changes();
+                        h_flex()
+                            .id(("repo-tab", i))
+                            .h(px(30.))
+                            .px_3()
+                            .gap_1p5()
+                            .rounded_t_md()
+                            .items_center()
+                            .bg(if is_active { p.bg_toolbar } else { p.bg_elevated })
+                            .border_t_2()
+                            .border_x_1()
+                            .border_color(if is_active { p.accent_blue } else { p.border })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.active_repo_idx = i;
+                                this.active_main_tab = MainTab::Repository;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_active {
+                                        p.text_primary
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .child(name),
+                            )
+                            .when(dirty > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded_full()
+                                        .bg(p.accent_blue)
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(dirty.to_string()),
+                                )
+                            })
+                            .child(
+                                Button::new(("close-repo-tab", i))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if i < this.open_repos.len() {
+                                            this.open_repos.remove(i);
+                                            if this.active_repo_idx >= this.open_repos.len()
+                                                && !this.open_repos.is_empty()
+                                            {
+                                                this.active_repo_idx = this.open_repos.len() - 1;
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                    }))
+                    .child(
+                        h_flex()
+                            .h(px(30.))
+                            .items_center()
+                            .gap_1()
+                            .pl_1()
+                            .child(
+                                Button::new("tab-open-repo")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(l.t("+ Open", "+ 열기"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_repo_dialog(cx))),
+                            )
+                            .child(
+                                Button::new("tab-clone-repo")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(l.t("Clone", "클론"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.modal_primary_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.modal = ModalKind::CloneRepo;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("tab-init-repo")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(l.t("Create", "생성"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.init_repo_dialog(cx))),
+                            ),
+                    ),
+            )
+            // Right: Main Navigation Menu + Utility Buttons (100% single left-click!)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .items_center()
+                    .child(nav_menu_item(
+                        "nav-repo",
+                        l.t("Repository", "저장소"),
+                        self.active_main_tab == MainTab::Repository,
+                        MainTab::Repository,
+                        p,
+                        cx,
+                    ))
+                    .child(nav_menu_item(
+                        "nav-ws",
+                        l.t("Workspaces", "워크스페이스"),
+                        self.active_main_tab == MainTab::Workspaces,
+                        MainTab::Workspaces,
+                        p,
+                        cx,
+                    ))
+                    .child(nav_menu_item(
+                        "nav-lp",
+                        l.t("Launchpad", "런치패드"),
+                        self.active_main_tab == MainTab::Launchpad,
+                        MainTab::Launchpad,
+                        p,
+                        cx,
+                    ))
+                    .child(nav_menu_item(
+                        "nav-cp",
+                        l.t("Cloud Patches", "클라우드 패치"),
+                        self.active_main_tab == MainTab::CloudPatches,
+                        MainTab::CloudPatches,
+                        p,
+                        cx,
+                    ))
+                    .child(nav_menu_item(
+                        "nav-set",
+                        l.t("Settings", "설정"),
+                        self.active_main_tab == MainTab::Settings,
+                        MainTab::Settings,
+                        p,
+                        cx,
+                    ))
+                    .child(div().w(px(1.)).h(px(18.)).bg(p.border).mx_1())
+                    .child(
+                        Button::new("tb-cmd")
+                            .ghost()
+                            .xsmall()
+                            .label("⌘")
+                            .tooltip(l.t("Command Palette", "명령 팔레트"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.command_palette_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.modal = ModalKind::CommandPalette;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .id("tb-theme")
+                            .h(px(26.))
+                            .px_2()
+                            .gap_1p5()
+                            .rounded_md()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.bg_hover))
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)))
+                            .child(
+                                svg()
+                                    .path(if p.is_dark {
+                                        gpui_kit::assets::IconName::Sun.path()
+                                    } else {
+                                        gpui_kit::assets::IconName::Moon.path()
+                                    })
+                                    .size(px(13.5))
+                                    .text_color(if p.is_dark {
+                                        p.accent_amber
+                                    } else {
+                                        p.text_secondary
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .child(if p.is_dark {
+                                        l.t("Light", "라이트")
+                                    } else {
+                                        l.t("Dark", "다크")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Button::new("tb-auth")
+                            .secondary()
+                            .xsmall()
+                            .label(user_label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.auth_session.is_none()
+                                    || this.auth_session.as_ref().is_some_and(|s| s.is_offline_local)
+                                {
+                                    this.modal = ModalKind::LoginGate;
+                                } else {
+                                    this.active_main_tab = MainTab::Settings;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    /// Big-Icon Git Action Toolbar (stacked glyph + caption buttons).
+    fn render_action_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let l = self.language;
+        let active_repo = self.active_repo();
+        let has_repo = active_repo.is_some();
+        let dirty = active_repo.map(|r| r.status.total_changes()).unwrap_or(0);
+        let ahead = active_repo.map(|r| r.summary.ahead).unwrap_or(0);
+        let behind = active_repo.map(|r| r.summary.behind).unwrap_or(0);
+        let can_undo = active_repo.is_some_and(|r| r.undo.can_undo());
+        let can_redo = active_repo.is_some_and(|r| r.undo.can_redo());
+        let gitflow_init = active_repo.is_some_and(|r| r.summary.gitflow_initialized);
+        let remote_url = active_repo
+            .and_then(|r| r.remotes.first().map(|rem| rem.fetch_url.clone()));
+
+        h_flex()
+            .h(px(56.))
+            .w_full()
+            .px_3()
+            .gap_1()
+            .items_center()
+            .justify_between()
+            .bg(p.bg_toolbar)
+            .border_b_1()
+            .border_color(p.border)
+            // Left & Center Git Action Groups
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    // Group 1: Commit, Pull, Push, Fetch
+                    .child(st_toolbar_btn(
+                        "st-commit",
+                        "✓",
+                        "Commit",
+                        if dirty > 0 { Some(dirty.to_string()) } else { None },
+                        has_repo,
+                        p.accent_green,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(r) = this.active_repo_mut() {
+                                r.workspace_view = WorkspaceView::FileStatus;
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-pull",
+                        "↓",
+                        "Pull",
+                        if behind > 0 { Some(behind.to_string()) } else { None },
+                        has_repo,
+                        p.accent_blue,
+                        p,
+                        cx.listener(|this, _, _, cx| this.pull_current(PullMode::Merge, cx)),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-push",
+                        "↑",
+                        "Push",
+                        if ahead > 0 { Some(ahead.to_string()) } else { None },
+                        has_repo,
+                        p.accent_blue,
+                        p,
+                        cx.listener(|this, _, _, cx| this.push_current(false, cx)),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-fetch",
+                        "↻",
+                        "Fetch",
+                        None,
+                        has_repo,
+                        p.accent_teal,
+                        p,
+                        cx.listener(|this, _, _, cx| this.fetch_all(cx)),
+                    ))
+                    .child(div().w(px(1.)).h(px(32.)).bg(p.border).mx_1p5())
+                    // Group 2: Branch, Merge, Tag, Stash, Undo, Redo
+                    .child(st_toolbar_btn(
+                        "st-branch",
+                        "⎇",
+                        "Branch",
+                        None,
+                        has_repo,
+                        p.accent_blue,
+                        p,
+                        cx.listener(|this, _, window, cx| {
+                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal = ModalKind::CreateBranch { from_ref: None };
+                            cx.notify();
+                        }),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-merge",
+                        "⑂",
+                        "Merge",
+                        None,
+                        has_repo,
+                        p.accent_purple,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.modal = ModalKind::MergeBranchPicker;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-tag",
+                        "🏷",
+                        "Tag",
+                        None,
+                        has_repo,
+                        p.accent_amber,
+                        p,
+                        cx.listener(|this, _, window, cx| {
+                            let head = this
+                                .active_repo()
+                                .and_then(|r| r.summary.head_oid.clone())
+                                .unwrap_or_else(|| "HEAD".into());
+                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal_secondary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal = ModalKind::CreateTag { target_oid: head };
+                            cx.notify();
+                        }),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-stash",
+                        "▤",
+                        "Stash",
+                        None,
+                        has_repo,
+                        p.accent_coral,
+                        p,
+                        cx.listener(|this, _, window, cx| {
+                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal = ModalKind::CreateStash;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().w(px(1.)).h(px(32.)).bg(p.border).mx_1p5())
+                    .child(st_toolbar_btn(
+                        "st-undo",
+                        "↶",
+                        "Undo",
+                        None,
+                        can_undo,
+                        p.text_secondary,
+                        p,
+                        cx.listener(|this, _, _, cx| this.undo_last(cx)),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-redo",
+                        "↷",
+                        "Redo",
+                        None,
+                        can_redo,
+                        p.text_secondary,
+                        p,
+                        cx.listener(|this, _, _, cx| this.redo_last(cx)),
+                    )),
+            )
+            // Right Tools Group: Git Flow, Terminal, Remote, Settings
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(st_toolbar_btn(
+                        "st-gitflow",
+                        "⚡",
+                        "Git Flow",
+                        None,
+                        has_repo,
+                        p.accent_teal,
+                        p,
+                        cx.listener(move |this, _, window, cx| {
+                            if gitflow_init {
+                                this.modal_primary_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.modal = ModalKind::GitFlowMenu;
+                                cx.notify();
+                            } else {
+                                this.gitflow_init(cx);
+                            }
+                        }),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-terminal",
+                        ">_",
+                        "Terminal",
+                        None,
+                        has_repo,
+                        p.text_primary,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_terminal = !this.show_terminal;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-remote",
+                        "↗",
+                        "Remote",
+                        None,
+                        remote_url.is_some(),
+                        p.accent_blue,
+                        p,
+                        cx.listener(move |_, _, _, _| {
+                            if let Some(ref url) = remote_url {
+                                let web = url
+                                    .replace("git@github.com:", "https://github.com/")
+                                    .trim_end_matches(".git")
+                                    .to_string();
+                                let _ = open::that(&web);
+                            }
+                        }),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-settings",
+                        "⚙",
+                        l.t("Settings", "설정"),
+                        None,
+                        true,
+                        p.text_secondary,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.active_main_tab = MainTab::Settings;
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
+    fn render_repository_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view_mode = self
+            .active_repo()
+            .map(|r| r.workspace_view)
+            .unwrap_or(WorkspaceView::History);
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    // Left Navigation Sidebar
+                    .child(render_left_sidebar(self, cx))
+                    // Primary Workspace Pane (History Split OR File Status Split OR Merge/Rebase)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(match view_mode {
+                                WorkspaceView::History => render_history_view(self, cx).into_any_element(),
+                                WorkspaceView::FileStatus => render_file_status_view(self, cx).into_any_element(),
+                                WorkspaceView::MergeConflict => render_merge_editor(self, cx).into_any_element(),
+                                WorkspaceView::InteractiveRebase => render_rebase_view(self, cx).into_any_element(),
+                            }),
+                    ),
+            )
+            // Optional Bottom Dockable Terminal
+            .when(self.show_terminal && self.active_repo().is_some(), |el| {
+                el.child(render_terminal_panel(self, cx))
+            })
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let l = self.language;
+        let toast_el = self.toast.as_ref().map(|t| {
+            let color = match t.kind {
+                ToastKind::Success => p.accent_green,
+                ToastKind::Error => p.accent_red,
+                ToastKind::Info => p.accent_blue,
+            };
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color)
+                        .child(t.text.clone()),
+                )
+                .child(
+                    Button::new("dismiss-toast")
+                        .ghost()
+                        .xsmall()
+                        .label("×")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toast = None;
+                            cx.notify();
+                        })),
+                )
+        });
+
+        h_flex()
+            .h(px(26.))
+            .px_3()
+            .items_center()
+            .justify_between()
+            .bg(p.bg_sidebar)
+            .border_t_1()
+            .border_color(p.border)
+            .text_xs()
+            .text_color(p.text_muted)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(img(HEDGEHOG_LOGO_PNG).size(px(15.)).rounded(px(3.)))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child("GitHedgehog"),
+                            ),
+                    )
+                    .when(self.is_busy, |row| {
+                        row.child(div().text_color(p.accent_blue).child(format!("⟳ {}", self.busy_label)))
+                    })
+                    .children(toast_el),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().child(match &self.auth_session {
+                        Some(s) if !s.is_offline_local => format!("GitHub: @{} (Private ✓)", s.github_username),
+                        Some(_) => l.t("Local Mode", "로컬 모드").into(),
+                        None => l.t("Signed Out", "로그아웃됨").into(),
+                    }))
+                    .child(div().child(format!("Rust + GPUI ({})", std::env::consts::OS))),
+            )
+    }
+}
+
+/// Interactive top navigation menu pill sitting in pure HTCLIENT space.
+fn nav_menu_item(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    target: MainTab,
+    p: crate::theme::HedgehogPalette,
+    cx: &mut Context<GitHedgehogApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(26.))
+        .px_2p5()
+        .rounded_md()
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .bg(if active { p.accent_blue } else { gpui_kit::transparent_black() })
+        .hover(|s| {
+            if active {
+                s.bg(p.accent_blue)
+            } else {
+                s.bg(p.bg_hover)
+            }
+        })
+        .text_xs()
+        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+        .text_color(if active { rgb(0xFFFFFF).into() } else { p.text_secondary })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.active_main_tab = target;
+            cx.notify();
+        }))
+        .child(label)
+}
+
+/// Vertical big-icon + caption toolbar button.
+#[allow(clippy::too_many_arguments)]
+fn st_toolbar_btn(
+    id: &'static str,
+    glyph: &'static str,
+    label: &'static str,
+    badge: Option<String>,
+    enabled: bool,
+    accent: Hsla,
+    p: crate::theme::HedgehogPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    v_flex()
+        .id(id)
+        .relative()
+        .min_w(px(54.))
+        .h(px(46.))
+        .px_2()
+        .rounded_md()
+        .items_center()
+        .justify_center()
+        .gap(px(2.))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(p.bg_hover))
+                .on_click(on_click)
+        })
+        .when(!enabled, |el| el.opacity(0.4))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(accent)
+                        .child(glyph),
+                )
+                .when_some(badge, |row, b| {
+                    row.child(
+                        div()
+                            .px_1()
+                            .rounded_full()
+                            .bg(p.accent_blue)
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(b),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child(label),
+        )
+}
