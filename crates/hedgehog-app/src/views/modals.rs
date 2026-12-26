@@ -406,29 +406,36 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
             )
         })
         .child(
-            v_flex()
+            div()
                 .id("merge-picker-scroll")
+                .w_full()
                 .max_h(px(260.))
                 .overflow_y_scroll()
-                .gap_1()
-                .children(branches.into_iter().enumerate().map(|(i, br)| {
-                    let br_click = br.clone();
-                    h_flex()
-                        .id(("mp-br", i))
-                        .h(px(30.))
-                        .px_3()
-                        .rounded_md()
-                        .bg(p.bg_surface)
-                        .hover(|s| s.bg(p.bg_selected))
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.merge_branch(&br_click, cx);
-                        }))
-                        .child(div().text_xs().text_color(p.text_primary).child(br))
-                        .child(div().text_xs().text_color(p.accent_blue).child("Merge →"))
-                })),
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .children(branches.into_iter().enumerate().map(|(i, br)| {
+                            let br_click = br.clone();
+                            h_flex()
+                                .id(("mp-br", i))
+                                .w_full()
+                                .flex_shrink_0()
+                                .h(px(30.))
+                                .px_3()
+                                .rounded_md()
+                                .bg(p.bg_surface)
+                                .hover(|s| s.bg(p.bg_selected))
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.merge_branch(&br_click, cx);
+                                }))
+                                .child(div().text_xs().text_color(p.text_primary).child(br))
+                                .child(div().text_xs().text_color(p.accent_blue).child("Merge →"))
+                        })),
+                ),
         )
 }
 
@@ -509,53 +516,61 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                             .child(format!("YOUR GITHUB REPOSITORIES ({})", gh_repos.len())),
                     )
                     .child(
-                        v_flex()
+                        div()
                             .id("clone-gh-repos-scroll")
+                            .w_full()
                             .h(px(220.))
                             .overflow_y_scroll()
-                            .gap_1()
-                            .children(gh_repos.into_iter().enumerate().map(|(i, repo)| {
-                                let clone_url = repo.clone_url.clone();
-                                h_flex()
-                                    .id(("gh-repo-pick", i))
-                                    .h(px(30.))
-                                    .px_2()
-                                    .rounded_md()
-                                    .bg(p.bg_surface)
-                                    .hover(|s| s.bg(p.bg_hover))
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.modal_primary_input
-                                            .update(cx, |s, cx| s.set_value(clone_url.clone(), window, cx));
-                                    }))
-                                    .child(
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .children(gh_repos.into_iter().enumerate().map(|(i, repo)| {
+                                        let clone_url = repo.clone_url.clone();
                                         h_flex()
-                                            .gap_2()
+                                            .id(("gh-repo-pick", i))
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .h(px(30.))
+                                            .px_2()
+                                            .rounded_md()
+                                            .bg(p.bg_surface)
+                                            .hover(|s| s.bg(p.bg_hover))
                                             .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.modal_primary_input.update(cx, |s, cx| {
+                                                    s.set_value(clone_url.clone(), window, cx)
+                                                });
+                                            }))
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(if repo.private {
-                                                        p.accent_coral
-                                                    } else {
-                                                        p.accent_blue
-                                                    })
-                                                    .child(if repo.private {
-                                                        "🔒 PRIVATE"
-                                                    } else {
-                                                        "PUBLIC"
-                                                    }),
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(if repo.private {
+                                                                p.accent_coral
+                                                            } else {
+                                                                p.accent_blue
+                                                            })
+                                                            .child(if repo.private {
+                                                                "🔒 PRIVATE"
+                                                            } else {
+                                                                "PUBLIC"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_primary)
+                                                            .child(repo.full_name),
+                                                    ),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.text_primary)
-                                                    .child(repo.full_name),
-                                            ),
-                                    )
-                            })),
+                                    })),
+                            ),
                     ),
             )
         })
@@ -693,60 +708,69 @@ fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
         )
         .child(Input::new(&app.command_palette_input).small())
         .child(
-            v_flex()
+            div()
                 .id("cmd-palette-scroll")
+                .w_full()
                 .h(px(280.))
                 .overflow_y_scroll()
-                .gap_1()
-                .children(filtered.into_iter().enumerate().map(|(i, (cmd_key, label))| {
-                    let key_owned = cmd_key.to_string();
-                    h_flex()
-                        .id(("cmd-row", i))
-                        .h(px(30.))
-                        .px_3()
-                        .rounded_md()
-                        .items_center()
-                        .bg(p.bg_surface)
-                        .hover(|s| s.bg(p.bg_selected))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.modal = ModalKind::None;
-                            match key_owned.as_str() {
-                                "fetch" => this.fetch_all(cx),
-                                "pull" => this.pull_current(hedgehog_core::PullMode::Merge, cx),
-                                "pull-rebase" => this.pull_current(hedgehog_core::PullMode::Rebase, cx),
-                                "push" => this.push_current(false, cx),
-                                "branch" => {
-                                    this.modal_primary_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.modal = ModalKind::CreateBranch { from_ref: None };
-                                }
-                                "merge" => this.modal = ModalKind::MergeBranchPicker,
-                                "stash" => {
-                                    this.modal_primary_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.modal = ModalKind::CreateStash;
-                                }
-                                "undo" => this.undo_last(cx),
-                                "redo" => this.redo_last(cx),
-                                "terminal" => this.show_terminal = !this.show_terminal,
-                                "open" => this.open_repo_dialog(cx),
-                                "clone" => {
-                                    this.modal_primary_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.modal = ModalKind::CloneRepo;
-                                }
-                                "workspaces" => this.active_main_tab = MainTab::Workspaces,
-                                "launchpad" => this.active_main_tab = MainTab::Launchpad,
-                                "patches" => this.active_main_tab = MainTab::CloudPatches,
-                                "settings" => this.active_main_tab = MainTab::Settings,
-                                "theme" => this.toggle_theme(window, cx),
-                                _ => {}
-                            }
-                            cx.notify();
-                        }))
-                        .child(div().text_xs().text_color(p.text_primary).child(label))
-                })),
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .children(filtered.into_iter().enumerate().map(|(i, (cmd_key, label))| {
+                            let key_owned = cmd_key.to_string();
+                            h_flex()
+                                .id(("cmd-row", i))
+                                .w_full()
+                                .flex_shrink_0()
+                                .h(px(30.))
+                                .px_3()
+                                .rounded_md()
+                                .items_center()
+                                .bg(p.bg_surface)
+                                .hover(|s| s.bg(p.bg_selected))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.modal = ModalKind::None;
+                                    match key_owned.as_str() {
+                                        "fetch" => this.fetch_all(cx),
+                                        "pull" => this.pull_current(hedgehog_core::PullMode::Merge, cx),
+                                        "pull-rebase" => {
+                                            this.pull_current(hedgehog_core::PullMode::Rebase, cx)
+                                        }
+                                        "push" => this.push_current(false, cx),
+                                        "branch" => {
+                                            this.modal_primary_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.modal = ModalKind::CreateBranch { from_ref: None };
+                                        }
+                                        "merge" => this.modal = ModalKind::MergeBranchPicker,
+                                        "stash" => {
+                                            this.modal_primary_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.modal = ModalKind::CreateStash;
+                                        }
+                                        "undo" => this.undo_last(cx),
+                                        "redo" => this.redo_last(cx),
+                                        "terminal" => this.show_terminal = !this.show_terminal,
+                                        "open" => this.open_repo_dialog(cx),
+                                        "clone" => {
+                                            this.modal_primary_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.modal = ModalKind::CloneRepo;
+                                        }
+                                        "workspaces" => this.active_main_tab = MainTab::Workspaces,
+                                        "launchpad" => this.active_main_tab = MainTab::Launchpad,
+                                        "patches" => this.active_main_tab = MainTab::CloudPatches,
+                                        "settings" => this.active_main_tab = MainTab::Settings,
+                                        "theme" => this.toggle_theme(window, cx),
+                                        _ => {}
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(div().text_xs().text_color(p.text_primary).child(label))
+                        })),
+                ),
         )
 }
 

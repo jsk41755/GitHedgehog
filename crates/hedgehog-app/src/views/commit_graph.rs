@@ -3,6 +3,7 @@ use crate::theme::{format_relative_time, lane_color};
 use crate::views::diff_viewer::{render_inline_diff_readonly, render_split_diff_readonly};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -11,6 +12,9 @@ use hedgehog_core::{CommitNode, EdgeKind, RefKind, ResetMode};
 const ROW_HEIGHT: f32 = 30.0;
 const LANE_SPACING: f32 = 15.0;
 const GRAPH_LEFT_PAD: f32 = 14.0;
+const COL_COMMIT_W: f32 = 82.0;
+const COL_AUTHOR_W: f32 = 148.0;
+const COL_DATE_W: f32 = 88.0;
 
 /// Repository History View:
 /// - Top Half (~56%): Tabular Commit Graph (`Graph` | `Description` | `Commit` | `Author` | `Date`)
@@ -39,6 +43,8 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
     let graph_col_width = (max_lanes as f32 * LANE_SPACING + 22.0).max(60.0);
 
     let view = cx.entity().clone();
+    let mono_font = cx.global::<Theme>().mono_font_family.clone();
+    let mono_font_rows = mono_font.clone();
 
     v_flex()
         .size_full()
@@ -49,9 +55,12 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .flex_1()
                 .min_h(px(220.))
                 .w_full()
+                .overflow_hidden()
                 // Filter / Search Bar
                 .child(
                     h_flex()
+                        .flex_shrink_0()
+                        .w_full()
                         .h(px(34.))
                         .px_3()
                         .gap_2()
@@ -112,8 +121,11 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 // Table Column Headers
                 .child(
                     h_flex()
-                        .h(px(25.))
+                        .flex_shrink_0()
+                        .w_full()
+                        .h(px(26.))
                         .px_2()
+                        .gap_2()
                         .items_center()
                         .bg(p.bg_surface)
                         .border_b_1()
@@ -121,19 +133,33 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_muted)
-                        .child(div().w(px(graph_col_width)).child("Graph"))
-                        .child(div().flex_1().child("Description"))
-                        .child(div().w(px(76.)).child("Commit"))
-                        .child(div().w(px(136.)).child("Author"))
-                        .child(div().w(px(82.)).text_right().child("Date")),
+                        .child(
+                            div()
+                                .w(px(graph_col_width))
+                                .flex_shrink_0()
+                                .child("Graph"),
+                        )
+                        .child(div().flex_1().min_w_0().child("Description"))
+                        .child(div().w(px(COL_COMMIT_W)).flex_shrink_0().child("Commit"))
+                        .child(div().w(px(COL_AUTHOR_W)).flex_shrink_0().child("Author"))
+                        .child(
+                            div()
+                                .w(px(COL_DATE_W))
+                                .flex_shrink_0()
+                                .text_right()
+                                .child("Date"),
+                        ),
                 )
                 // Uncommitted changes row (click jumps straight to File Status!)
                 .when(total_changes > 0, |el| {
                     el.child(
                         h_flex()
                             .id("history-uncommitted-row")
+                            .flex_shrink_0()
+                            .w_full()
                             .h(px(ROW_HEIGHT))
                             .px_2()
+                            .gap_2()
                             .items_center()
                             .bg(p.bg_surface)
                             .hover(|s| s.bg(p.bg_hover))
@@ -149,6 +175,10 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             .child(
                                 div()
                                     .w(px(graph_col_width))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
                                     .pl(px(GRAPH_LEFT_PAD - 5.))
                                     .child(
                                         div()
@@ -162,10 +192,13 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             .child(
                                 h_flex()
                                     .flex_1()
+                                    .min_w_0()
                                     .gap_2()
                                     .items_center()
+                                    .overflow_hidden()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px_1p5()
                                             .rounded_sm()
                                             .bg(if has_conflicts { p.accent_red } else { p.accent_coral })
@@ -176,6 +209,11 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_primary)
@@ -185,6 +223,35 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                                 repo.status.unstaged.len(),
                                             )),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(COL_COMMIT_W))
+                                    .flex_shrink_0()
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("—"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(COL_AUTHOR_W))
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("Working Tree"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(COL_DATE_W))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("Now"),
                             ),
                     )
                 })
@@ -193,6 +260,8 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     div()
                         .flex_1()
                         .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
                         .child(
                             uniform_list("history-commit-graph", commits_len, move |range, _window, cx| {
                                 let app_ref = view.read(cx);
@@ -214,11 +283,13 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             is_head,
                                             graph_col_width,
                                             p,
+                                            mono_font_rows.clone(),
                                             view.clone(),
                                         ))
                                     })
                                     .collect()
                             })
+                            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::FitList)
                             .track_scroll(&scroll_handle)
                             .size_full(),
                         ),
@@ -226,6 +297,8 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .when(commits_len >= commit_limit, |el| {
                     el.child(
                         h_flex()
+                            .flex_shrink_0()
+                            .w_full()
                             .h(px(28.))
                             .justify_center()
                             .items_center()
@@ -247,6 +320,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_commit_row(
     idx: usize,
     commit: CommitNode,
@@ -254,6 +328,7 @@ fn render_commit_row(
     is_head: bool,
     graph_col_width: f32,
     p: crate::theme::HedgehogPalette,
+    mono_font: SharedString,
     view: Entity<GitHedgehogApp>,
 ) -> impl IntoElement {
     let row_bg = if is_selected {
@@ -292,8 +367,10 @@ fn render_commit_row(
 
     h_flex()
         .id(("commit-row", idx))
+        .w_full()
         .h(px(ROW_HEIGHT))
         .px_2()
+        .gap_2()
         .items_center()
         .bg(row_bg)
         .hover(|s| s.bg(p.bg_hover))
@@ -446,6 +523,8 @@ fn render_commit_row(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .truncate()
                         .text_xs()
                         .font_weight(if is_head {
@@ -460,8 +539,11 @@ fn render_commit_row(
         // Commit Short SHA
         .child(
             div()
-                .w(px(76.))
-                .pl_1()
+                .w(px(COL_COMMIT_W))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .font_family(mono_font)
                 .text_xs()
                 .text_color(p.accent_blue)
                 .child(short_oid),
@@ -469,7 +551,10 @@ fn render_commit_row(
         // Author
         .child(
             div()
-                .w(px(136.))
+                .w(px(COL_AUTHOR_W))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .truncate()
                 .text_xs()
                 .text_color(p.text_secondary)
@@ -478,7 +563,10 @@ fn render_commit_row(
         // Date
         .child(
             div()
-                .w(px(82.))
+                .w(px(COL_DATE_W))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_right()
                 .text_xs()
                 .text_color(p.text_muted)
@@ -510,6 +598,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
     let sel_file_idx = repo.selected_commit_file_idx;
     let active_diff = diffs.get(sel_file_idx).cloned();
     let is_split = repo.diff_mode == DiffViewMode::Split;
+    let mono_font = cx.global::<Theme>().mono_font_family.clone();
 
     let oid_co = commit.oid.clone();
     let oid_br = commit.oid.clone();
@@ -521,6 +610,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
     let oid_rs_hard = commit.oid.clone();
 
     h_flex()
+        .flex_shrink_0()
         .h(px(300.))
         .w_full()
         .bg(p.bg_panel)
@@ -537,6 +627,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                 // Metadata header
                 .child(
                     v_flex()
+                        .flex_shrink_0()
                         .p_2p5()
                         .gap_1()
                         .bg(p.bg_surface)
@@ -655,60 +746,67 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                 )
                 // Changed Files List
                 .child(
-                    v_flex()
+                    div()
                         .id("hist-files-scroll")
                         .flex_1()
                         .min_h_0()
+                        .w_full()
                         .overflow_y_scroll()
-                        .p_1p5()
-                        .gap_0p5()
-                        .children(diffs.into_iter().enumerate().map(|(i, fd)| {
-                            let active = i == sel_file_idx;
-                            h_flex()
-                                .id(("hist-f", i))
-                                .h(px(24.))
-                                .px_2()
-                                .rounded_sm()
-                                .items_center()
-                                .justify_between()
-                                .bg(if active {
-                                    p.bg_selected
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .hover(|s| s.bg(p.bg_hover))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(r) = this.active_repo_mut() {
-                                        r.selected_commit_file_idx = i;
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(p.text_primary)
-                                        .child(fd.path),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .text_color(p.accent_green)
-                                                .child(format!("+{}", fd.additions)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(p.accent_red)
-                                                .child(format!("-{}", fd.deletions)),
-                                        ),
-                                )
-                        })),
+                        .child(v_flex().w_full().p_1p5().gap_0p5().children(
+                            diffs.into_iter().enumerate().map(|(i, fd)| {
+                                let active = i == sel_file_idx;
+                                h_flex()
+                                    .id(("hist-f", i))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .h(px(24.))
+                                    .px_2()
+                                    .gap_2()
+                                    .rounded_sm()
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(if active {
+                                        p.bg_selected
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(p.bg_hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(r) = this.active_repo_mut() {
+                                            r.selected_commit_file_idx = i;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(p.text_primary)
+                                            .child(fd.path),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .text_color(p.accent_green)
+                                                    .child(format!("+{}", fd.additions)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(p.accent_red)
+                                                    .child(format!("-{}", fd.deletions)),
+                                            ),
+                                    )
+                            }),
+                        )),
                 ),
         )
         // BOTTOM-RIGHT: Live File Diff Preview
@@ -720,6 +818,8 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                 .bg(p.bg_base)
                 .child(
                     h_flex()
+                        .flex_shrink_0()
+                        .w_full()
                         .h(px(28.))
                         .px_3()
                         .items_center()
@@ -729,6 +829,11 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                         .border_color(p.border)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
@@ -741,6 +846,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .gap_1()
                                 .child(
                                     Button::new("hd-inline")
@@ -777,21 +883,28 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                         ),
                 )
                 .child(
-                    div().flex_1().min_h_0().child(match active_diff {
-                        Some(ref d) if is_split => render_split_diff_readonly(d, p).into_any_element(),
-                        Some(ref d) => render_inline_diff_readonly(d, p).into_any_element(),
-                        None => v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(app.language.t(
-                                "Select a changed file to preview its diff.",
-                                "변경된 파일을 선택하면 Diff를 미리볼 수 있습니다.",
-                            ))
-                            .into_any_element(),
-                    }),
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(match active_diff {
+                            Some(ref d) if is_split => {
+                                render_split_diff_readonly(d, p, &mono_font).into_any_element()
+                            }
+                            Some(ref d) => render_inline_diff_readonly(d, p, &mono_font).into_any_element(),
+                            None => v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(app.language.t(
+                                    "Select a changed file to preview its diff.",
+                                    "변경된 파일을 선택하면 Diff를 미리볼 수 있습니다.",
+                                ))
+                                .into_any_element(),
+                        }),
                 ),
         )
         .into_any_element()

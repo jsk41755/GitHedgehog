@@ -114,19 +114,26 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
         )
         // Output Area
         .child(
-            v_flex()
+            div()
                 .id("terminal-output-scroll")
                 .flex_1()
                 .min_h_0()
+                .w_full()
                 .overflow_y_scroll()
-                .p_2()
-                .gap(px(1.))
-                .children(lines.into_iter().map(|line| {
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0xD6E2F5))
-                        .child(if line.is_empty() { " ".to_string() } else { line })
-                })),
+                .child(
+                    v_flex()
+                        .w_full()
+                        .p_2()
+                        .gap(px(1.))
+                        .children(lines.into_iter().map(|line| {
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(rgb(0xD6E2F5))
+                                .child(if line.is_empty() { " ".to_string() } else { line })
+                        })),
+                ),
         )
         // Command Input Row
         .child(

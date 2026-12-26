@@ -90,31 +90,37 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                 ),
         )
         .child(
-            v_flex()
+            div()
                 .id("rebase-list-scroll")
                 .flex_1()
                 .min_h_0()
+                .w_full()
                 .overflow_y_scroll()
-                .p_4()
-                .gap_2()
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child("Click any action pill to cycle (pick → reword → squash → fixup → edit → drop), or reorder commits with ↑ / ↓."),
-                )
-                .children(items.into_iter().enumerate().map(|(idx, item)| {
-                    let action_bg = match item.action {
-                        RebaseAction::Pick => p.accent_teal,
-                        RebaseAction::Reword => p.accent_purple,
-                        RebaseAction::Squash | RebaseAction::Fixup => p.accent_amber,
-                        RebaseAction::Edit => p.accent_green,
-                        RebaseAction::Drop => p.accent_red,
-                    };
+                    v_flex()
+                        .w_full()
+                        .p_4()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child("Click any action pill to cycle (pick → reword → squash → fixup → edit → drop), or reorder commits with ↑ / ↓."),
+                        )
+                        .children(items.into_iter().enumerate().map(|(idx, item)| {
+                            let action_bg = match item.action {
+                                RebaseAction::Pick => p.accent_teal,
+                                RebaseAction::Reword => p.accent_purple,
+                                RebaseAction::Squash | RebaseAction::Fixup => p.accent_amber,
+                                RebaseAction::Edit => p.accent_green,
+                                RebaseAction::Drop => p.accent_red,
+                            };
 
-                    h_flex()
-                        .id(("rebase-item", idx))
-                        .h(px(44.))
+                            h_flex()
+                                .id(("rebase-item", idx))
+                                .w_full()
+                                .flex_shrink_0()
+                                .h(px(44.))
                         .px_3()
                         .gap_3()
                         .items_center()
@@ -200,6 +206,7 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                 .child(item.subject),
                         )
                 })),
+                ),
         )
         .into_any_element()
 }

@@ -114,6 +114,7 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                 .border_color(p.border)
                                 .child(
                                     h_flex()
+                                        .flex_shrink_0()
                                         .h(px(30.))
                                         .px_2p5()
                                         .items_center()
@@ -141,14 +142,13 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                         }),
                                 )
                                 .child(
-                                    v_flex()
+                                    div()
                                         .id("fs-staged-scroll")
                                         .flex_1()
                                         .min_h_0()
+                                        .w_full()
                                         .overflow_y_scroll()
-                                        .p_1p5()
-                                        .gap_0p5()
-                                        .children(staged_rows),
+                                        .child(v_flex().w_full().p_1p5().gap_0p5().children(staged_rows)),
                                 ),
                         )
                         // BOTTOM HALF: UNSTAGED FILES
@@ -158,6 +158,7 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                 .min_h_0()
                                 .child(
                                     h_flex()
+                                        .flex_shrink_0()
                                         .h(px(30.))
                                         .px_2p5()
                                         .items_center()
@@ -185,14 +186,13 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                         }),
                                 )
                                 .child(
-                                    v_flex()
+                                    div()
                                         .id("fs-unstaged-scroll")
                                         .flex_1()
                                         .min_h_0()
+                                        .w_full()
                                         .overflow_y_scroll()
-                                        .p_1p5()
-                                        .gap_0p5()
-                                        .children(unstaged_rows),
+                                        .child(v_flex().w_full().p_1p5().gap_0p5().children(unstaged_rows)),
                                 ),
                         ),
                 )
@@ -298,6 +298,8 @@ fn render_file_row(
 
     h_flex()
         .id((prefix, idx))
+        .w_full()
+        .flex_shrink_0()
         .h(px(25.))
         .px_2()
         .rounded_sm()

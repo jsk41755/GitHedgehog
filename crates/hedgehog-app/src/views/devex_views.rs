@@ -13,13 +13,16 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
     let l = app.language;
     let workspaces = app.workspaces.clone();
 
-    v_flex()
+    div()
         .id("workspaces-scroll")
         .size_full()
-        .overflow_y_scroll()
-        .p_6()
-        .gap_4()
         .bg(p.bg_base)
+        .overflow_y_scroll()
+        .child(
+            v_flex()
+                .w_full()
+                .p_6()
+                .gap_4()
         .child(
             h_flex()
                 .justify_between()
@@ -165,7 +168,8 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 })),
                         )
                 }))
-        }))
+        })),
+        )
 }
 
 /// Unified Launchpad View (GitHub Private Repos PRs & Issues + GitLab / Bitbucket / Jira / Trello tabs).
@@ -181,13 +185,16 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
         .collect();
     let gh_connected = app.github_token.is_some();
 
-    v_flex()
+    div()
         .id("launchpad-scroll")
         .size_full()
-        .overflow_y_scroll()
-        .p_6()
-        .gap_4()
         .bg(p.bg_base)
+        .overflow_y_scroll()
+        .child(
+            v_flex()
+                .w_full()
+                .p_6()
+                .gap_4()
         .child(
             h_flex()
                 .justify_between()
@@ -369,7 +376,8 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 }),
                         ),
                 )
-        }))
+        })),
+        )
 }
 
 fn provider_pill(
@@ -393,13 +401,16 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
     let l = app.language;
     let patches = app.cloud_patches.clone();
 
-    v_flex()
+    div()
         .id("cloud-patches-scroll")
         .size_full()
-        .overflow_y_scroll()
-        .p_6()
-        .gap_4()
         .bg(p.bg_base)
+        .overflow_y_scroll()
+        .child(
+            v_flex()
+                .w_full()
+                .p_6()
+                .gap_4()
         .child(
             h_flex()
                 .justify_between()
@@ -525,7 +536,8 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                             format_relative_time(cp.created_at)
                         )),
                 )
-        }))
+        })),
+        )
 }
 
 /// Clean Settings View (ZERO credential/API-key text inputs).
@@ -563,13 +575,16 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
     let is_en = l == crate::i18n::AppLanguage::En;
     let is_ko = l == crate::i18n::AppLanguage::Ko;
 
-    v_flex()
+    div()
         .id("settings-scroll")
         .size_full()
-        .overflow_y_scroll()
-        .p_6()
-        .gap_4()
         .bg(p.bg_base)
+        .overflow_y_scroll()
+        .child(
+            v_flex()
+                .w_full()
+                .p_6()
+                .gap_4()
         .child(
             div()
                 .text_xl()
@@ -797,5 +812,6 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                             std::env::consts::OS
                         )),
                 ),
+        ),
         )
 }
