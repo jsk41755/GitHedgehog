@@ -165,6 +165,7 @@ impl GitHedgehogApp {
                                 this.show_new_tab = false;
                                 this.active_repo_idx = i;
                                 this.active_main_tab = MainTab::Repository;
+                                this.save_open_repos();
                                 cx.notify();
                             }))
                             .child(
@@ -200,14 +201,18 @@ impl GitHedgehogApp {
                                     .xsmall()
                                     .label("×")
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         if i < this.open_repos.len() {
                                             this.open_repos.remove(i);
                                             if this.open_repos.is_empty() {
                                                 this.active_repo_idx = 0;
                                                 this.show_new_tab = false;
+                                            } else if i < this.active_repo_idx {
+                                                this.active_repo_idx -= 1;
                                             } else if this.active_repo_idx >= this.open_repos.len() {
                                                 this.active_repo_idx = this.open_repos.len() - 1;
                                             }
+                                            this.save_open_repos();
                                             cx.notify();
                                         }
                                     })),
@@ -248,61 +253,33 @@ impl GitHedgehogApp {
                                 )
                                 .child(Button::new("close-new-tab").ghost().xsmall().label("×").on_click(
                                     cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.show_new_tab = false;
                                         cx.notify();
                                     }),
                                 )),
                         )
                     })
-                    // `+` Button to open the welcome / drag-and-drop start screen anytime
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .h(px(30.))
-                            .items_center()
-                            .gap_1()
-                            .pl_1()
-                            .when(!self.show_new_tab && !self.open_repos.is_empty(), |row| {
-                                row.child(
-                                    Button::new("tab-new-welcome")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("+")
-                                        .tooltip(l.t(
-                                            "New Tab — Drag & drop, open, clone, or create a repository",
-                                            "새 탭 — 프로젝트 드래그 앤 드롭, 열기, 클론 또는 생성",
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_new_tab = true;
-                                            this.active_main_tab = MainTab::Repository;
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("tab-open-repo")
+                    // `+` New Tab button right beside the open repository tabs
+                    .when(!self.show_new_tab && !self.open_repos.is_empty(), |row| {
+                        row.child(
+                            h_flex().flex_shrink_0().h(px(30.)).items_center().pl_1().child(
+                                Button::new("tab-new-welcome")
                                     .ghost()
                                     .xsmall()
-                                    .label(l.t("Open", "열기"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.open_repo_dialog(cx))),
-                            )
-                            .child(
-                                Button::new("tab-clone-repo")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(l.t("Clone", "클론"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_clone_modal(window, cx);
+                                    .label("+")
+                                    .tooltip(l.t(
+                                        "New Tab — Drag & drop, open, clone, or create a repository",
+                                        "새 탭 — 프로젝트 드래그 앤 드롭, 열기, 클론 또는 생성",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_new_tab = true;
+                                        this.active_main_tab = MainTab::Repository;
+                                        cx.notify();
                                     })),
-                            )
-                            .child(
-                                Button::new("tab-init-repo")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(l.t("Create", "생성"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.init_repo_dialog(cx))),
                             ),
-                    ),
+                        )
+                    }),
             )
             // Right: Main Navigation Menu + Utility Buttons (100% single left-click!)
             .child(

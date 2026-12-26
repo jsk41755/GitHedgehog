@@ -16,6 +16,12 @@ struct UserPreferences {
     language: Option<AppLanguage>,
     #[serde(default)]
     dark_mode: Option<bool>,
+    /// Persisted list of open repository roots from the previous session.
+    /// `None` means no tab state has been saved yet; `Some([])` means all tabs were closed.
+    #[serde(default)]
+    open_repo_paths: Option<Vec<String>>,
+    #[serde(default)]
+    active_repo_idx: Option<usize>,
 }
 
 impl AppLanguage {
@@ -69,6 +75,23 @@ impl AppLanguage {
         let path = prefs_path();
         let mut prefs = load_prefs_from(&path);
         prefs.dark_mode = Some(is_dark);
+        save_prefs_to(&path, &prefs);
+    }
+
+    pub fn load_open_repos() -> (Option<Vec<PathBuf>>, usize) {
+        let prefs = load_prefs_from(&prefs_path());
+        let paths = prefs
+            .open_repo_paths
+            .map(|list| list.into_iter().map(PathBuf::from).collect());
+        let active_idx = prefs.active_repo_idx.unwrap_or(0);
+        (paths, active_idx)
+    }
+
+    pub fn save_open_repos(paths: &[PathBuf], active_idx: usize) {
+        let path = prefs_path();
+        let mut prefs = load_prefs_from(&path);
+        prefs.open_repo_paths = Some(paths.iter().map(|p| p.to_string_lossy().to_string()).collect());
+        prefs.active_repo_idx = Some(active_idx);
         save_prefs_to(&path, &prefs);
     }
 
@@ -137,17 +160,36 @@ mod tests {
         let p1 = UserPreferences {
             language: Some(AppLanguage::En),
             dark_mode: Some(true),
+            open_repo_paths: Some(vec!["/repos/alpha".into(), "/repos/beta".into()]),
+            active_repo_idx: Some(1),
         };
         save_prefs_to(&path, &p1);
         let loaded = load_prefs_from(&path);
         assert_eq!(loaded.language, Some(AppLanguage::En));
         assert_eq!(loaded.dark_mode, Some(true));
+        assert_eq!(
+            loaded.open_repo_paths,
+            Some(vec!["/repos/alpha".to_string(), "/repos/beta".to_string()])
+        );
+        assert_eq!(loaded.active_repo_idx, Some(1));
 
-        // Ensure UTF-8 BOM files still deserialize cleanly
+        // Explicitly closing all tabs persists `Some([])` distinct from `None`
+        let p_empty = UserPreferences {
+            language: Some(AppLanguage::Ko),
+            dark_mode: Some(false),
+            open_repo_paths: Some(Vec::new()),
+            active_repo_idx: Some(0),
+        };
+        save_prefs_to(&path, &p_empty);
+        let loaded_empty = load_prefs_from(&path);
+        assert_eq!(loaded_empty.open_repo_paths, Some(Vec::new()));
+
+        // Ensure legacy UTF-8 BOM files without open_repo_paths still deserialize cleanly
         std::fs::write(&path, "\u{feff}{\"language\":\"en\",\"dark_mode\":false}").unwrap();
         let loaded_bom = load_prefs_from(&path);
         assert_eq!(loaded_bom.language, Some(AppLanguage::En));
         assert_eq!(loaded_bom.dark_mode, Some(false));
+        assert_eq!(loaded_bom.open_repo_paths, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -544,21 +544,53 @@ impl GitHedgehogApp {
             .t("Loading workspace...", "작업 공간을 불러오는 중...")
             .to_string();
 
-        // Background initial repository load + coordinated splash screen dismissal so the first
+        // Background initial repository restoration + coordinated splash screen dismissal so the first
         // painted frame is the Hedgehog logo splash (never a blank/stalled window).
+        // Restores the exact tabs open in the previous session (never force-reopening closed repos).
+        let (saved_repo_paths, saved_active_idx) = crate::i18n::AppLanguage::load_open_repos();
         let rt_cwd = Arc::clone(&runtime);
         let init_gh_user = github_username.clone();
         let init_gh_token = github_token.clone();
         cx.spawn(async move |this, cx| {
             let started = std::time::Instant::now();
-            let loaded_initial = rt_cwd
-                .spawn_blocking(move || {
-                    let cwd = std::env::current_dir().ok()?;
-                    OpenRepoTab::load_data_blocking(cwd, init_gh_user, init_gh_token).ok()
+            let had_saved_state = saved_repo_paths.is_some();
+            let saved_count = saved_repo_paths.as_ref().map_or(0, Vec::len);
+
+            let loaded_repos = rt_cwd
+                .spawn_blocking(move || -> Vec<LoadedRepoData> {
+                    let target_paths: Vec<PathBuf> = match saved_repo_paths {
+                        Some(paths) => paths,
+                        None => std::env::current_dir().into_iter().collect(),
+                    };
+                    if target_paths.is_empty() {
+                        return Vec::new();
+                    }
+
+                    // Load saved repositories concurrently while preserving exact tab order
+                    let loaded_slots: Vec<Option<LoadedRepoData>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = target_paths
+                            .into_iter()
+                            .map(|path| {
+                                let u = init_gh_user.clone();
+                                let t = init_gh_token.clone();
+                                s.spawn(move || OpenRepoTab::load_data_blocking(path, u, t).ok())
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+                    });
+
+                    let mut out = Vec::new();
+                    let mut seen_roots = Vec::new();
+                    for data in loaded_slots.into_iter().flatten() {
+                        if !seen_roots.contains(&data.engine.repo_path) {
+                            seen_roots.push(data.engine.repo_path.clone());
+                            out.push(data);
+                        }
+                    }
+                    out
                 })
                 .await
-                .ok()
-                .flatten();
+                .unwrap_or_default();
 
             // Keep the logo splash visible briefly (~450ms minimum) so transition is crisp, not a 1-frame flash.
             let elapsed = started.elapsed();
@@ -568,16 +600,24 @@ impl GitHedgehogApp {
             }
 
             let _ = this.update(cx, |app, cx| {
-                if let Some(data) = loaded_initial {
+                for data in loaded_repos {
                     let root = data.engine.repo_path.clone();
                     if !app.open_repos.iter().any(|r| r.engine.repo_path == root) {
                         let mut tab = OpenRepoTab::from_loaded(data);
                         tab.engine
                             .set_github_token(app.github_username.clone(), app.github_token.clone());
                         app.open_repos.push(tab);
-                        app.active_repo_idx = app.open_repos.len() - 1;
                     }
+                }
+                if !app.open_repos.is_empty() {
+                    app.active_repo_idx = saved_active_idx.min(app.open_repos.len() - 1);
                     app.refresh_repo_github_prs(cx);
+                } else {
+                    app.active_repo_idx = 0;
+                }
+                // Persist initial tab state on first launch, or prune deleted repos if any disappeared
+                if !had_saved_state || app.open_repos.len() != saved_count {
+                    app.save_open_repos();
                 }
                 app.show_startup_splash = false;
                 cx.notify();
@@ -816,12 +856,22 @@ impl GitHedgehogApp {
         .detach();
     }
 
+    pub fn save_open_repos(&self) {
+        let paths: Vec<PathBuf> = self
+            .open_repos
+            .iter()
+            .map(|r| r.engine.repo_path.clone())
+            .collect();
+        crate::i18n::AppLanguage::save_open_repos(&paths, self.active_repo_idx);
+    }
+
     pub fn open_repo_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         // Fast path if the exact path is already open in a tab
         if let Some(idx) = self.open_repos.iter().position(|r| r.engine.repo_path == path) {
             self.show_new_tab = false;
             self.active_repo_idx = idx;
             self.active_main_tab = MainTab::Repository;
+            self.save_open_repos();
             cx.notify();
             return;
         }
@@ -872,6 +922,7 @@ impl GitHedgehogApp {
                             app.show_new_tab = false;
                             app.active_repo_idx = idx;
                             app.active_main_tab = MainTab::Repository;
+                            app.save_open_repos();
                             cx.notify();
                             return;
                         }
@@ -880,6 +931,7 @@ impl GitHedgehogApp {
                         app.active_repo_idx = app.open_repos.len() - 1;
                         app.show_new_tab = false;
                         app.active_main_tab = MainTab::Repository;
+                        app.save_open_repos();
                         app.refresh_repo_github_prs(cx);
                         app.notify_toast(
                             ToastKind::Success,
@@ -1081,6 +1133,7 @@ impl GitHedgehogApp {
                 if opened_count > 0 {
                     app.show_new_tab = false;
                     app.active_main_tab = MainTab::Repository;
+                    app.save_open_repos();
                     app.refresh_repo_github_prs(cx);
                     let msg = if opened_count > 1 {
                         match app.language {
