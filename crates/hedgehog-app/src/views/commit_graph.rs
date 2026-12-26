@@ -1,13 +1,15 @@
+use crate::i18n::AppLanguage;
 use crate::state::{DiffViewMode, GitHedgehogApp, ModalKind, WorkspaceView};
 use crate::theme::{format_relative_time, lane_color};
 use crate::views::diff_viewer::{render_inline_diff_readonly, render_split_diff_readonly};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::theme::Theme;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hedgehog_core::{CommitNode, EdgeKind, RefKind, ResetMode};
+use hedgehog_core::{CommitNode, EdgeKind, GitRef, RefKind, ResetMode};
 
 const ROW_HEIGHT: f32 = 30.0;
 const LANE_SPACING: f32 = 15.0;
@@ -142,13 +144,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         .child(div().flex_1().min_w_0().child("Description"))
                         .child(div().w(px(COL_COMMIT_W)).flex_shrink_0().child("Commit"))
                         .child(div().w(px(COL_AUTHOR_W)).flex_shrink_0().child("Author"))
-                        .child(
-                            div()
-                                .w(px(COL_DATE_W))
-                                .flex_shrink_0()
-                                .text_right()
-                                .child("Date"),
-                        ),
+                        .child(div().w(px(COL_DATE_W)).flex_shrink_0().child("Date")),
                 )
                 // Uncommitted changes row (click jumps straight to File Status!)
                 .when(total_changes > 0, |el| {
@@ -248,7 +244,6 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                 div()
                                     .w(px(COL_DATE_W))
                                     .flex_shrink_0()
-                                    .text_right()
                                     .text_xs()
                                     .text_color(p.text_muted)
                                     .child("Now"),
@@ -266,6 +261,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             uniform_list("history-commit-graph", commits_len, move |range, _window, cx| {
                                 let app_ref = view.read(cx);
                                 let p = app_ref.palette;
+                                let lang = app_ref.language;
                                 let Some(repo) = app_ref.active_repo() else {
                                     return Vec::new();
                                 };
@@ -283,6 +279,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             is_head,
                                             graph_col_width,
                                             p,
+                                            lang,
                                             mono_font_rows.clone(),
                                             view.clone(),
                                         ))
@@ -320,6 +317,127 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
         .into_any_element()
 }
 
+#[derive(Clone)]
+struct CompactRefBadge {
+    label: String,
+    kind: RefKind,
+    is_current: bool,
+    has_remote: bool,
+}
+
+/// Condenses a commit's Git refs to save horizontal space in the Description column:
+/// - Synced local + `origin/<branch>` collapse into a single badge with both branch & cloud icons.
+/// - Remote-only `origin/<branch>` drops the `origin/` text prefix and displays a cloud icon instead.
+/// - Returns `(primary_badge, extra_ref_count, hover_tooltip_text)`.
+fn summarize_commit_refs(
+    refs: &[GitRef],
+    lang: AppLanguage,
+) -> (Option<CompactRefBadge>, usize, Option<String>) {
+    if refs.is_empty() {
+        return (None, 0, None);
+    }
+
+    let mut locals: Vec<&GitRef> = Vec::new();
+    let mut remotes: Vec<&GitRef> = Vec::new();
+    let mut tags: Vec<&GitRef> = Vec::new();
+
+    for r in refs {
+        match r.kind {
+            RefKind::LocalBranch => locals.push(r),
+            RefKind::RemoteBranch => remotes.push(r),
+            RefKind::Tag => tags.push(r),
+            _ => {}
+        }
+    }
+
+    // Build rich hover tooltip listing EVERY branch, remote, and tag on this commit
+    let mut tip_lines: Vec<String> = Vec::new();
+    if !locals.is_empty() {
+        let names: Vec<String> = locals
+            .iter()
+            .map(|r| {
+                if r.is_current {
+                    format!("{} (HEAD)", r.name)
+                } else {
+                    r.name.clone()
+                }
+            })
+            .collect();
+        tip_lines.push(format!("{}: {}", lang.t("Branches", "브랜치"), names.join(", ")));
+    }
+    if !remotes.is_empty() {
+        let names: Vec<&str> = remotes.iter().map(|r| r.name.as_str()).collect();
+        tip_lines.push(format!("{}: {}", lang.t("Remote", "원격"), names.join(", ")));
+    }
+    if !tags.is_empty() {
+        let names: Vec<&str> = tags.iter().map(|r| r.name.as_str()).collect();
+        tip_lines.push(format!("{}: {}", lang.t("Tags", "태그"), names.join(", ")));
+    }
+    let tooltip_text = if tip_lines.is_empty() {
+        None
+    } else {
+        Some(tip_lines.join("\n"))
+    };
+
+    // Prioritize current HEAD local branch first
+    locals.sort_by_key(|r| if r.is_current { 0 } else { 1 });
+
+    let mut badges: Vec<CompactRefBadge> = Vec::new();
+    let mut matched_remotes: Vec<usize> = Vec::new();
+
+    for local in &locals {
+        let mut synced_remote = false;
+        for (ri, rem) in remotes.iter().enumerate() {
+            if let Some((_, short_rem)) = rem.name.split_once('/')
+                && short_rem == local.name
+            {
+                synced_remote = true;
+                matched_remotes.push(ri);
+            }
+        }
+        badges.push(CompactRefBadge {
+            label: local.name.clone(),
+            kind: RefKind::LocalBranch,
+            is_current: local.is_current,
+            has_remote: synced_remote,
+        });
+    }
+
+    for (ri, rem) in remotes.iter().enumerate() {
+        if matched_remotes.contains(&ri) {
+            continue;
+        }
+        // Hide redundant `origin/HEAD` pointer from pill clutter (still visible in hover tooltip)
+        if rem.name.ends_with("/HEAD") && (!locals.is_empty() || remotes.len() > 1) {
+            continue;
+        }
+        let short_label = rem.name.strip_prefix("origin/").unwrap_or(&rem.name).to_string();
+        badges.push(CompactRefBadge {
+            label: short_label,
+            kind: RefKind::RemoteBranch,
+            is_current: false,
+            has_remote: true,
+        });
+    }
+
+    for tag in &tags {
+        badges.push(CompactRefBadge {
+            label: tag.name.clone(),
+            kind: RefKind::Tag,
+            is_current: false,
+            has_remote: false,
+        });
+    }
+
+    if badges.is_empty() {
+        return (None, 0, tooltip_text);
+    }
+
+    let extra_count = badges.len().saturating_sub(1);
+    let primary = badges.into_iter().next();
+    (primary, extra_count, tooltip_text)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_commit_row(
     idx: usize,
@@ -328,6 +446,7 @@ fn render_commit_row(
     is_head: bool,
     graph_col_width: f32,
     p: crate::theme::HedgehogPalette,
+    lang: AppLanguage,
     mono_font: SharedString,
     view: Entity<GitHedgehogApp>,
 ) -> impl IntoElement {
@@ -351,7 +470,7 @@ fn render_commit_row(
     let bg_base = p.bg_base;
     let head_col = p.accent_blue;
 
-    let refs = commit.refs.clone();
+    let (primary_ref, extra_ref_count, ref_tooltip) = summarize_commit_refs(&commit.refs, lang);
     let full_oid = commit.oid.clone();
     let subject = commit.subject.clone();
     let author = commit.author_name.clone();
@@ -377,6 +496,9 @@ fn render_commit_row(
         .border_b_1()
         .border_color(p.border_subtle)
         .cursor_pointer()
+        .when_some(ref_tooltip, |row, tip_text| {
+            row.tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+        })
         .on_click(move |_, _window, cx| {
             view_click.update(cx, |app, cx| {
                 app.commit_context_menu = None;
@@ -480,7 +602,7 @@ fn render_commit_row(
             .h_full()
             .flex_shrink_0(),
         )
-        // Branch/Tag Badges + Commit Description
+        // Compact Icon Branch/Tag Badges + Commit Description
         .child(
             h_flex()
                 .flex_1()
@@ -488,25 +610,83 @@ fn render_commit_row(
                 .gap_1p5()
                 .items_center()
                 .overflow_hidden()
-                .children(refs.into_iter().take(4).map(|r| {
-                    let (bg, fg) = match r.kind {
-                        RefKind::LocalBranch if r.is_current => (p.accent_blue, rgb(0xFFFFFF).into()),
+                .when_some(primary_ref, |row, badge| {
+                    let (bg, fg) = match badge.kind {
+                        RefKind::LocalBranch if badge.is_current => (p.accent_blue, rgb(0xFFFFFF).into()),
                         RefKind::LocalBranch => (p.accent_green, rgb(0xFFFFFF).into()),
                         RefKind::RemoteBranch => (p.bg_elevated, p.accent_blue),
                         RefKind::Tag => (p.accent_amber, rgb(0x172B4D).into()),
                         _ => (p.bg_elevated, p.text_secondary),
                     };
-                    div()
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py(px(1.))
-                        .rounded(px(3.))
-                        .bg(bg)
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .child(r.name)
-                }))
+                    let icon_path = match badge.kind {
+                        RefKind::LocalBranch => gpui_kit::assets::IconName::GitBranch.path(),
+                        RefKind::RemoteBranch => gpui_kit::assets::IconName::Cloud.path(),
+                        RefKind::Tag => gpui_kit::assets::IconName::Tag.path(),
+                        _ => gpui_kit::assets::IconName::GitBranch.path(),
+                    };
+                    let show_synced_cloud = badge.kind == RefKind::LocalBranch && badge.has_remote;
+
+                    row.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .max_w(px(150.))
+                            .px_1p5()
+                            .py(px(1.))
+                            .gap_1()
+                            .items_center()
+                            .rounded(px(4.))
+                            .bg(bg)
+                            .child(svg().path(icon_path).size(px(11.)).flex_shrink_0().text_color(fg))
+                            .when(show_synced_cloud, |pill| {
+                                pill.child(
+                                    svg()
+                                        .path(gpui_kit::assets::IconName::Cloud.path())
+                                        .size(px(11.))
+                                        .flex_shrink_0()
+                                        .text_color(fg),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(badge.label),
+                            ),
+                    )
+                })
+                .when(extra_ref_count > 0, |row| {
+                    row.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(1.))
+                            .gap(px(3.))
+                            .items_center()
+                            .rounded(px(4.))
+                            .bg(p.bg_elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(
+                                svg()
+                                    .path(gpui_kit::assets::IconName::GitBranch.path())
+                                    .size(px(10.))
+                                    .flex_shrink_0()
+                                    .text_color(p.accent_blue),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child(format!("+{extra_ref_count}")),
+                            ),
+                    )
+                })
                 .when(is_signed, |el| {
                     el.child(
                         div()
@@ -567,7 +747,6 @@ fn render_commit_row(
                 .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_right()
                 .text_xs()
                 .text_color(p.text_muted)
                 .child(rel_time),
@@ -1036,4 +1215,46 @@ fn render_empty_repo_welcome(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ref(name: &str, kind: RefKind, is_current: bool) -> GitRef {
+        GitRef {
+            name: name.into(),
+            full_name: name.into(),
+            oid: "abc1234".into(),
+            kind,
+            is_current,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn condenses_synced_origin_and_multiple_refs_with_full_tooltip() {
+        let refs = vec![
+            mk_ref("main", RefKind::LocalBranch, true),
+            mk_ref("origin/main", RefKind::RemoteBranch, false),
+            mk_ref("origin/HEAD", RefKind::RemoteBranch, false),
+            mk_ref("release/v0.1", RefKind::LocalBranch, false),
+            mk_ref("v0.1.0", RefKind::Tag, false),
+        ];
+
+        let (primary, extra, tip) = summarize_commit_refs(&refs, AppLanguage::En);
+        let primary = primary.expect("primary badge expected");
+        assert_eq!(primary.label, "main");
+        assert!(primary.is_current);
+        assert!(primary.has_remote);
+        assert_eq!(extra, 2); // release/v0.1 + v0.1.0
+
+        let tip = tip.expect("tooltip expected");
+        assert!(tip.contains("main (HEAD)"));
+        assert!(tip.contains("release/v0.1"));
+        assert!(tip.contains("origin/main"));
+        assert!(tip.contains("v0.1.0"));
+    }
 }

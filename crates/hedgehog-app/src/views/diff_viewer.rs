@@ -2,6 +2,7 @@ use crate::state::{DiffViewMode, GitHedgehogApp};
 use crate::theme::format_relative_time;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -187,11 +188,12 @@ fn render_inline_diff_interactive(
         .map(|hunk| render_hunk_block(hunk, staged, untracked, p, mono_font, cx))
         .collect();
 
-    div()
+    v_flex()
+        .p_3()
+        .gap_3()
+        .children(hunk_els)
+        .overflow_scrollbar()
         .id("inline-diff-scroll")
-        .size_full()
-        .overflow_y_scroll()
-        .child(v_flex().w_full().p_3().gap_3().children(hunk_els))
         .into_any_element()
 }
 
@@ -205,35 +207,22 @@ fn render_hunk_block(
 ) -> AnyElement {
     let hunk_idx = hunk.index;
     v_flex()
-        .w_full()
+        .min_w_full()
         .flex_shrink_0()
         .rounded_md()
         .border_1()
         .border_color(p.border)
-        .overflow_hidden()
         .child(
             h_flex()
-                .w_full()
+                .min_w_full()
                 .flex_shrink_0()
                 .h(px(28.))
                 .px_3()
+                .gap_3()
                 .items_center()
-                .justify_between()
                 .bg(p.bg_surface)
                 .border_b_1()
                 .border_color(p.border)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .font_family(mono_font.clone())
-                        .text_xs()
-                        .text_color(p.accent_blue)
-                        .child(hunk.header.clone()),
-                )
                 .when(!untracked, |el| {
                     el.child(
                         h_flex()
@@ -260,7 +249,16 @@ fn render_hunk_block(
                                 )
                             }),
                     )
-                }),
+                })
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .pr_4()
+                        .font_family(mono_font.clone())
+                        .text_xs()
+                        .text_color(p.accent_blue)
+                        .child(hunk.header.clone()),
+                ),
         )
         .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
             let (bg, sign, sign_col) = match line.kind {
@@ -271,7 +269,7 @@ fn render_hunk_block(
             let actionable = !untracked && line.kind != DiffLineKind::Context;
 
             h_flex()
-                .w_full()
+                .min_w_full()
                 .flex_shrink_0()
                 .h(px(21.))
                 .px_2()
@@ -297,6 +295,22 @@ fn render_hunk_block(
                         .text_color(p.text_muted)
                         .child(line.new_line.map(|n| n.to_string()).unwrap_or_default()),
                 )
+                .when(!untracked, |row| {
+                    row.child(div().w(px(58.)).flex_shrink_0().flex().items_center().when(
+                        actionable,
+                        |slot| {
+                            slot.child(
+                                Button::new(("line-act", hunk_idx * 100_000 + line_idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if staged { "− Line" } else { "+ Line" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stage_or_unstage_line(hunk_idx, line_idx, cx);
+                                    })),
+                            )
+                        },
+                    ))
+                })
                 .child(
                     div()
                         .w(px(14.))
@@ -307,25 +321,11 @@ fn render_hunk_block(
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
                         .whitespace_nowrap()
-                        .truncate()
+                        .pr_6()
                         .text_color(p.text_primary)
                         .child(line.content.clone()),
                 )
-                .when(actionable, |row| {
-                    row.child(
-                        Button::new(("line-act", hunk_idx * 100_000 + line_idx))
-                            .ghost()
-                            .xsmall()
-                            .label(if staged { "− Line" } else { "+ Line" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.stage_or_unstage_line(hunk_idx, line_idx, cx);
-                            })),
-                    )
-                })
         }))
         .into_any_element()
 }
@@ -345,94 +345,83 @@ pub fn render_inline_diff_readonly(
             .child("Binary file changed.")
             .into_any_element();
     }
-    div()
-        .id("ro-inline-diff-scroll")
-        .size_full()
-        .overflow_y_scroll()
-        .child(
+    v_flex()
+        .p_2()
+        .gap_2()
+        .children(diff.hunks.iter().map(|hunk| {
             v_flex()
-                .w_full()
-                .p_2()
-                .gap_2()
-                .children(diff.hunks.iter().map(|hunk| {
-                    v_flex()
-                        .w_full()
+                .min_w_full()
+                .flex_shrink_0()
+                .rounded_md()
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .min_w_full()
                         .flex_shrink_0()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.border)
-                        .overflow_hidden()
+                        .px_2p5()
+                        .py_1()
+                        .bg(p.bg_surface)
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .whitespace_nowrap()
+                        .font_family(mono_font.clone())
+                        .text_xs()
+                        .text_color(p.accent_blue)
+                        .child(hunk.header.clone()),
+                )
+                .children(hunk.lines.iter().map(|line| {
+                    let (bg, sign, sign_col) = match line.kind {
+                        DiffLineKind::Added => (p.diff_add_bg, "+", p.accent_green),
+                        DiffLineKind::Removed => (p.diff_del_bg, "-", p.accent_red),
+                        DiffLineKind::Context => (p.bg_base, " ", p.text_muted),
+                    };
+                    h_flex()
+                        .min_w_full()
+                        .flex_shrink_0()
+                        .h(px(20.))
+                        .px_2()
+                        .items_center()
+                        .bg(bg)
+                        .font_family(mono_font.clone())
+                        .text_xs()
                         .child(
                             div()
-                                .w_full()
+                                .w(px(36.))
                                 .flex_shrink_0()
-                                .px_2p5()
-                                .py_1()
-                                .bg(p.bg_surface)
-                                .border_b_1()
-                                .border_color(p.border_subtle)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .font_family(mono_font.clone())
-                                .text_xs()
-                                .text_color(p.accent_blue)
-                                .child(hunk.header.clone()),
+                                .text_right()
+                                .pr_2()
+                                .text_color(p.text_muted)
+                                .child(line.old_line.map(|n| n.to_string()).unwrap_or_default()),
                         )
-                        .children(hunk.lines.iter().map(|line| {
-                            let (bg, sign, sign_col) = match line.kind {
-                                DiffLineKind::Added => (p.diff_add_bg, "+", p.accent_green),
-                                DiffLineKind::Removed => (p.diff_del_bg, "-", p.accent_red),
-                                DiffLineKind::Context => (p.bg_base, " ", p.text_muted),
-                            };
-                            h_flex()
-                                .w_full()
+                        .child(
+                            div()
+                                .w(px(36.))
                                 .flex_shrink_0()
-                                .h(px(20.))
-                                .px_2()
-                                .items_center()
-                                .bg(bg)
-                                .font_family(mono_font.clone())
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .w(px(36.))
-                                        .flex_shrink_0()
-                                        .text_right()
-                                        .pr_2()
-                                        .text_color(p.text_muted)
-                                        .child(line.old_line.map(|n| n.to_string()).unwrap_or_default()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(36.))
-                                        .flex_shrink_0()
-                                        .text_right()
-                                        .pr_2()
-                                        .text_color(p.text_muted)
-                                        .child(line.new_line.map(|n| n.to_string()).unwrap_or_default()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(14.))
-                                        .flex_shrink_0()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(sign_col)
-                                        .child(sign),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .text_color(p.text_primary)
-                                        .child(line.content.clone()),
-                                )
-                        }))
-                })),
-        )
+                                .text_right()
+                                .pr_2()
+                                .text_color(p.text_muted)
+                                .child(line.new_line.map(|n| n.to_string()).unwrap_or_default()),
+                        )
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(sign_col)
+                                .child(sign),
+                        )
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .pr_6()
+                                .text_color(p.text_primary)
+                                .child(line.content.clone()),
+                        )
+                }))
+        }))
+        .overflow_scrollbar()
+        .id("ro-inline-diff-scroll")
         .into_any_element()
 }
 
@@ -451,136 +440,132 @@ pub fn render_split_diff_readonly(
             .child("Binary file changed.")
             .into_any_element();
     }
-    div()
-        .id("split-diff-scroll")
-        .size_full()
-        .overflow_y_scroll()
-        .child(
-            v_flex()
-                .w_full()
-                .p_2()
-                .gap_2()
-                .children(diff.hunks.iter().map(|hunk| {
-                    v_flex()
-                        .w_full()
-                        .flex_shrink_0()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.border)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .w_full()
-                                .flex_shrink_0()
-                                .px_2p5()
-                                .py_1()
-                                .bg(p.bg_surface)
-                                .border_b_1()
-                                .border_color(p.border_subtle)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .font_family(mono_font.clone())
-                                .text_xs()
-                                .text_color(p.accent_blue)
-                                .child(hunk.header.clone()),
-                        )
-                        .children(hunk.lines.iter().map(|line| {
-                            let (left_num, left_txt, left_bg, right_num, right_txt, right_bg) =
-                                match line.kind {
-                                    DiffLineKind::Context => (
-                                        line.old_line.map(|n| n.to_string()).unwrap_or_default(),
-                                        line.content.clone(),
-                                        p.bg_base,
-                                        line.new_line.map(|n| n.to_string()).unwrap_or_default(),
-                                        line.content.clone(),
-                                        p.bg_base,
-                                    ),
-                                    DiffLineKind::Removed => (
-                                        line.old_line.map(|n| n.to_string()).unwrap_or_default(),
-                                        line.content.clone(),
-                                        p.diff_del_bg,
-                                        String::new(),
-                                        String::new(),
-                                        p.bg_surface,
-                                    ),
-                                    DiffLineKind::Added => (
-                                        String::new(),
-                                        String::new(),
-                                        p.bg_surface,
-                                        line.new_line.map(|n| n.to_string()).unwrap_or_default(),
-                                        line.content.clone(),
-                                        p.diff_add_bg,
-                                    ),
-                                };
+    // Compute a consistent column width wide enough for the longest line so side-by-side
+    // panes never truncate with `...` and scroll smoothly horizontally.
+    let max_chars = diff
+        .hunks
+        .iter()
+        .flat_map(|h| h.lines.iter())
+        .map(|l| l.content.chars().count())
+        .max()
+        .unwrap_or(60);
+    let side_min_w = (max_chars as f32 * 7.6 + 68.0).max(460.0);
 
+    v_flex()
+        .p_2()
+        .gap_2()
+        .children(diff.hunks.iter().map(|hunk| {
+            v_flex()
+                .min_w_full()
+                .flex_shrink_0()
+                .rounded_md()
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .min_w_full()
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py_1()
+                        .bg(p.bg_surface)
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .whitespace_nowrap()
+                        .font_family(mono_font.clone())
+                        .text_xs()
+                        .text_color(p.accent_blue)
+                        .child(hunk.header.clone()),
+                )
+                .children(hunk.lines.iter().map(|line| {
+                    let (left_num, left_txt, left_bg, right_num, right_txt, right_bg) = match line.kind {
+                        DiffLineKind::Context => (
+                            line.old_line.map(|n| n.to_string()).unwrap_or_default(),
+                            line.content.clone(),
+                            p.bg_base,
+                            line.new_line.map(|n| n.to_string()).unwrap_or_default(),
+                            line.content.clone(),
+                            p.bg_base,
+                        ),
+                        DiffLineKind::Removed => (
+                            line.old_line.map(|n| n.to_string()).unwrap_or_default(),
+                            line.content.clone(),
+                            p.diff_del_bg,
+                            String::new(),
+                            String::new(),
+                            p.bg_surface,
+                        ),
+                        DiffLineKind::Added => (
+                            String::new(),
+                            String::new(),
+                            p.bg_surface,
+                            line.new_line.map(|n| n.to_string()).unwrap_or_default(),
+                            line.content.clone(),
+                            p.diff_add_bg,
+                        ),
+                    };
+
+                    h_flex()
+                        .min_w_full()
+                        .flex_shrink_0()
+                        .h(px(20.))
+                        .font_family(mono_font.clone())
+                        .text_xs()
+                        .child(
                             h_flex()
-                                .w_full()
-                                .flex_shrink_0()
-                                .h(px(20.))
-                                .font_family(mono_font.clone())
-                                .text_xs()
+                                .flex_1()
+                                .min_w(px(side_min_w))
+                                .h_full()
+                                .px_2()
+                                .items_center()
+                                .bg(left_bg)
+                                .border_r_1()
+                                .border_color(p.border_subtle)
                                 .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h_full()
-                                        .px_2()
-                                        .items_center()
-                                        .bg(left_bg)
-                                        .border_r_1()
-                                        .border_color(p.border_subtle)
-                                        .child(
-                                            div()
-                                                .w(px(36.))
-                                                .flex_shrink_0()
-                                                .text_right()
-                                                .pr_2()
-                                                .text_color(p.text_muted)
-                                                .child(left_num),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .truncate()
-                                                .text_color(p.text_primary)
-                                                .child(left_txt),
-                                        ),
+                                    div()
+                                        .w(px(36.))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .pr_2()
+                                        .text_color(p.text_muted)
+                                        .child(left_num),
                                 )
                                 .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h_full()
-                                        .px_2()
-                                        .items_center()
-                                        .bg(right_bg)
-                                        .child(
-                                            div()
-                                                .w(px(36.))
-                                                .flex_shrink_0()
-                                                .text_right()
-                                                .pr_2()
-                                                .text_color(p.text_muted)
-                                                .child(right_num),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .truncate()
-                                                .text_color(p.text_primary)
-                                                .child(right_txt),
-                                        ),
+                                    div()
+                                        .whitespace_nowrap()
+                                        .pr_4()
+                                        .text_color(p.text_primary)
+                                        .child(left_txt),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(side_min_w))
+                                .h_full()
+                                .px_2()
+                                .items_center()
+                                .bg(right_bg)
+                                .child(
+                                    div()
+                                        .w(px(36.))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .pr_2()
+                                        .text_color(p.text_muted)
+                                        .child(right_num),
                                 )
-                        }))
-                })),
-        )
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .pr_4()
+                                        .text_color(p.text_primary)
+                                        .child(right_txt),
+                                ),
+                        )
+                }))
+        }))
+        .overflow_scrollbar()
+        .id("split-diff-scroll")
         .into_any_element()
 }
 
@@ -632,13 +617,11 @@ fn render_blame_view(
             .into_any_element();
     }
 
-    div()
-        .id("blame-scroll")
-        .size_full()
-        .overflow_y_scroll()
-        .child(v_flex().w_full().p_2().children(blame.iter().map(|b| {
+    v_flex()
+        .p_2()
+        .children(blame.iter().map(|b| {
             h_flex()
-                .w_full()
+                .min_w_full()
                 .flex_shrink_0()
                 .h(px(21.))
                 .px_2()
@@ -683,15 +666,14 @@ fn render_blame_view(
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
                         .whitespace_nowrap()
-                        .truncate()
+                        .pr_6()
                         .font_family(mono_font.clone())
                         .text_color(p.text_primary)
                         .child(b.content.clone()),
                 )
-        })))
+        }))
+        .overflow_scrollbar()
+        .id("blame-scroll")
         .into_any_element()
 }

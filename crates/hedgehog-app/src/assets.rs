@@ -1,6 +1,9 @@
-use gpui_kit::assets::Assets as KitAssets;
+use gpui_kit::assets::{Assets as KitAssets, icon_assets};
 use gpui_kit::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
+
+// Embed crisp Lucide branch/remote/tag SVGs used in compact commit ref pills.
+icon_assets!(RefIconAssets, [GitBranch, Cloud, Tag]);
 
 pub const HEDGEHOG_LOGO_PNG: &str = "icons/app-icon.png";
 #[allow(dead_code)]
@@ -23,12 +26,22 @@ impl AssetSource for HedgehogAssets {
             HEDGEHOG_LOGO_PNG => Ok(Some(Cow::Borrowed(HEDGEHOG_LOGO_PNG_BYTES))),
             HEDGEHOG_LOGO_SVG => Ok(Some(Cow::Borrowed(HEDGEHOG_LOGO_BYTES))),
             HEDGEHOG_MARK_SVG => Ok(Some(Cow::Borrowed(HEDGEHOG_MARK_BYTES))),
-            _ => KitAssets.load(path),
+            _ => {
+                if let Ok(Some(bytes)) = RefIconAssets.load(path) {
+                    return Ok(Some(bytes));
+                }
+                KitAssets.load(path)
+            }
         }
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = KitAssets.list(path)?;
+        for extra in RefIconAssets.list(path)? {
+            if !items.contains(&extra) {
+                items.push(extra);
+            }
+        }
         for custom in [HEDGEHOG_LOGO_PNG, HEDGEHOG_LOGO_SVG, HEDGEHOG_MARK_SVG] {
             if custom.starts_with(path) {
                 items.push(custom.into());

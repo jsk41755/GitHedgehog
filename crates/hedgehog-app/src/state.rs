@@ -2146,47 +2146,62 @@ impl GitHedgehogApp {
                 })
                 .await;
 
-            let _ = this.update(cx, |app, cx| {
-                // Ignore stale/superseded sign-in attempts cleanly
-                if app.auth_attempt_id != attempt_id {
-                    return;
-                }
-                app.is_busy = false;
-                app.busy_label.clear();
-                match res {
-                    Ok(Ok((session, ws, patches, repos))) => {
-                        let uname = session.github_username.clone();
-                        let gh_tok = session.github_provider_token.clone();
-                        let gh_user = if uname.is_empty() {
-                            None
-                        } else {
-                            Some(uname.clone())
-                        };
-                        app.github_token = gh_tok.clone();
-                        app.github_username = gh_user.clone();
-                        for r in &mut app.open_repos {
-                            r.engine.set_github_token(gh_user.clone(), gh_tok.clone());
+            let should_focus = this
+                .update(cx, |app, cx| {
+                    // Ignore stale/superseded sign-in attempts cleanly
+                    if app.auth_attempt_id != attempt_id {
+                        return false;
+                    }
+                    app.is_busy = false;
+                    app.busy_label.clear();
+                    match res {
+                        Ok(Ok((session, ws, patches, repos))) => {
+                            let uname = session.github_username.clone();
+                            let gh_tok = session.github_provider_token.clone();
+                            let gh_user = if uname.is_empty() {
+                                None
+                            } else {
+                                Some(uname.clone())
+                            };
+                            app.github_token = gh_tok.clone();
+                            app.github_username = gh_user.clone();
+                            for r in &mut app.open_repos {
+                                r.engine.set_github_token(gh_user.clone(), gh_tok.clone());
+                            }
+                            app.auth_session = Some(session);
+                            app.workspaces = ws;
+                            app.cloud_patches = patches;
+                            app.github_repos = repos;
+                            app.modal = ModalKind::None;
+                            app.refresh_repo_github_prs(cx);
+                            app.notify_toast(
+                                ToastKind::Success,
+                                format!(
+                                    "Signed in with GitHub (@{uname}) — Private Repos & Cloud Sync active!"
+                                ),
+                                cx,
+                            );
+                            true
                         }
-                        app.auth_session = Some(session);
-                        app.workspaces = ws;
-                        app.cloud_patches = patches;
-                        app.github_repos = repos;
-                        app.modal = ModalKind::None;
-                        app.refresh_repo_github_prs(cx);
-                        cx.activate(true);
-                        crate::deeplink::focus_existing_app_window();
-                        app.notify_toast(
-                            ToastKind::Success,
-                            format!("Signed in with GitHub (@{uname}) — Private Repos & Cloud Sync active!"),
-                            cx,
-                        );
+                        Ok(Err(e)) => {
+                            app.notify_toast(ToastKind::Error, format!("GitHub sign-in failed: {e:#}"), cx);
+                            false
+                        }
+                        Err(e) => {
+                            app.notify_toast(ToastKind::Error, format!("Auth task error: {e}"), cx);
+                            false
+                        }
                     }
-                    Ok(Err(e)) => {
-                        app.notify_toast(ToastKind::Error, format!("GitHub sign-in failed: {e:#}"), cx)
-                    }
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Auth task error: {e}"), cx),
-                }
-            });
+                })
+                .unwrap_or(false);
+
+            // Surface the OS window AFTER dropping GPUI's mutable AppCell borrow so synchronous
+            // Win32 WM_ACTIVATE / WM_SETFOCUS messages never cause a re-entrant RefCell panic.
+            if should_focus {
+                std::thread::spawn(|| {
+                    crate::deeplink::focus_existing_app_window();
+                });
+            }
         })
         .detach();
     }
