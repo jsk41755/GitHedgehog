@@ -774,10 +774,17 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
     };
 
     let diffs = repo.active_commit_diffs.clone();
+    let is_loading_diff = repo.is_loading_diff;
     let sel_file_idx = repo.selected_commit_file_idx;
     let active_diff = diffs.get(sel_file_idx).cloned();
     let is_split = repo.diff_mode == DiffViewMode::Split;
     let mono_font = cx.global::<Theme>().mono_font_family.clone();
+    let anim_epoch = app.anim_epoch;
+    let track_col: Hsla = if p.is_dark {
+        rgba(0xFFFFFF18).into()
+    } else {
+        rgba(0x1D6FE822).into()
+    };
 
     let oid_co = commit.oid.clone();
     let oid_br = commit.oid.clone();
@@ -1067,22 +1074,46 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        .child(match active_diff {
-                            Some(ref d) if is_split => {
-                                render_split_diff_readonly(d, p, &mono_font).into_any_element()
-                            }
-                            Some(ref d) => render_inline_diff_readonly(d, p, &mono_font).into_any_element(),
-                            None => v_flex()
+                        .child(if is_loading_diff {
+                            v_flex()
                                 .size_full()
                                 .items_center()
                                 .justify_center()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child(app.language.t(
-                                    "Select a changed file to preview its diff.",
-                                    "변경된 파일을 선택하면 Diff를 미리볼 수 있습니다.",
+                                .gap_2()
+                                .child(crate::app_shell::render_arc_spinner(
+                                    22.0,
+                                    2.5,
+                                    p.accent_blue,
+                                    track_col,
+                                    anim_epoch,
                                 ))
-                                .into_any_element(),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(app.language.t("Loading diff...", "Diff를 불러오는 중...")),
+                                )
+                                .into_any_element()
+                        } else {
+                            match active_diff {
+                                Some(ref d) if is_split => {
+                                    render_split_diff_readonly(d, p, &mono_font).into_any_element()
+                                }
+                                Some(ref d) => {
+                                    render_inline_diff_readonly(d, p, &mono_font).into_any_element()
+                                }
+                                None => v_flex()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(app.language.t(
+                                        "Select a changed file to preview its diff.",
+                                        "변경된 파일을 선택하면 Diff를 미리볼 수 있습니다.",
+                                    ))
+                                    .into_any_element(),
+                            }
                         }),
                 ),
         )

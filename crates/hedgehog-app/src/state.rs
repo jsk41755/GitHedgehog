@@ -140,6 +140,7 @@ pub struct OpenRepoTab {
     pub selected_commit_idx: Option<usize>,
     pub selected_commit_file_idx: usize,
     pub active_commit_diffs: Vec<FileDiff>,
+    pub is_loading_diff: bool,
 
     pub diff_mode: DiffViewMode,
     pub active_file_diff: Option<FileDiff>,
@@ -181,6 +182,23 @@ pub struct LoadedRepoData {
     selected_commit_idx: Option<usize>,
     active_commit_diffs: Vec<FileDiff>,
     workspace_view: WorkspaceView,
+}
+
+/// Send-safe snapshot produced by background parallel refresh queries.
+pub struct RefreshSnapshot {
+    repo_path: PathBuf,
+    summary: Option<RepoSummary>,
+    refs: Option<Vec<GitRef>>,
+    remotes: Option<Vec<RemoteInfo>>,
+    commits: Option<Vec<CommitNode>>,
+    status: Option<WorkingTreeStatus>,
+    stashes: Option<Vec<StashEntry>>,
+    submodules: Option<Vec<SubmoduleInfo>>,
+    worktrees: Option<Vec<WorktreeInfo>>,
+    lfs_files: Option<Vec<LfsFileInfo>>,
+    hooks: Option<Vec<HookInfo>>,
+    selected_idx: Option<usize>,
+    active_commit_diffs: Option<Vec<FileDiff>>,
 }
 
 impl OpenRepoTab {
@@ -286,6 +304,7 @@ impl OpenRepoTab {
             selected_commit_idx: data.selected_commit_idx,
             selected_commit_file_idx: 0,
             active_commit_diffs: data.active_commit_diffs,
+            is_loading_diff: false,
             diff_mode: DiffViewMode::Inline,
             active_file_diff: None,
             active_diff_staged: false,
@@ -302,49 +321,119 @@ impl OpenRepoTab {
         }
     }
 
-    pub fn refresh(&mut self, search_query: Option<&str>) {
-        if let Ok(s) = self.engine.summary() {
+    /// Runs all repository refresh git queries concurrently on a background thread so
+    /// refreshing NEVER blocks the GPUI UI thread.
+    pub fn load_refresh_snapshot_blocking(
+        engine: GitEngine,
+        commit_limit: usize,
+        search_query: Option<String>,
+        target_oid: Option<String>,
+    ) -> RefreshSnapshot {
+        let q = search_query.as_deref();
+        let (summary, refs, remotes, commits, status, stashes, submodules, worktrees, lfs_files, hooks) =
+            std::thread::scope(|s| {
+                let eng = &engine;
+                let t_summary = s.spawn(|| eng.summary().ok());
+                let t_refs = s.spawn(|| eng.list_refs().ok());
+                let t_remotes = s.spawn(|| eng.list_remotes().ok());
+                let t_commits = s.spawn(|| eng.load_commit_graph(commit_limit, 0, q).ok());
+                let t_status = s.spawn(|| eng.working_tree_status().ok());
+                let t_stashes = s.spawn(|| eng.list_stashes().ok());
+                let t_submodules = s.spawn(|| eng.list_submodules().ok());
+                let t_worktrees = s.spawn(|| eng.list_worktrees().ok());
+                let t_lfs = s.spawn(|| eng.list_lfs_files().ok());
+                let t_hooks = s.spawn(|| eng.list_hooks().ok());
+
+                (
+                    t_summary.join().ok().flatten(),
+                    t_refs.join().ok().flatten(),
+                    t_remotes.join().ok().flatten(),
+                    t_commits.join().ok().flatten(),
+                    t_status.join().ok().flatten(),
+                    t_stashes.join().ok().flatten(),
+                    t_submodules.join().ok().flatten(),
+                    t_worktrees.join().ok().flatten(),
+                    t_lfs.join().ok().flatten(),
+                    t_hooks.join().ok().flatten(),
+                )
+            });
+
+        let selected_idx = commits.as_ref().and_then(|list| {
+            if let Some(ref oid) = target_oid
+                && let Some(pos) = list.iter().position(|c| c.oid == *oid)
+            {
+                return Some(pos);
+            }
+            if list.is_empty() { None } else { Some(0) }
+        });
+
+        let active_commit_diffs = commits
+            .as_ref()
+            .and_then(|list| selected_idx.and_then(|i| list.get(i)))
+            .map(|c| engine.commit_diff(&c.oid).unwrap_or_default());
+
+        RefreshSnapshot {
+            repo_path: engine.repo_path,
+            summary,
+            refs,
+            remotes,
+            commits,
+            status,
+            stashes,
+            submodules,
+            worktrees,
+            lfs_files,
+            hooks,
+            selected_idx,
+            active_commit_diffs,
+        }
+    }
+
+    pub fn apply_refresh_snapshot(&mut self, snap: RefreshSnapshot) {
+        if let Some(s) = snap.summary {
             self.summary = s;
         }
-        if let Ok(r) = self.engine.list_refs() {
+        if let Some(r) = snap.refs {
             self.refs = r;
         }
-        if let Ok(rm) = self.engine.list_remotes() {
+        if let Some(rm) = snap.remotes {
             self.remotes = rm;
         }
-        if let Ok(c) = self.engine.load_commit_graph(self.commit_limit, 0, search_query) {
+        if let Some(c) = snap.commits {
             self.commits = c;
         }
-        if let Ok(st) = self.engine.working_tree_status() {
+        if let Some(st) = snap.status {
             self.status = st;
         }
-        if let Ok(sh) = self.engine.list_stashes() {
+        if let Some(sh) = snap.stashes {
             self.stashes = sh;
         }
-        if let Ok(sm) = self.engine.list_submodules() {
+        if let Some(sm) = snap.submodules {
             self.submodules = sm;
         }
-        if let Ok(wt) = self.engine.list_worktrees() {
+        if let Some(wt) = snap.worktrees {
             self.worktrees = wt;
         }
-        if let Ok(lfs) = self.engine.list_lfs_files() {
+        if let Some(lfs) = snap.lfs_files {
             self.lfs_files = lfs;
         }
-        if let Ok(hk) = self.engine.list_hooks() {
+        if let Some(hk) = snap.hooks {
             self.hooks = hk;
         }
-        if let Some(idx) = self.selected_commit_idx {
-            if idx >= self.commits.len() {
-                self.selected_commit_idx = if self.commits.is_empty() { None } else { Some(0) };
+        if let Some(idx) = snap.selected_idx {
+            self.selected_commit_idx = Some(idx);
+        } else if self.commits.is_empty() {
+            self.selected_commit_idx = None;
+        }
+        if let Some(diffs) = snap.active_commit_diffs {
+            self.active_commit_diffs = diffs;
+            if self.selected_commit_file_idx >= self.active_commit_diffs.len() {
+                self.selected_commit_file_idx = 0;
             }
-            if let Some(i) = self.selected_commit_idx
-                && let Some(c) = self.commits.get(i)
-            {
-                self.active_commit_diffs = self.engine.commit_diff(&c.oid).unwrap_or_default();
-                if self.selected_commit_file_idx >= self.active_commit_diffs.len() {
-                    self.selected_commit_file_idx = 0;
-                }
-            }
+        }
+        self.is_loading_diff = false;
+        if let Some(ref w) = self.watcher {
+            w.clear();
         }
     }
 
@@ -386,6 +475,8 @@ pub struct GitHedgehogApp {
     pub is_busy: bool,
     pub busy_label: String,
     pub loading_repo_label: Option<String>,
+    pub is_refreshing: bool,
+    pub diff_request_id: u64,
     pub show_startup_splash: bool,
     pub startup_status: String,
     pub anim_epoch: std::time::Instant,
@@ -625,21 +716,28 @@ impl GitHedgehogApp {
         })
         .detach();
 
-        // Low-frequency background watcher + terminal poll (350ms)
+        // Low-frequency non-blocking filesystem watcher + terminal poll.
+        // Never runs git commands synchronously on the UI thread and skips overlapping refreshes.
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(350)).await;
+                cx.background_executor().timer(Duration::from_millis(900)).await;
                 let keep_going = this.update(cx, |app, cx| {
-                    let mut dirty = app.show_terminal;
-                    if let Some(repo) = app.open_repos.get_mut(app.active_repo_idx)
-                        && repo.watcher.as_ref().is_some_and(|w| w.poll_changed())
-                    {
-                        let q = app.search_input.read(cx).value().to_string();
-                        repo.refresh(if q.trim().is_empty() { None } else { Some(&q) });
-                        dirty = true;
-                    }
-                    if dirty {
+                    if app.show_terminal {
                         cx.notify();
+                    }
+                    if app.is_refreshing
+                        || app.is_busy
+                        || app.loading_repo_label.is_some()
+                        || app.show_startup_splash
+                    {
+                        return;
+                    }
+                    let changed = app
+                        .active_repo()
+                        .and_then(|r| r.watcher.as_ref())
+                        .is_some_and(|w| w.poll_changed());
+                    if changed {
+                        app.refresh_active_repo_inner(false, None, false, cx);
                     }
                 });
                 if keep_going.is_err() {
@@ -748,6 +846,8 @@ impl GitHedgehogApp {
             is_busy: false,
             busy_label: String::new(),
             loading_repo_label: None,
+            is_refreshing: false,
+            diff_request_id: 0,
             show_startup_splash: true,
             startup_status: initial_startup_status,
             anim_epoch: std::time::Instant::now(),
@@ -781,16 +881,158 @@ impl GitHedgehogApp {
         }
     }
 
+    /// Immediately highlights the selected commit row and loads its diff asynchronously
+    /// on a background thread so clicking commits never stalls the UI.
     pub fn select_commit(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            repo.selected_commit_idx = Some(idx);
-            repo.selected_commit_file_idx = 0;
-            if let Some(c) = repo.commits.get(idx) {
-                let oid = c.oid.clone();
-                repo.active_commit_diffs = repo.engine.commit_diff(&oid).unwrap_or_default();
-            }
-        }
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
+        let Some(oid) = repo.commits.get(idx).map(|c| c.oid.clone()) else {
+            return;
+        };
+        let repo_path = repo.engine.repo_path.clone();
+        let engine = repo.engine.clone();
+        repo.selected_commit_idx = Some(idx);
+        repo.selected_commit_file_idx = 0;
+        repo.is_loading_diff = true;
+
+        self.diff_request_id = self.diff_request_id.wrapping_add(1);
+        let req_id = self.diff_request_id;
         cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let diffs = rt
+                .spawn_blocking(move || engine.commit_diff(&oid).unwrap_or_default())
+                .await
+                .unwrap_or_default();
+
+            let _ = this.update(cx, |app, cx| {
+                if app.diff_request_id != req_id {
+                    return;
+                }
+                if let Some(repo) = app
+                    .open_repos
+                    .iter_mut()
+                    .find(|r| r.engine.repo_path == repo_path)
+                {
+                    repo.active_commit_diffs = diffs;
+                    repo.selected_commit_file_idx = 0;
+                    repo.is_loading_diff = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Jumps to and highlights a commit in the History/Description table by its OID
+    /// (used when clicking a Branch, Tag, or Remote in the left sidebar).
+    /// If the target commit is older than the currently loaded page, automatically expands
+    /// the loaded history asynchronously with a rotating loading indicator.
+    pub fn focus_commit_by_oid(&mut self, oid: &str, label: &str, cx: &mut Context<Self>) {
+        let target_oid = oid.trim().to_string();
+        if target_oid.is_empty() {
+            return;
+        }
+        self.active_main_tab = MainTab::Repository;
+        self.show_new_tab = false;
+
+        let (found_idx, repo_path, engine, current_limit) = {
+            let Some(repo) = self.active_repo_mut() else {
+                return;
+            };
+            repo.workspace_view = WorkspaceView::History;
+            let idx = repo
+                .commits
+                .iter()
+                .position(|c| c.oid == target_oid || c.oid.starts_with(&target_oid));
+            (
+                idx,
+                repo.engine.repo_path.clone(),
+                repo.engine.clone(),
+                repo.commit_limit,
+            )
+        };
+
+        if let Some(idx) = found_idx {
+            if let Some(repo) = self.active_repo() {
+                repo.scroll_handle
+                    .scroll_to_item_strict(idx, ScrollStrategy::Center);
+            }
+            self.select_commit(idx, cx);
+            return;
+        }
+
+        // Target commit is outside the loaded page (or hidden by an active filter):
+        // load a wider history window on a background thread with a smooth loading spinner.
+        let load_msg = match self.language {
+            crate::i18n::AppLanguage::En => format!("Locating {label}..."),
+            crate::i18n::AppLanguage::Ko => format!("{label} 커밋 위치로 이동하는 중..."),
+        };
+        let label_owned = label.to_string();
+        self.is_busy = true;
+        self.busy_label = load_msg.clone();
+        self.loading_repo_label = Some(load_msg);
+        cx.notify();
+
+        let expanded_limit = (current_limit + COMMIT_PAGE_SIZE * 4).clamp(2000, 5000);
+        let oid_search = target_oid.clone();
+        let rt = Arc::clone(&self.runtime);
+
+        cx.spawn(async move |this, cx| {
+            let loaded = rt
+                .spawn_blocking(move || {
+                    let commits = engine
+                        .load_commit_graph(expanded_limit, 0, None)
+                        .unwrap_or_default();
+                    let found = commits
+                        .iter()
+                        .position(|c| c.oid == oid_search || c.oid.starts_with(&oid_search));
+                    let diffs = found
+                        .and_then(|i| commits.get(i))
+                        .map(|c| engine.commit_diff(&c.oid).unwrap_or_default())
+                        .unwrap_or_default();
+                    (commits, found, diffs)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.loading_repo_label = None;
+
+                if let Ok((commits, found, diffs)) = loaded
+                    && let Some(repo) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == repo_path)
+                {
+                    repo.commit_limit = expanded_limit;
+                    repo.commits = commits;
+                    if let Some(idx) = found {
+                        repo.selected_commit_idx = Some(idx);
+                        repo.selected_commit_file_idx = 0;
+                        repo.active_commit_diffs = diffs;
+                        repo.is_loading_diff = false;
+                        repo.scroll_handle
+                            .scroll_to_item_strict(idx, ScrollStrategy::Center);
+                    } else {
+                        let msg = match app.language {
+                            crate::i18n::AppLanguage::En => {
+                                format!("Commit for '{label_owned}' not found in recent history")
+                            }
+                            crate::i18n::AppLanguage::Ko => {
+                                format!("'{label_owned}'에 해당하는 커밋을 히스토리에서 찾지 못했습니다")
+                            }
+                        };
+                        app.notify_toast(ToastKind::Info, msg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn notify_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -1225,23 +1467,93 @@ impl GitHedgehogApp {
     }
 
     pub fn refresh_active_repo(&mut self, cx: &mut Context<Self>) {
-        let q = self.search_input.read(cx).value().to_string();
-        let filter = if q.trim().is_empty() {
-            None
-        } else {
-            Some(q.as_str())
+        self.refresh_active_repo_inner(true, None, false, cx);
+    }
+
+    fn refresh_active_repo_inner(
+        &mut self,
+        show_status_spinner: bool,
+        focus_oid: Option<String>,
+        show_overlay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.open_repos.get(self.active_repo_idx) else {
+            return;
         };
-        if let Some(repo) = self.open_repos.get_mut(self.active_repo_idx) {
-            repo.refresh(filter);
+        let engine = repo.engine.clone();
+        let commit_limit = repo.commit_limit;
+        let current_oid = focus_oid
+            .clone()
+            .or_else(|| repo.selected_commit().map(|c| c.oid.clone()));
+        let q = self.search_input.read(cx).value().to_string();
+        let search_query = if q.trim().is_empty() { None } else { Some(q) };
+
+        self.is_refreshing = true;
+        if show_status_spinner {
+            let label = match self.language {
+                crate::i18n::AppLanguage::En => "Refreshing repository...".to_string(),
+                crate::i18n::AppLanguage::Ko => "저장소 새로고침 중...".to_string(),
+            };
+            self.is_busy = true;
+            self.busy_label = label.clone();
+            if show_overlay {
+                self.loading_repo_label = Some(label);
+            }
         }
         cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let snap = rt
+                .spawn_blocking(move || {
+                    OpenRepoTab::load_refresh_snapshot_blocking(
+                        engine,
+                        commit_limit,
+                        search_query,
+                        current_oid,
+                    )
+                })
+                .await
+                .ok();
+
+            let _ = this.update(cx, |app, cx| {
+                app.is_refreshing = false;
+                if show_status_spinner {
+                    app.is_busy = false;
+                    app.busy_label.clear();
+                    if show_overlay {
+                        app.loading_repo_label = None;
+                    }
+                }
+                if let Some(snap) = snap {
+                    let scroll_to = if focus_oid.is_some() {
+                        snap.selected_idx
+                    } else {
+                        None
+                    };
+                    if let Some(repo) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == snap.repo_path)
+                    {
+                        repo.apply_refresh_snapshot(snap);
+                        if let Some(idx) = scroll_to {
+                            repo.scroll_handle
+                                .scroll_to_item_strict(idx, ScrollStrategy::Center);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn load_more_commits(&mut self, cx: &mut Context<Self>) {
         if let Some(repo) = self.open_repos.get_mut(self.active_repo_idx) {
             repo.commit_limit += COMMIT_PAGE_SIZE;
         }
-        self.refresh_active_repo(cx);
+        self.refresh_active_repo_inner(true, None, true, cx);
     }
 
     // --- Staging, Diff, Blame, Built-in File Editor ---
@@ -1514,174 +1826,381 @@ impl GitHedgehogApp {
     // --- Branches, Merge, Rebase, Cherry-pick, Revert, Reset, Tags ---
 
     pub fn checkout_ref(&mut self, target: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else {
+        let Some(repo) = self.active_repo() else {
             return;
         };
+        let engine = repo.engine.clone();
+        let repo_path = repo.engine.repo_path.clone();
         let from_ref = repo
             .summary
             .head_branch
             .clone()
             .or_else(|| repo.summary.head_oid.clone())
             .unwrap_or_else(|| "HEAD".into());
-        match repo.engine.checkout(target) {
-            Ok(_) => {
-                repo.undo.push(
-                    format!("Checkout {target}"),
-                    UndoActionKind::Checkout {
-                        from_ref,
-                        to_ref: target.to_string(),
-                    },
-                );
-                self.refresh_active_repo(cx);
-                self.notify_toast(ToastKind::Success, format!("Checked out {target}"), cx);
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Checkout failed: {e}"), cx),
-        }
+        let target_owned = target.to_string();
+        let label = match self.language {
+            crate::i18n::AppLanguage::En => format!("Checking out {target_owned}..."),
+            crate::i18n::AppLanguage::Ko => format!("{target_owned} 체크아웃 중..."),
+        };
+
+        self.is_busy = true;
+        self.busy_label = label.clone();
+        self.loading_repo_label = Some(label);
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let t_run = target_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.checkout(&t_run)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.loading_repo_label = None;
+                match res {
+                    Ok(Ok(_)) => {
+                        if let Some(repo) = app
+                            .open_repos
+                            .iter_mut()
+                            .find(|r| r.engine.repo_path == repo_path)
+                        {
+                            repo.undo.push(
+                                format!("Checkout {target_owned}"),
+                                UndoActionKind::Checkout {
+                                    from_ref,
+                                    to_ref: target_owned.clone(),
+                                },
+                            );
+                        }
+                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.notify_toast(ToastKind::Success, format!("Checked out {target_owned}"), cx);
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Checkout failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn create_branch(&mut self, name: &str, from_ref: Option<&str>, cx: &mut Context<Self>) {
-        let name = name.trim();
+        let name = name.trim().to_string();
         if name.is_empty() {
             return;
         }
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.create_branch(name, from_ref, true) {
-                Ok(_) => {
-                    self.modal = ModalKind::None;
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, format!("Created & checked out '{name}'"), cx);
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let from_owned = from_ref.map(str::to_string);
+        self.modal = ModalKind::None;
+        let label = match self.language {
+            crate::i18n::AppLanguage::En => format!("Creating branch '{name}'..."),
+            crate::i18n::AppLanguage::Ko => format!("'{name}' 브랜치 생성 중..."),
+        };
+        self.is_busy = true;
+        self.busy_label = label.clone();
+        self.loading_repo_label = Some(label);
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let n_run = name.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.create_branch(&n_run, from_owned.as_deref(), true))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.loading_repo_label = None;
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.notify_toast(ToastKind::Success, format!("Created & checked out '{name}'"), cx);
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Branch failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Branch failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn delete_branch(&mut self, name: &str, oid: &str, force: bool, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.delete_branch(name, force) {
-                Ok(_) => {
-                    repo.undo.push(
-                        format!("Delete branch '{name}'"),
-                        UndoActionKind::DeleteBranch {
-                            branch_name: name.to_string(),
-                            branch_oid: oid.to_string(),
-                        },
-                    );
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(
-                        ToastKind::Info,
-                        format!("Deleted branch '{name}' (Undo available)"),
-                        cx,
-                    );
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let repo_path = repo.engine.repo_path.clone();
+        let name_owned = name.to_string();
+        let oid_owned = oid.to_string();
+        self.is_busy = true;
+        self.busy_label = format!("Deleting branch '{name_owned}'...");
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let n_run = name_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.delete_branch(&n_run, force))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                match res {
+                    Ok(Ok(_)) => {
+                        if let Some(repo) = app
+                            .open_repos
+                            .iter_mut()
+                            .find(|r| r.engine.repo_path == repo_path)
+                        {
+                            repo.undo.push(
+                                format!("Delete branch '{name_owned}'"),
+                                UndoActionKind::DeleteBranch {
+                                    branch_name: name_owned.clone(),
+                                    branch_oid: oid_owned,
+                                },
+                            );
+                        }
+                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.notify_toast(
+                            ToastKind::Info,
+                            format!("Deleted branch '{name_owned}' (Undo available)"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        app.notify_toast(ToastKind::Error, format!("Delete branch failed: {e}"), cx)
+                    }
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Delete branch failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn merge_branch(&mut self, branch: &str, cx: &mut Context<Self>) {
         self.modal = ModalKind::None;
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.merge(branch, false) {
-                Ok(_) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, format!("Merged '{branch}'"), cx);
-                }
-                Err(e) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let branch_owned = branch.to_string();
+        let label = match self.language {
+            crate::i18n::AppLanguage::En => format!("Merging '{branch_owned}'..."),
+            crate::i18n::AppLanguage::Ko => format!("'{branch_owned}' 병합 중..."),
+        };
+        self.is_busy = true;
+        self.busy_label = label.clone();
+        self.loading_repo_label = Some(label);
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let b_run = branch_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.merge(&b_run, false)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.loading_repo_label = None;
+                app.refresh_active_repo_inner(true, None, false, cx);
+                match res {
+                    Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Merged '{branch_owned}'"), cx),
+                    Ok(Err(e)) => app.notify_toast(
                         ToastKind::Error,
-                        format!("Merge conflict or error ({branch}): {e}"),
+                        format!("Merge conflict or error ({branch_owned}): {e}"),
                         cx,
-                    );
+                    ),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn cherry_pick_commit(&mut self, oid: &str, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.cherry_pick(oid) {
-                Ok(_) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(
-                        ToastKind::Success,
-                        format!("Cherry-picked {}", &oid[..7.min(oid.len())]),
-                        cx,
-                    );
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let oid_owned = oid.to_string();
+        let short = oid_owned[..7.min(oid_owned.len())].to_string();
+        let label = match self.language {
+            crate::i18n::AppLanguage::En => format!("Cherry-picking {short}..."),
+            crate::i18n::AppLanguage::Ko => format!("{short} 체리픽 중..."),
+        };
+        self.is_busy = true;
+        self.busy_label = label.clone();
+        self.loading_repo_label = Some(label);
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.cherry_pick(&oid_owned)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.loading_repo_label = None;
+                app.refresh_active_repo_inner(true, None, false, cx);
+                match res {
+                    Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Cherry-picked {short}"), cx),
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cherry-pick failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
-                Err(e) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Error, format!("Cherry-pick failed: {e}"), cx);
-                }
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn revert_commit(&mut self, oid: &str, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.revert_commit(oid) {
-                Ok(_) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(
-                        ToastKind::Success,
-                        format!("Reverted {}", &oid[..7.min(oid.len())]),
-                        cx,
-                    );
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let oid_owned = oid.to_string();
+        let short = oid_owned[..7.min(oid_owned.len())].to_string();
+        let label = match self.language {
+            crate::i18n::AppLanguage::En => format!("Reverting {short}..."),
+            crate::i18n::AppLanguage::Ko => format!("{short} 리버트 중..."),
+        };
+        self.is_busy = true;
+        self.busy_label = label.clone();
+        self.loading_repo_label = Some(label);
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.revert_commit(&oid_owned)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.loading_repo_label = None;
+                app.refresh_active_repo_inner(true, None, false, cx);
+                match res {
+                    Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Reverted {short}"), cx),
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Revert failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
-                Err(e) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Error, format!("Revert failed: {e}"), cx);
-                }
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn reset_to_commit(&mut self, oid: &str, mode: ResetMode, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            let prev_oid = repo.summary.head_oid.clone().unwrap_or_default();
-            match repo.engine.reset(oid, mode) {
-                Ok(_) => {
-                    if !prev_oid.is_empty() {
-                        repo.undo.push(
-                            format!("Reset ({:?}) to {}", mode, &oid[..7.min(oid.len())]),
-                            UndoActionKind::Reset {
-                                prev_oid,
-                                target_oid: oid.to_string(),
-                            },
-                        );
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let repo_path = repo.engine.repo_path.clone();
+        let prev_oid = repo.summary.head_oid.clone().unwrap_or_default();
+        let oid_owned = oid.to_string();
+        let short = oid_owned[..7.min(oid_owned.len())].to_string();
+        let label = match self.language {
+            crate::i18n::AppLanguage::En => format!("Resetting ({mode:?}) to {short}..."),
+            crate::i18n::AppLanguage::Ko => format!("{short}로 리셋({mode:?}) 중..."),
+        };
+        self.is_busy = true;
+        self.busy_label = label.clone();
+        self.loading_repo_label = Some(label);
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let oid_run = oid_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.reset(&oid_run, mode)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.loading_repo_label = None;
+                match res {
+                    Ok(Ok(_)) => {
+                        if !prev_oid.is_empty()
+                            && let Some(repo) = app
+                                .open_repos
+                                .iter_mut()
+                                .find(|r| r.engine.repo_path == repo_path)
+                        {
+                            repo.undo.push(
+                                format!("Reset ({mode:?}) to {short}"),
+                                UndoActionKind::Reset {
+                                    prev_oid,
+                                    target_oid: oid_owned,
+                                },
+                            );
+                        }
+                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.notify_toast(ToastKind::Success, format!("Reset ({mode:?}) completed"), cx);
                     }
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, format!("Reset ({:?}) completed", mode), cx);
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Reset failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Reset failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn create_tag(&mut self, name: &str, oid: &str, msg: Option<&str>, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.create_tag(name, oid, msg) {
-                Ok(_) => {
-                    self.modal = ModalKind::None;
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, format!("Created tag '{name}'"), cx);
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let name_owned = name.to_string();
+        let oid_owned = oid.to_string();
+        let msg_owned = msg.map(str::to_string);
+        self.modal = ModalKind::None;
+        self.is_busy = true;
+        self.busy_label = format!("Creating tag '{name_owned}'...");
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let n_run = name_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.create_tag(&n_run, &oid_owned, msg_owned.as_deref()))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.notify_toast(ToastKind::Success, format!("Created tag '{name_owned}'"), cx);
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Tag failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Tag failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn delete_tag(&mut self, name: &str, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.delete_tag(name) {
-                Ok(_) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Info, format!("Deleted tag '{name}'"), cx);
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let name_owned = name.to_string();
+        self.is_busy = true;
+        self.busy_label = format!("Deleting tag '{name_owned}'...");
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let n_run = name_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.delete_tag(&n_run)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.notify_toast(ToastKind::Info, format!("Deleted tag '{name_owned}'"), cx);
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Delete tag failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Delete tag failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     // --- Network: Fetch / Pull / Push ---

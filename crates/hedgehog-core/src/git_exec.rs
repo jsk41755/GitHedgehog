@@ -256,8 +256,9 @@ impl GitEngine {
     }
 
     /// Lists all local branches, remote branches, and tags with ahead/behind info.
+    /// Annotated tags are peeled via `%(*objectname)` so `oid` always points to the target commit.
     pub fn list_refs(&self) -> Result<Vec<GitRef>> {
-        let fmt = "%(refname)\x1f%(refname:short)\x1f%(objectname)\x1f%(HEAD)\x1f%(upstream:short)\x1f%(upstream:track)";
+        let fmt = "%(refname)\x1f%(refname:short)\x1f%(objectname)\x1f%(HEAD)\x1f%(upstream:short)\x1f%(upstream:track)\x1f%(*objectname)";
         let out = self.run_git(&[
             "for-each-ref",
             &format!("--format={fmt}"),
@@ -276,7 +277,12 @@ impl GitEngine {
             }
             let full_name = parts[0].to_string();
             let name = parts[1].to_string();
-            let oid = parts[2].to_string();
+            let peeled = parts.get(6).map(|s| s.trim()).unwrap_or("");
+            let oid = if !peeled.is_empty() {
+                peeled.to_string()
+            } else {
+                parts[2].trim().to_string()
+            };
             let is_current = parts[3].trim() == "*";
             let upstream = if parts[4].is_empty() {
                 None

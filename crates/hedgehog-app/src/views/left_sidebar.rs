@@ -63,6 +63,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
     let hooks = repo.hooks.clone();
     let prs = repo.repo_prs.clone();
     let lfs_installed = repo.summary.lfs_installed;
+    let selected_commit_oid = repo.selected_commit().map(|c| c.oid.clone());
     let sec = app.sidebar_sections.clone();
 
     div()
@@ -150,32 +151,41 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     }),
                 ))
                 .when(sec.branches, |el| {
+                    let sel_oid_br = selected_commit_oid.as_deref();
                     el.children(local_branches.into_iter().enumerate().map(|(i, b)| {
                         let name = b.name.clone();
+                        let name_focus = name.clone();
                         let oid = b.oid.clone();
+                        let oid_focus = oid.clone();
                         let is_cur = b.is_current;
+                        let is_focused = sel_oid_br == Some(b.oid.as_str());
+                        let name_co = name.clone();
                         let name_merge = name.clone();
                         let name_del = name.clone();
                         let oid_del = oid.clone();
 
                         h_flex()
                             .id(("st-branch", i))
+                            .w_full()
+                            .flex_shrink_0()
                             .h(px(26.))
                             .pl_3()
                             .pr_1()
                             .rounded_md()
                             .items_center()
                             .justify_between()
-                            .bg(if is_cur {
+                            .bg(if is_cur || is_focused {
                                 p.bg_selected
                             } else {
                                 gpui_kit::transparent_black()
                             })
                             .hover(|s| s.bg(p.bg_hover))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !is_cur {
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                if ev.click_count() >= 2 && !is_cur {
                                     this.checkout_ref(&name, cx);
+                                } else {
+                                    this.focus_commit_by_oid(&oid_focus, &name_focus, cx);
                                 }
                             }))
                             .child(
@@ -186,12 +196,15 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     .items_center()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_xs()
                                             .text_color(if is_cur { p.accent_blue } else { p.text_muted })
                                             .child(if is_cur { "●" } else { "○" }),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .truncate()
                                             .text_xs()
                                             .font_weight(if is_cur {
@@ -209,7 +222,8 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             )
                             .child(
                                 h_flex()
-                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .gap_0p5()
                                     .items_center()
                                     .when(b.ahead > 0 || b.behind > 0, |row| {
                                         row.child(
@@ -221,12 +235,24 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     })
                                     .when(!is_cur, |row| {
                                         row.child(
+                                            Button::new(("br-co", i))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("↱")
+                                                .tooltip(l.t("Checkout branch", "브랜치 체크아웃"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.checkout_ref(&name_co, cx);
+                                                })),
+                                        )
+                                        .child(
                                             Button::new(("br-m", i))
                                                 .ghost()
                                                 .xsmall()
                                                 .label("⑂")
-                                                .tooltip("Merge into HEAD")
+                                                .tooltip(l.t("Merge into HEAD", "HEAD로 병합"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
                                                     this.merge_branch(&name_merge, cx);
                                                 })),
                                         )
@@ -235,8 +261,9 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                                 .ghost()
                                                 .xsmall()
                                                 .label("×")
-                                                .tooltip("Delete branch")
+                                                .tooltip(l.t("Delete branch", "브랜치 삭제"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
                                                     this.delete_branch(&name_del, &oid_del, false, cx);
                                                 })),
                                         )
@@ -257,31 +284,75 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     }),
                 ))
                 .when(sec.tags, |el| {
-                    el.children(tags.into_iter().take(30).enumerate().map(|(i, t)| {
+                    let sel_oid_tag = selected_commit_oid.as_deref();
+                    el.children(tags.into_iter().take(60).enumerate().map(|(i, t)| {
                         let tname = t.name.clone();
+                        let tname_focus = t.name.clone();
+                        let toid = t.oid.clone();
                         let tdel = t.name.clone();
+                        let is_focused = sel_oid_tag == Some(t.oid.as_str());
                         h_flex()
                             .id(("st-tag", i))
+                            .w_full()
+                            .flex_shrink_0()
                             .h(px(24.))
                             .pl_3()
                             .pr_1()
                             .rounded_md()
                             .items_center()
                             .justify_between()
+                            .bg(if is_focused {
+                                p.bg_selected
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
                             .hover(|s| s.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_commit_by_oid(&toid, &tname_focus, cx);
+                            }))
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .child(format!("🏷 {tname}")),
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        svg()
+                                            .path(gpui_kit::assets::IconName::Tag.path())
+                                            .size(px(11.))
+                                            .flex_shrink_0()
+                                            .text_color(p.accent_amber),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(if is_focused {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_focused {
+                                                p.text_primary
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .child(tname),
+                                    ),
                             )
                             .child(
                                 Button::new(("tag-d", i))
                                     .ghost()
                                     .xsmall()
                                     .label("×")
-                                    .on_click(cx.listener(move |this, _, _, cx| this.delete_tag(&tdel, cx))),
+                                    .tooltip(l.t("Delete tag", "태그 삭제"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_tag(&tdel, cx);
+                                    })),
                             )
                     }))
                 })
@@ -298,26 +369,79 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     }),
                 ))
                 .when(sec.remotes, |el| {
-                    el.children(remote_branches.into_iter().take(40).enumerate().map(|(i, b)| {
+                    let sel_oid_rem = selected_commit_oid.as_deref();
+                    el.children(remote_branches.into_iter().take(60).enumerate().map(|(i, b)| {
                         let name = b.name.clone();
+                        let name_focus = b.name.clone();
+                        let name_co = b.name.clone();
+                        let oid_focus = b.oid.clone();
+                        let is_focused = sel_oid_rem == Some(b.oid.as_str());
                         h_flex()
                             .id(("st-rem", i))
+                            .w_full()
+                            .flex_shrink_0()
                             .h(px(24.))
                             .pl_3()
-                            .pr_2()
+                            .pr_1()
                             .rounded_md()
                             .items_center()
-                            .gap_1p5()
+                            .justify_between()
+                            .bg(if is_focused {
+                                p.bg_selected
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
                             .hover(|s| s.bg(p.bg_hover))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| this.checkout_ref(&name, cx)))
-                            .child(div().text_xs().text_color(p.text_muted).child("☁"))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                if ev.click_count() >= 2 {
+                                    this.checkout_ref(&name, cx);
+                                } else {
+                                    this.focus_commit_by_oid(&oid_focus, &name_focus, cx);
+                                }
+                            }))
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .child(b.name),
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        svg()
+                                            .path(gpui_kit::assets::IconName::Cloud.path())
+                                            .size(px(11.))
+                                            .flex_shrink_0()
+                                            .text_color(p.accent_blue),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(if is_focused {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_focused {
+                                                p.text_primary
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .child(b.name),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("rem-co", i))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("↱")
+                                    .tooltip(l.t("Checkout remote branch", "원격 브랜치 체크아웃"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.checkout_ref(&name_co, cx);
+                                    })),
                             )
                     }))
                 })

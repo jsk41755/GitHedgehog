@@ -1269,7 +1269,7 @@ fn st_toolbar_btn(
 /// VSync-driven GPU rotating arc spinner. Computes angle directly from `epoch` inside `paint`
 /// and schedules the next VSync frame via `window.request_animation_frame()` with zero view-level
 /// re-renders and zero dependency on OS reduced-motion settings.
-fn render_arc_spinner(
+pub(crate) fn render_arc_spinner(
     size_px: f32,
     stroke_px: f32,
     accent: Hsla,
