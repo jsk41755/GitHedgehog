@@ -1531,10 +1531,13 @@ impl GitHedgehogApp {
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
+            let focus_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+                crate::deeplink::focus_existing_app_window();
+            });
             let res = rt
                 .spawn(async move {
                     let cloud = CloudClient::new(cfg);
-                    let session = cloud.sign_in_github_only().await?;
+                    let session = cloud.sign_in_github_only_with_focus(Some(focus_cb)).await?;
                     let ws = cloud.list_workspaces(&session).await.unwrap_or_default();
                     let patches = cloud.list_cloud_patches(&session).await.unwrap_or_default();
                     let repos = if let Some(ref tok) = session.github_provider_token {
@@ -1565,6 +1568,8 @@ impl GitHedgehogApp {
                         app.github_repos = repos;
                         app.modal = ModalKind::None;
                         app.refresh_repo_github_prs(cx);
+                        cx.activate(true);
+                        crate::deeplink::focus_existing_app_window();
                         app.notify_toast(
                             ToastKind::Success,
                             format!("Signed in with GitHub (@{uname}) — Private Repos & Cloud Sync active!"),

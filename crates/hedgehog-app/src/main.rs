@@ -2,6 +2,7 @@
 
 mod app_shell;
 mod assets;
+mod deeplink;
 mod i18n;
 mod state;
 mod theme;
@@ -14,6 +15,13 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
 fn main() {
+    // If launched via `githedgehog://...` deep link while GitHedgehog is already open,
+    // immediately restore/focus the existing window and exit cleanly without duplicating.
+    if deeplink::handle_deeplink_handoff() {
+        return;
+    }
+    deeplink::register_url_scheme();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

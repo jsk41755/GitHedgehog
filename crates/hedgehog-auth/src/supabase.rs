@@ -180,6 +180,16 @@ impl CloudClient {
     /// Signs in strictly via **GitHub OAuth 2.0 PKCE (S256)** with `repo read:user user:email` scopes.
     /// Returns both cloud session tokens and the GitHub `provider_token` for Private Repository access.
     pub async fn sign_in_github_only(&self) -> anyhow::Result<AuthSession> {
+        self.sign_in_github_only_with_focus(None).await
+    }
+
+    /// Signs in via GitHub OAuth 2.0 PKCE and keeps a short-lived `/focus` endpoint alive
+    /// so clicking **"GitHedgehog 앱으로 이동하기"** on the callback web page immediately brings
+    /// the desktop app back to the foreground alongside the `githedgehog://` deep link.
+    pub async fn sign_in_github_only_with_focus(
+        &self,
+        on_focus: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) -> anyhow::Result<AuthSession> {
         if !self.config.is_backend_configured() {
             return Err(anyhow!("Authentication service is not configured."));
         }
@@ -207,12 +217,23 @@ impl CloudClient {
 
         open::that(auth_url.as_str()).context("Failed to open browser for GitHub sign-in")?;
 
-        let auth_code = tokio::time::timeout(
+        let (auth_code, listener) = tokio::time::timeout(
             std::time::Duration::from_secs(180),
             wait_for_oauth_callback(listener),
         )
         .await
         .map_err(|_| anyhow!("GitHub sign-in timed out (3 minutes)"))??;
+
+        // Keep the loopback listener briefly alive for 90s to serve `/focus` button clicks from the callback page
+        if let Some(focus_cb) = on_focus {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(90),
+                    serve_focus_requests(listener, focus_cb),
+                )
+                .await;
+            });
+        }
 
         let token_url = format!("{}/auth/v1/token?grant_type=pkce", self.config.supabase_url);
         let resp = self
@@ -451,7 +472,7 @@ fn generate_pkce() -> (String, String) {
     (verifier, challenge)
 }
 
-async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<String> {
+async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<(String, TcpListener)> {
     loop {
         let (mut socket, _) = listener.accept().await?;
         let mut buf = [0u8; 4096];
@@ -484,11 +505,16 @@ async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<String
 
         if let Some(err) = error_desc {
             let html = format!(
-                "<!doctype html><html><body style='background:#0A1222;color:#F8FAFC;font-family:-apple-system,Segoe UI,sans-serif;text-align:center;padding:56px'>\
-                <h2>GitHedgehog Sign-In Failed</h2><p style='color:#94A3B8'>{err}</p></body></html>"
+                "<!doctype html><html lang='ko'><head><meta charset='utf-8'><title>GitHedgehog</title></head>\
+                <body style='background:#0F1724;color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0'>\
+                <div style='background:#152033;border:1px solid #EF4444;border-radius:16px;padding:36px 44px;max-width:440px;text-align:center'>\
+                <h2 style='margin:0 0 10px'>GitHedgehog Sign-In Failed</h2>\
+                <p style='color:#CBD5E1;font-size:14px;line-height:1.6'>{err}</p>\
+                <a href='githedgehog://open' style='display:inline-block;margin-top:18px;padding:10px 20px;border-radius:8px;background:#1D6FE8;color:#fff;text-decoration:none;font-weight:600;font-size:14px'>GitHedgehog 앱으로 돌아가기</a>\
+                </div></body></html>"
             );
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 html.len(),
                 html
             );
@@ -497,10 +523,15 @@ async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<String
         }
 
         let Some(auth_code) = code else {
-            let html = "<!doctype html><html><body style='background:#0F1724;color:#F1F5F9;font-family:-apple-system,Segoe UI,sans-serif;text-align:center;padding:56px'>\
-                <h2>GitHedgehog Sign-In Incomplete</h2><p style='color:#94A3B8'>No authorization code was received. Please try signing in again from GitHedgehog.</p></body></html>";
+            let html = "<!doctype html><html lang='ko'><head><meta charset='utf-8'><title>GitHedgehog</title></head>\
+                <body style='background:#0F1724;color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0'>\
+                <div style='background:#152033;border:1px solid #263854;border-radius:16px;padding:36px 44px;max-width:440px;text-align:center'>\
+                <h2 style='margin:0 0 10px'>GitHedgehog Sign-In Incomplete</h2>\
+                <p style='color:#94A3B8;font-size:14px;line-height:1.6'>No authorization code was received. Please try signing in again from GitHedgehog.</p>\
+                <a href='githedgehog://open' style='display:inline-block;margin-top:18px;padding:10px 20px;border-radius:8px;background:#1D6FE8;color:#fff;text-decoration:none;font-weight:600;font-size:14px'>GitHedgehog 앱으로 돌아가기</a>\
+                </div></body></html>";
             let resp = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 html.len(),
                 html
             );
@@ -508,19 +539,183 @@ async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<String
             return Err(anyhow!("No authorization code returned"));
         };
 
-        let html = "<!doctype html><html><body style='background:#0F1724;color:#F1F5F9;font-family:-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'>\
-            <div style='background:#13223D;border:1px solid #1D6FE8;border-radius:14px;padding:36px 48px;text-align:center'>\
-            <h2 style='color:#FFFFFF;margin-top:0'>GitHedgehog Signed In</h2>\
-            <p style='color:#CBD5E1'>GitHub sign-in succeeded.<br/>You can close this tab and return to GitHedgehog.</p>\
-            </div></body></html>";
+        let html = r##"<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GitHedgehog — Signed In</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0F1724;
+      color: #F1F5F9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      margin: 24px;
+      padding: 36px 32px;
+      background: #152033;
+      border: 1px solid #263854;
+      border-radius: 16px;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+    .badge {
+      width: 56px;
+      height: 56px;
+      margin: 0 auto 18px;
+      border-radius: 14px;
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 20px;
+      font-weight: 700;
+      color: #F8FAFC;
+    }
+    p {
+      margin: 0 0 24px;
+      font-size: 13.5px;
+      line-height: 1.65;
+      color: #94A3B8;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      padding: 12px 18px;
+      border-radius: 10px;
+      border: none;
+      background: #1D6FE8;
+      color: #FFFFFF;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .btn-primary:hover { background: #165CC4; }
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid #263854;
+      background: #1B2940;
+      color: #CBD5E1;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn-secondary:hover { background: #233450; }
+    .hint {
+      margin-top: 16px;
+      font-size: 12px;
+      color: #64748B;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#34D399" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="20 6 9 17 4 12"></polyline>
+      </svg>
+    </div>
+    <h1>GitHedgehog 로그인 완료</h1>
+    <p>
+      GitHub 인증이 완료되었습니다.<br />
+      아래 버튼을 누르면 <strong>GitHedgehog</strong> 앱으로 바로 이동합니다.<br />
+      <span style="font-size:12px;color:#64748B">GitHub sign-in succeeded. Click below to return to GitHedgehog.</span>
+    </p>
+    <div class="actions">
+      <a id="open-app" class="btn-primary" href="githedgehog://auth-complete" onclick="return openApp(event)">
+        GitHedgehog 앱으로 이동하기 (Open App)
+      </a>
+      <button class="btn-secondary" type="button" onclick="window.close()">
+        이 탭 닫기 (Close Tab)
+      </button>
+    </div>
+    <div id="status" class="hint">자동으로 앱으로 전환되지 않으면 위 파란 버튼을 눌러 주세요.</div>
+  </div>
+  <script>
+    function triggerFocus() {
+      try {
+        fetch('/focus', { method: 'POST', keepalive: true }).catch(function () {});
+      } catch (_) {}
+    }
+    function openApp(e) {
+      if (e) e.preventDefault();
+      triggerFocus();
+      window.location.href = 'githedgehog://auth-complete';
+      var st = document.getElementById('status');
+      if (st) st.textContent = 'GitHedgehog 앱을 앞으로 가져오는 중입니다...';
+      return false;
+    }
+    window.addEventListener('load', function () {
+      setTimeout(function () {
+        triggerFocus();
+        window.location.href = 'githedgehog://auth-complete';
+      }, 350);
+    });
+  </script>
+</body>
+</html>"##;
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             html.len(),
             html
         );
         let _ = socket.write_all(resp.as_bytes()).await;
 
-        return Ok(auth_code);
+        return Ok((auth_code, listener));
+    }
+}
+
+async fn serve_focus_requests(
+    listener: TcpListener,
+    on_focus: std::sync::Arc<dyn Fn() + Send + Sync>,
+) {
+    while let Ok((mut socket, _)) = listener.accept().await {
+        let mut buf = [0u8; 1024];
+        let Ok(n) = socket.read(&mut buf).await else {
+            continue;
+        };
+        if n == 0 {
+            continue;
+        }
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req.lines().next().unwrap_or("");
+        if first_line.contains("/focus") {
+            on_focus();
+            let _ = socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        } else {
+            let _ = socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
     }
 }
 

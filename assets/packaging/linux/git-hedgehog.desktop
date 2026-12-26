@@ -7,5 +7,6 @@ Exec=git-hedgehog %F
 Icon=git-hedgehog
 Terminal=false
 Categories=Development;RevisionControl;
+MimeType=x-scheme-handler/githedgehog;
 Keywords=git;gui;vcs;github;commit;merge;rebase;
 StartupWMClass=git-hedgehog
