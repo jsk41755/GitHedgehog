@@ -204,6 +204,15 @@ The release workflow automatically activates full OS code signing and notarizati
 
 ---
 
+## Community & Governance
+
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, architecture guidelines, and PR checklists.
+- **Code of Conduct**: Participation is governed by the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md).
+- **Accessibility**: See [ACCESSIBILITY.md](ACCESSIBILITY.md) for current WCAG contrast/usability support and our GPUI assistive-technology roadmap.
+- **Security**: Report vulnerabilities privately per [SECURITY.md](SECURITY.md).
+
+---
+
 ## License & Trademarks
 
 Copyright 2026 GitHedgehog Contributors.

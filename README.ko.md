@@ -122,6 +122,15 @@ git push origin v0.1.0
 
 ---
 
+## 커뮤니티 및 가이드
+
+- **기여 가이드**: 개발 환경 설정, 아키텍처 규칙 및 PR 체크리스트는 [CONTRIBUTING.md](CONTRIBUTING.md)를 참고하세요.
+- **행동 강령**: 본 프로젝트는 [Contributor Covenant 행동 강령](CODE_OF_CONDUCT.md)을 따릅니다.
+- **접근성(Accessibility)**: 현재 충족된 WCAG 대비·다국어·비색상 지표 지원 현황과 향후 로드맵은 [ACCESSIBILITY.md](ACCESSIBILITY.md)에 투명하게 공개되어 있습니다.
+- **보안 제보**: 보안 취약점은 [SECURITY.md](SECURITY.md) 안내에 따라 비공개로 제보해 주세요.
+
+---
+
 ## 라이선스 및 상표 고지
 
 Copyright 2026 GitHedgehog Contributors.  
