@@ -121,7 +121,7 @@ impl TerminalSession {
         #[cfg(target_os = "windows")]
         write!(w, "{command}\r\n")?;
         #[cfg(not(target_os = "windows"))]
-        write!(w, "{command}\n")?;
+        writeln!(w, "{command}")?;
         w.flush()?;
         Ok(())
     }
