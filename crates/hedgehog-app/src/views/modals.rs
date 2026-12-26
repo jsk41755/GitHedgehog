@@ -899,7 +899,7 @@ fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                         }
                                         "undo" => this.undo_last(cx),
                                         "redo" => this.redo_last(cx),
-                                        "terminal" => this.show_terminal = !this.show_terminal,
+                                        "terminal" => this.toggle_terminal(cx),
                                         "open" => this.open_repo_dialog(cx),
                                         "clone" => {
                                             this.open_clone_modal(window, cx);

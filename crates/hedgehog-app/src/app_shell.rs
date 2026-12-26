@@ -14,7 +14,6 @@ use crate::views::{
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -42,35 +41,45 @@ impl Render for GitHedgehogApp {
             // 1. Pure Non-Interactive Window TitleBar (Window Drag + OS Min/Max/Close ONLY!)
             //    NO interactive menu buttons inside TitleBar -> eliminates Windows HTCAPTION left+right click bug!
             .child(self.render_window_titlebar())
-            // 2. Top Repository Tab Bar & Main Menu Strip (100% HTCLIENT space -> instant single left-click!)
-            .child(self.render_top_tab_and_nav_bar(cx))
-            // 3. Big-Icon Git Action Toolbar (when viewing an open Repository tab)
-            .when(
-                self.active_main_tab == MainTab::Repository && self.active_repo().is_some(),
-                |el| el.child(self.render_action_toolbar(cx)),
-            )
-            // 4. Main Content Area
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(match self.active_main_tab {
-                        MainTab::Repository => self.render_repository_workspace(cx).into_any_element(),
-                        MainTab::Workspaces => render_workspaces_view(self, cx).into_any_element(),
-                        MainTab::Launchpad => render_launchpad_view(self, cx).into_any_element(),
-                        MainTab::CloudPatches => render_cloud_patches_view(self, cx).into_any_element(),
-                        MainTab::Settings => render_settings_view(self, cx).into_any_element(),
-                    }),
-            )
-            // 5. Bottom Status Bar
-            .child(self.render_status_bar(cx))
-            // 6. Commit Right-Click Context Menu Layer
-            .children(self.render_commit_context_menu(window, cx))
-            // 7. Animated Project Loading Overlay Layer
-            .children(self.render_loading_overlay())
-            // 8. Modal Layer
-            .children(render_modal_overlay(self, cx))
+            .when(self.show_startup_splash, |root| {
+                root.child(self.render_startup_splash())
+            })
+            .when(!self.show_startup_splash, |root| {
+                root
+                    // 2. Top Repository Tab Bar & Main Menu Strip (100% HTCLIENT space -> instant single left-click!)
+                    .child(self.render_top_tab_and_nav_bar(cx))
+                    // 3. Big-Icon Git Action Toolbar (when viewing an open Repository tab)
+                    .when(
+                        self.active_main_tab == MainTab::Repository && self.active_repo().is_some(),
+                        |el| el.child(self.render_action_toolbar(cx)),
+                    )
+                    // 4. Main Content Area
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(match self.active_main_tab {
+                                MainTab::Repository => {
+                                    self.render_repository_workspace(cx).into_any_element()
+                                }
+                                MainTab::Workspaces => render_workspaces_view(self, cx).into_any_element(),
+                                MainTab::Launchpad => render_launchpad_view(self, cx).into_any_element(),
+                                MainTab::CloudPatches => {
+                                    render_cloud_patches_view(self, cx).into_any_element()
+                                }
+                                MainTab::Settings => render_settings_view(self, cx).into_any_element(),
+                            }),
+                    )
+                    // 5. Bottom Status Bar
+                    .child(self.render_status_bar(cx))
+                    // 6. Commit Right-Click Context Menu Layer
+                    .children(self.render_commit_context_menu(window, cx))
+                    // 7. Animated Project Loading Overlay Layer
+                    .children(self.render_loading_overlay())
+                    // 8. Modal Layer
+                    .children(render_modal_overlay(self, cx))
+            })
     }
 }
 
@@ -611,8 +620,7 @@ impl GitHedgehogApp {
                         p.text_primary,
                         p,
                         cx.listener(|this, _, _, cx| {
-                            this.show_terminal = !this.show_terminal;
-                            cx.notify();
+                            this.toggle_terminal(cx);
                         }),
                     ))
                     .child(st_toolbar_btn(
@@ -681,10 +689,71 @@ impl GitHedgehogApp {
             .into_any_element()
     }
 
+    fn render_startup_splash(&self) -> impl IntoElement {
+        let p = self.palette;
+        let epoch = self.anim_epoch;
+        let track_col: Hsla = if p.is_dark {
+            rgba(0xFFFFFF18).into()
+        } else {
+            rgba(0x1D6FE822).into()
+        };
+
+        v_flex()
+            .id("startup-splash")
+            .flex_1()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .bg(p.bg_base)
+            .gap_4()
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(28.))
+                    .bg(p.bg_panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow_lg()
+                    .child(img(HEDGEHOG_LOGO_PNG).size(px(96.)).rounded(px(22.))),
+            )
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text_primary)
+                    .child("GitHedgehog"),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(render_arc_spinner(20.0, 2.5, p.accent_blue, track_col, epoch))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_muted)
+                            .child(self.startup_status.clone()),
+                    ),
+            )
+            .child(render_splash_progress_bar(
+                188.0,
+                64.0,
+                p.accent_blue,
+                track_col,
+                epoch,
+            ))
+    }
+
     fn render_loading_overlay(&self) -> Option<AnyElement> {
         let label = self.loading_repo_label.clone()?;
         let p = self.palette;
         let l = self.language;
+        let track_col: Hsla = if p.is_dark {
+            rgba(0xFFFFFF18).into()
+        } else {
+            rgba(0x1D6FE822).into()
+        };
 
         Some(
             div()
@@ -714,8 +783,14 @@ impl GitHedgehogApp {
                             h_flex()
                                 .gap_3()
                                 .items_center()
-                                .child(img(HEDGEHOG_LOGO_PNG).size(px(34.)).rounded(px(8.)))
-                                .child(Spinner::new().large().color(p.accent_blue)),
+                                .child(img(HEDGEHOG_LOGO_PNG).size(px(36.)).rounded(px(9.)))
+                                .child(render_arc_spinner(
+                                    26.0,
+                                    3.0,
+                                    p.accent_blue,
+                                    track_col,
+                                    self.anim_epoch,
+                                )),
                         )
                         .child(
                             div()
@@ -792,11 +867,22 @@ impl GitHedgehogApp {
                             ),
                     )
                     .when(self.is_busy, |row| {
+                        let track_col: Hsla = if p.is_dark {
+                            rgba(0xFFFFFF18).into()
+                        } else {
+                            rgba(0x1D6FE822).into()
+                        };
                         row.child(
                             h_flex()
                                 .gap_1p5()
                                 .items_center()
-                                .child(Spinner::new().xsmall().color(p.accent_blue))
+                                .child(render_arc_spinner(
+                                    13.0,
+                                    2.0,
+                                    p.accent_blue,
+                                    track_col,
+                                    self.anim_epoch,
+                                ))
                                 .child(div().text_color(p.accent_blue).child(self.busy_label.clone())),
                         )
                     })
@@ -1201,4 +1287,94 @@ fn st_toolbar_btn(
                 .text_color(p.text_secondary)
                 .child(label),
         )
+}
+
+/// VSync-driven GPU rotating arc spinner. Computes angle directly from `epoch` inside `paint`
+/// and schedules the next VSync frame via `window.request_animation_frame()` with zero view-level
+/// re-renders and zero dependency on OS reduced-motion settings.
+fn render_arc_spinner(
+    size_px: f32,
+    stroke_px: f32,
+    accent: Hsla,
+    track: Hsla,
+    epoch: std::time::Instant,
+) -> impl IntoElement {
+    canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _cx| {
+            let elapsed = epoch.elapsed().as_secs_f32();
+            let angle = (elapsed * std::f32::consts::TAU / 0.85) % std::f32::consts::TAU;
+            let center = bounds.center();
+            let radius =
+                ((bounds.size.width.min(bounds.size.height)) * 0.5 - px(stroke_px * 0.6)).max(px(2.0));
+
+            // Full subtle circular track ring
+            let ring_steps = 36usize;
+            let mut ring_pb = PathBuilder::stroke(px(stroke_px));
+            for i in 0..=ring_steps {
+                let theta = (i as f32 / ring_steps as f32) * std::f32::consts::TAU;
+                let pt = point(center.x + radius * theta.cos(), center.y + radius * theta.sin());
+                if i == 0 {
+                    ring_pb.move_to(pt);
+                } else {
+                    ring_pb.line_to(pt);
+                }
+            }
+            if let Ok(path) = ring_pb.build() {
+                window.paint_path(path, track);
+            }
+
+            // Rotating active 255-degree arc
+            let arc_steps = 28usize;
+            let arc_sweep = std::f32::consts::PI * 1.42;
+            let mut arc_pb = PathBuilder::stroke(px(stroke_px));
+            for i in 0..=arc_steps {
+                let theta = angle + (i as f32 / arc_steps as f32) * arc_sweep;
+                let pt = point(center.x + radius * theta.cos(), center.y + radius * theta.sin());
+                if i == 0 {
+                    arc_pb.move_to(pt);
+                } else {
+                    arc_pb.line_to(pt);
+                }
+            }
+            if let Ok(path) = arc_pb.build() {
+                window.paint_path(path, accent);
+            }
+
+            window.request_animation_frame();
+        },
+    )
+    .size(px(size_px))
+    .flex_shrink_0()
+}
+
+/// VSync-driven indeterminate horizontal progress bar for the startup splash screen.
+fn render_splash_progress_bar(
+    bar_w: f32,
+    thumb_w: f32,
+    accent: Hsla,
+    track: Hsla,
+    epoch: std::time::Instant,
+) -> impl IntoElement {
+    canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _cx| {
+            let radius = bounds.size.height * 0.5;
+            window.paint_quad(fill(bounds, track).corner_radii(radius));
+
+            let elapsed = epoch.elapsed().as_secs_f32();
+            let sweep = 0.5 - 0.5 * (elapsed * 3.6).cos();
+            let travel = (bounds.size.width - px(thumb_w)).max(px(0.0));
+            let thumb_bounds = Bounds::new(
+                point(bounds.origin.x + travel * sweep, bounds.origin.y),
+                size(px(thumb_w).min(bounds.size.width), bounds.size.height),
+            );
+            window.paint_quad(fill(thumb_bounds, accent).corner_radii(radius));
+
+            window.request_animation_frame();
+        },
+    )
+    .w(px(bar_w))
+    .h(px(4.))
+    .flex_shrink_0()
 }

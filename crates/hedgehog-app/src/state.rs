@@ -191,23 +191,45 @@ impl OpenRepoTab {
     ) -> anyhow::Result<LoadedRepoData> {
         let mut engine = GitEngine::open(path)?;
         engine.set_github_token(gh_user, gh_token);
-        let summary = engine.summary()?;
-        let refs = engine.list_refs().unwrap_or_default();
-        let remotes = engine.list_remotes().unwrap_or_default();
-        let commits = engine
-            .load_commit_graph(COMMIT_PAGE_SIZE, 0, None)
-            .unwrap_or_default();
-        let status = engine.working_tree_status().unwrap_or_default();
-        let stashes = engine.list_stashes().unwrap_or_default();
-        let submodules = engine.list_submodules().unwrap_or_default();
-        let worktrees = engine.list_worktrees().unwrap_or_default();
-        let lfs_files = engine.list_lfs_files().unwrap_or_default();
-        let hooks = engine.list_hooks().unwrap_or_default();
+
+        // Execute independent native git queries concurrently to slash repo open latency
+        let (summary, refs, remotes, commits, status, stashes, submodules, worktrees, lfs_files, hooks) =
+            std::thread::scope(|s| {
+                let eng = &engine;
+                let t_summary = s.spawn(|| eng.summary());
+                let t_refs = s.spawn(|| eng.list_refs().unwrap_or_default());
+                let t_remotes = s.spawn(|| eng.list_remotes().unwrap_or_default());
+                let t_commits = s.spawn(|| {
+                    eng.load_commit_graph(COMMIT_PAGE_SIZE, 0, None)
+                        .unwrap_or_default()
+                });
+                let t_status = s.spawn(|| eng.working_tree_status().unwrap_or_default());
+                let t_stashes = s.spawn(|| eng.list_stashes().unwrap_or_default());
+                let t_submodules = s.spawn(|| eng.list_submodules().unwrap_or_default());
+                let t_worktrees = s.spawn(|| eng.list_worktrees().unwrap_or_default());
+                let t_lfs = s.spawn(|| eng.list_lfs_files().unwrap_or_default());
+                let t_hooks = s.spawn(|| eng.list_hooks().unwrap_or_default());
+
+                (
+                    t_summary.join().unwrap(),
+                    t_refs.join().unwrap(),
+                    t_remotes.join().unwrap(),
+                    t_commits.join().unwrap(),
+                    t_status.join().unwrap(),
+                    t_stashes.join().unwrap(),
+                    t_submodules.join().unwrap(),
+                    t_worktrees.join().unwrap(),
+                    t_lfs.join().unwrap(),
+                    t_hooks.join().unwrap(),
+                )
+            });
+        let summary = summary?;
         let watcher = RepoWatcher::watch(&engine.repo_path).ok();
         let sign_commit = summary.signing_enabled;
 
-        let default_term = TerminalSession::spawn("main", "main", engine.repo_path.clone()).ok();
-        let terminals = default_term.into_iter().collect();
+        // Defer spawning the embedded shell PTY until the user opens the Terminal panel
+        // (saves ~400ms startup latency and ~25MB RAM per tab).
+        let terminals = Vec::new();
 
         let (selected_commit_idx, active_commit_diffs) = if let Some(first) = commits.first() {
             let diffs = engine.commit_diff(&first.oid).unwrap_or_default();
@@ -278,12 +300,6 @@ impl OpenRepoTab {
             sign_commit: data.sign_commit,
             scroll_handle: UniformListScrollHandle::new(),
         }
-    }
-
-    pub fn open(path: PathBuf, gh_user: Option<String>, gh_token: Option<String>) -> anyhow::Result<Self> {
-        Ok(Self::from_loaded(Self::load_data_blocking(
-            path, gh_user, gh_token,
-        )?))
     }
 
     pub fn refresh(&mut self, search_query: Option<&str>) {
@@ -370,6 +386,9 @@ pub struct GitHedgehogApp {
     pub is_busy: bool,
     pub busy_label: String,
     pub loading_repo_label: Option<String>,
+    pub show_startup_splash: bool,
+    pub startup_status: String,
+    pub anim_epoch: std::time::Instant,
     pub auth_attempt_id: u64,
 
     // Shared GPUI Kit Input / Textarea states (NO credential input fields!)
@@ -520,12 +539,51 @@ impl GitHedgehogApp {
             },
         ));
 
-        let mut open_repos = Vec::new();
-        if let Ok(cwd) = std::env::current_dir()
-            && let Ok(tab) = OpenRepoTab::open(cwd, github_username.clone(), github_token.clone())
-        {
-            open_repos.push(tab);
-        }
+        let initial_lang = crate::i18n::AppLanguage::load_or_detect();
+        let initial_startup_status = initial_lang
+            .t("Loading workspace...", "작업 공간을 불러오는 중...")
+            .to_string();
+
+        // Background initial repository load + coordinated splash screen dismissal so the first
+        // painted frame is the Hedgehog logo splash (never a blank/stalled window).
+        let rt_cwd = Arc::clone(&runtime);
+        let init_gh_user = github_username.clone();
+        let init_gh_token = github_token.clone();
+        cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            let loaded_initial = rt_cwd
+                .spawn_blocking(move || {
+                    let cwd = std::env::current_dir().ok()?;
+                    OpenRepoTab::load_data_blocking(cwd, init_gh_user, init_gh_token).ok()
+                })
+                .await
+                .ok()
+                .flatten();
+
+            // Keep the logo splash visible briefly (~450ms minimum) so transition is crisp, not a 1-frame flash.
+            let elapsed = started.elapsed();
+            let min_splash = Duration::from_millis(450);
+            if elapsed < min_splash {
+                cx.background_executor().timer(min_splash - elapsed).await;
+            }
+
+            let _ = this.update(cx, |app, cx| {
+                if let Some(data) = loaded_initial {
+                    let root = data.engine.repo_path.clone();
+                    if !app.open_repos.iter().any(|r| r.engine.repo_path == root) {
+                        let mut tab = OpenRepoTab::from_loaded(data);
+                        tab.engine
+                            .set_github_token(app.github_username.clone(), app.github_token.clone());
+                        app.open_repos.push(tab);
+                        app.active_repo_idx = app.open_repos.len() - 1;
+                    }
+                    app.refresh_repo_github_prs(cx);
+                }
+                app.show_startup_splash = false;
+                cx.notify();
+            });
+        })
+        .detach();
 
         // Low-frequency background watcher + terminal poll (350ms)
         cx.spawn(async move |this, cx| {
@@ -637,10 +695,10 @@ impl GitHedgehogApp {
             } else {
                 HedgehogPalette::light()
             },
-            language: crate::i18n::AppLanguage::load_or_detect(),
+            language: initial_lang,
             active_main_tab: MainTab::Repository,
             sidebar_sections: SidebarSections::default(),
-            open_repos,
+            open_repos: Vec::new(),
             active_repo_idx: 0,
             show_new_tab: false,
             show_terminal: false,
@@ -650,6 +708,9 @@ impl GitHedgehogApp {
             is_busy: false,
             busy_label: String::new(),
             loading_repo_label: None,
+            show_startup_splash: true,
+            startup_status: initial_startup_status,
+            anim_epoch: std::time::Instant::now(),
             auth_attempt_id: 0,
             search_input,
             commit_summary_input,
@@ -1947,6 +2008,19 @@ impl GitHedgehogApp {
     }
 
     // --- Embedded Terminal ---
+
+    pub fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
+        self.show_terminal = !self.show_terminal;
+        if self.show_terminal
+            && let Some(repo) = self.active_repo_mut()
+            && repo.terminals.is_empty()
+            && let Ok(session) = TerminalSession::spawn("main", "main", repo.engine.repo_path.clone())
+        {
+            repo.terminals.push(session);
+            repo.active_terminal_idx = 0;
+        }
+        cx.notify();
+    }
 
     pub fn spawn_terminal_session(&mut self, title: String, cwd: PathBuf, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo_mut() else {

@@ -1074,10 +1074,16 @@ impl Drop for EphemeralAskpass {
 }
 
 fn base_command(git_binary: &Path) -> Command {
-    let mut cmd = Command::new(git_binary);
     #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
+    {
+        let mut cmd = Command::new(git_binary);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new(git_binary)
+    }
 }
 
 fn exec_checked(mut cmd: Command, label: &str) -> Result<String> {
