@@ -816,6 +816,7 @@ impl GitHedgehogApp {
         if initial_dark {
             Theme::change(ThemeMode::Dark, Some(window), cx);
         }
+        crate::theme::apply_tooltip_theme_colors(initial_dark, cx);
 
         Self {
             runtime,
@@ -1047,9 +1048,11 @@ impl GitHedgehogApp {
         if self.palette.is_dark {
             self.palette = HedgehogPalette::light();
             Theme::change(ThemeMode::Light, Some(window), cx);
+            crate::theme::apply_tooltip_theme_colors(false, cx);
         } else {
             self.palette = HedgehogPalette::dark();
             Theme::change(ThemeMode::Dark, Some(window), cx);
+            crate::theme::apply_tooltip_theme_colors(true, cx);
         }
         crate::i18n::AppLanguage::save_dark_mode(self.palette.is_dark);
         cx.notify();

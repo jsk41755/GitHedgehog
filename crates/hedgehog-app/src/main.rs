@@ -35,6 +35,7 @@ fn main() {
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Light, None, cx);
+            crate::theme::apply_tooltip_theme_colors(false, cx);
 
             let bounds = Bounds::centered(None, size(px(1420.0), px(880.0)), cx);
             let options = WindowOptions {

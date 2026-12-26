@@ -325,14 +325,48 @@ struct CompactRefBadge {
     has_remote: bool,
 }
 
+#[derive(Clone, Default)]
+struct CommitRefTooltipData {
+    locals: Vec<String>,
+    remotes: Vec<String>,
+    tags: Vec<String>,
+}
+
+impl CommitRefTooltipData {
+    fn is_empty(&self) -> bool {
+        self.locals.is_empty() && self.remotes.is_empty() && self.tags.is_empty()
+    }
+
+    #[cfg(test)]
+    fn summary_text(&self, lang: AppLanguage) -> String {
+        let mut lines = Vec::new();
+        if !self.locals.is_empty() {
+            lines.push(format!(
+                "{}: {}",
+                lang.t("Branches", "브랜치"),
+                self.locals.join(", ")
+            ));
+        }
+        if !self.remotes.is_empty() {
+            lines.push(format!(
+                "{}: {}",
+                lang.t("Remote Branches", "원격 브랜치"),
+                self.remotes.join(", ")
+            ));
+        }
+        if !self.tags.is_empty() {
+            lines.push(format!("{}: {}", lang.t("Tags", "태그"), self.tags.join(", ")));
+        }
+        lines.join("\n")
+    }
+}
+
 /// Condenses a commit's Git refs to save horizontal space in the Description column:
 /// - Synced local + `origin/<branch>` collapse into a single badge with both branch & cloud icons.
 /// - Remote-only `origin/<branch>` drops the `origin/` text prefix and displays a cloud icon instead.
-/// - Returns `(primary_badge, extra_ref_count, hover_tooltip_text)`.
-fn summarize_commit_refs(
-    refs: &[GitRef],
-    lang: AppLanguage,
-) -> (Option<CompactRefBadge>, usize, Option<String>) {
+/// - Symbolic remote HEAD pointers (bare `origin` / `*/HEAD`) are excluded.
+/// - Returns `(primary_badge, extra_ref_count, structured_tooltip_data)`.
+fn summarize_commit_refs(refs: &[GitRef]) -> (Option<CompactRefBadge>, usize, Option<CommitRefTooltipData>) {
     if refs.is_empty() {
         return (None, 0, None);
     }
@@ -344,16 +378,23 @@ fn summarize_commit_refs(
     for r in refs {
         match r.kind {
             RefKind::LocalBranch => locals.push(r),
-            RefKind::RemoteBranch => remotes.push(r),
+            RefKind::RemoteBranch => {
+                // Guard against symbolic remote HEAD refs (bare `"origin"` or `"origin/HEAD"`)
+                if r.name.ends_with("/HEAD") || !r.name.contains('/') {
+                    continue;
+                }
+                remotes.push(r);
+            }
             RefKind::Tag => tags.push(r),
             _ => {}
         }
     }
 
-    // Build rich hover tooltip listing EVERY branch, remote, and tag on this commit
-    let mut tip_lines: Vec<String> = Vec::new();
-    if !locals.is_empty() {
-        let names: Vec<String> = locals
+    // Prioritize current HEAD local branch first
+    locals.sort_by_key(|r| if r.is_current { 0 } else { 1 });
+
+    let tooltip_data = CommitRefTooltipData {
+        locals: locals
             .iter()
             .map(|r| {
                 if r.is_current {
@@ -362,25 +403,15 @@ fn summarize_commit_refs(
                     r.name.clone()
                 }
             })
-            .collect();
-        tip_lines.push(format!("{}: {}", lang.t("Branches", "브랜치"), names.join(", ")));
-    }
-    if !remotes.is_empty() {
-        let names: Vec<&str> = remotes.iter().map(|r| r.name.as_str()).collect();
-        tip_lines.push(format!("{}: {}", lang.t("Remote", "원격"), names.join(", ")));
-    }
-    if !tags.is_empty() {
-        let names: Vec<&str> = tags.iter().map(|r| r.name.as_str()).collect();
-        tip_lines.push(format!("{}: {}", lang.t("Tags", "태그"), names.join(", ")));
-    }
-    let tooltip_text = if tip_lines.is_empty() {
+            .collect(),
+        remotes: remotes.iter().map(|r| r.name.clone()).collect(),
+        tags: tags.iter().map(|r| r.name.clone()).collect(),
+    };
+    let tooltip = if tooltip_data.is_empty() {
         None
     } else {
-        Some(tip_lines.join("\n"))
+        Some(tooltip_data)
     };
-
-    // Prioritize current HEAD local branch first
-    locals.sort_by_key(|r| if r.is_current { 0 } else { 1 });
 
     let mut badges: Vec<CompactRefBadge> = Vec::new();
     let mut matched_remotes: Vec<usize> = Vec::new();
@@ -407,10 +438,6 @@ fn summarize_commit_refs(
         if matched_remotes.contains(&ri) {
             continue;
         }
-        // Hide redundant `origin/HEAD` pointer from pill clutter (still visible in hover tooltip)
-        if rem.name.ends_with("/HEAD") && (!locals.is_empty() || remotes.len() > 1) {
-            continue;
-        }
         let short_label = rem.name.strip_prefix("origin/").unwrap_or(&rem.name).to_string();
         badges.push(CompactRefBadge {
             label: short_label,
@@ -430,12 +457,141 @@ fn summarize_commit_refs(
     }
 
     if badges.is_empty() {
-        return (None, 0, tooltip_text);
+        return (None, 0, tooltip);
     }
 
     let extra_count = badges.len().saturating_sub(1);
     let primary = badges.into_iter().next();
-    (primary, extra_count, tooltip_text)
+    (primary, extra_count, tooltip)
+}
+
+fn render_ref_tooltip_view(
+    data: CommitRefTooltipData,
+    lang: AppLanguage,
+    is_dark: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let (bg, border, label_fg, value_fg, br_col, rem_col, tag_col) = if is_dark {
+        (
+            rgb(0x223656),
+            rgb(0x6488C4),
+            rgb(0xCBD5E1),
+            rgb(0xFFFFFF),
+            rgb(0x34D399),
+            rgb(0x60A5FA),
+            rgb(0xFBBF24),
+        )
+    } else {
+        (
+            rgb(0x13223D),
+            rgb(0x3B5B8C),
+            rgb(0xCBD5E1),
+            rgb(0xFFFFFF),
+            rgb(0x34D399),
+            rgb(0x60A5FA),
+            rgb(0xFBBF24),
+        )
+    };
+
+    Tooltip::element(move |_, _| {
+        v_flex()
+            .gap_1()
+            .py_0p5()
+            .when(!data.locals.is_empty(), |col| {
+                col.child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            svg()
+                                .path(gpui_kit::assets::IconName::GitBranch.path())
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(br_col),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(label_fg)
+                                .child(format!("{}:", lang.t("Branches", "브랜치"))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(value_fg)
+                                .child(data.locals.join(", ")),
+                        ),
+                )
+            })
+            .when(!data.remotes.is_empty(), |col| {
+                col.child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            svg()
+                                .path(gpui_kit::assets::IconName::Cloud.path())
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(rem_col),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(label_fg)
+                                .child(format!("{}:", lang.t("Remote Branches", "원격 브랜치"))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(value_fg)
+                                .child(data.remotes.join(", ")),
+                        ),
+                )
+            })
+            .when(!data.tags.is_empty(), |col| {
+                col.child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            svg()
+                                .path(gpui_kit::assets::IconName::Tag.path())
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(tag_col),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(label_fg)
+                                .child(format!("{}:", lang.t("Tags", "태그"))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(value_fg)
+                                .child(data.tags.join(", ")),
+                        ),
+                )
+            })
+    })
+    .bg(bg)
+    .text_color(value_fg)
+    .border_1()
+    .border_color(border)
+    .rounded_lg()
+    .px_3()
+    .py_1p5()
+    .shadow_lg()
+    .build(window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,7 +626,8 @@ fn render_commit_row(
     let bg_base = p.bg_base;
     let head_col = p.accent_blue;
 
-    let (primary_ref, extra_ref_count, ref_tooltip) = summarize_commit_refs(&commit.refs, lang);
+    let (primary_ref, extra_ref_count, ref_tooltip) = summarize_commit_refs(&commit.refs);
+    let is_dark = p.is_dark;
     let full_oid = commit.oid.clone();
     let subject = commit.subject.clone();
     let author = commit.author_name.clone();
@@ -496,8 +653,10 @@ fn render_commit_row(
         .border_b_1()
         .border_color(p.border_subtle)
         .cursor_pointer()
-        .when_some(ref_tooltip, |row, tip_text| {
-            row.tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+        .when_some(ref_tooltip, |row, tip_data| {
+            row.tooltip(move |window, cx| {
+                render_ref_tooltip_view(tip_data.clone(), lang, is_dark, window, cx)
+            })
         })
         .on_click(move |_, _window, cx| {
             view_click.update(cx, |app, cx| {
@@ -1270,22 +1429,25 @@ mod tests {
         let refs = vec![
             mk_ref("main", RefKind::LocalBranch, true),
             mk_ref("origin/main", RefKind::RemoteBranch, false),
+            mk_ref("origin", RefKind::RemoteBranch, false),
             mk_ref("origin/HEAD", RefKind::RemoteBranch, false),
             mk_ref("release/v0.1", RefKind::LocalBranch, false),
             mk_ref("v0.1.0", RefKind::Tag, false),
         ];
 
-        let (primary, extra, tip) = summarize_commit_refs(&refs, AppLanguage::En);
+        let (primary, extra, tip) = summarize_commit_refs(&refs);
         let primary = primary.expect("primary badge expected");
         assert_eq!(primary.label, "main");
         assert!(primary.is_current);
         assert!(primary.has_remote);
         assert_eq!(extra, 2); // release/v0.1 + v0.1.0
 
-        let tip = tip.expect("tooltip expected");
-        assert!(tip.contains("main (HEAD)"));
-        assert!(tip.contains("release/v0.1"));
-        assert!(tip.contains("origin/main"));
-        assert!(tip.contains("v0.1.0"));
+        let tip_data = tip.expect("tooltip expected");
+        assert_eq!(tip_data.remotes, vec!["origin/main".to_string()]);
+        let tip_str = tip_data.summary_text(AppLanguage::En);
+        assert!(tip_str.contains("main (HEAD)"));
+        assert!(tip_str.contains("release/v0.1"));
+        assert!(tip_str.contains("origin/main"));
+        assert!(tip_str.contains("v0.1.0"));
     }
 }

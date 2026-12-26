@@ -1,4 +1,4 @@
-use gpui_kit::{Hsla, rgb, rgba};
+use gpui_kit::{App, Hsla, rgb, rgba};
 
 /// GitHedgehog Signature Design Tokens (Light & Dark themes),
 /// derived from the mascot's Midnight Navy (`#13223D`), Cobalt (`#1D6FE8`),
@@ -109,6 +109,30 @@ pub fn lane_color(idx: usize) -> Hsla {
         0xEF4444, // Vermilion Red
     ];
     rgb(COLORS[idx % COLORS.len()]).into()
+}
+
+/// Configures global `gpui-component` tooltip/popover surfaces and borders so
+/// hover tooltips maintain sharp contrast in both Crisp Light and Midnight Dark modes.
+pub fn apply_tooltip_theme_colors(is_dark: bool, cx: &mut App) {
+    let (popover_bg, popover_fg, border_color): (Hsla, Hsla, Hsla) = if is_dark {
+        (
+            rgb(0x223656).into(), // Elevated cool slate distinct from #0F1724 / #152033 panels
+            rgb(0xF8FAFC).into(), // Crisp snow-white tooltip text
+            rgb(0x5273A6).into(), // Visible slate-blue rim for dark tooltips & inputs
+        )
+    } else {
+        (
+            rgb(0x13223D).into(), // High-contrast inverted Midnight Navy over light surfaces
+            rgb(0xF8FAFC).into(), // Crisp snow-white tooltip text
+            rgb(0xB8C7DC).into(), // Clean border for inputs and subtle tooltip framing
+        )
+    };
+
+    let theme = gpui_kit::component::theme::Theme::global_mut(cx);
+    theme.colors.popover = popover_bg;
+    theme.tokens.popover = popover_bg.into();
+    theme.colors.popover_foreground = popover_fg;
+    theme.colors.border = border_color;
 }
 
 pub fn format_relative_time(ts: i64) -> String {

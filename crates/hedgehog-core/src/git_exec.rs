@@ -294,7 +294,10 @@ impl GitEngine {
             let kind = if full_name.starts_with("refs/heads/") {
                 RefKind::LocalBranch
             } else if full_name.starts_with("refs/remotes/") {
-                if name.ends_with("/HEAD") {
+                // Skip symbolic remote HEAD pointers (`refs/remotes/<remote>/HEAD`):
+                // Git shortens their `%(refname:short)` to bare `<remote>` (e.g. `"origin"`),
+                // which is the remote server alias, not an actual remote-tracking branch.
+                if full_name.ends_with("/HEAD") || !name.contains('/') {
                     continue;
                 }
                 RefKind::RemoteBranch

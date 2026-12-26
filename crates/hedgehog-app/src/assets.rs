@@ -2,8 +2,8 @@ use gpui_kit::assets::{Assets as KitAssets, icon_assets};
 use gpui_kit::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
-// Embed crisp Lucide branch/remote/tag SVGs used in compact commit ref pills.
-icon_assets!(RefIconAssets, [GitBranch, Cloud, Tag]);
+// Embed crisp Lucide branch/remote/tag/globe SVGs used in compact commit ref pills & sidebar.
+icon_assets!(RefIconAssets, [GitBranch, Cloud, Tag, Globe]);
 
 pub const HEDGEHOG_LOGO_PNG: &str = "icons/app-icon.png";
 #[allow(dead_code)]

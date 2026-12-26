@@ -81,4 +81,47 @@ mod integration_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn list_refs_excludes_symbolic_remote_head() {
+        let base =
+            std::env::temp_dir().join(format!("git_hedgehog_remote_head_test_{}", uuid::Uuid::new_v4()));
+        let upstream = base.join("upstream");
+        let clone_dir = base.join("clone");
+
+        let src = GitEngine::init_repo(&upstream, "main").expect("init upstream");
+        src.run_git(&["config", "user.name", "Hedgehog CI"]).unwrap();
+        src.run_git(&["config", "user.email", "ci@git-hedgehog.app"])
+            .unwrap();
+        std::fs::write(upstream.join("README.md"), "# Upstream\n").unwrap();
+        src.stage_all().unwrap();
+        src.commit("Initial commit", false, false).unwrap();
+
+        let cloned =
+            GitEngine::clone_repo(&upstream.to_string_lossy(), &clone_dir, None).expect("clone repo");
+        // Ensure origin/HEAD symbolic ref exists just like a standard GitHub clone
+        let _ = cloned.run_git(&["remote", "set-head", "origin", "main"]);
+
+        let refs = cloned.list_refs().expect("list refs");
+        let remote_names: Vec<&str> = refs
+            .iter()
+            .filter(|r| r.kind == RefKind::RemoteBranch)
+            .map(|r| r.name.as_str())
+            .collect();
+
+        assert!(
+            remote_names.contains(&"origin/main"),
+            "expected origin/main in remote branches, got: {remote_names:?}"
+        );
+        assert!(
+            !remote_names.contains(&"origin"),
+            "bare remote alias 'origin' (refs/remotes/origin/HEAD) must be excluded: {remote_names:?}"
+        );
+        assert!(
+            !remote_names.iter().any(|n| n.ends_with("/HEAD")),
+            "symbolic remote HEAD must be excluded: {remote_names:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

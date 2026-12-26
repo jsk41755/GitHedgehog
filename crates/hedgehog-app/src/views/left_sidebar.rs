@@ -57,6 +57,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
         .cloned()
         .collect();
     let stashes = repo.stashes.clone();
+    let remotes = repo.remotes.clone();
     let submodules = repo.submodules.clone();
     let worktrees = repo.worktrees.clone();
     let lfs_files = repo.lfs_files.clone();
@@ -369,49 +370,158 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     }),
                 ))
                 .when(sec.remotes, |el| {
+                    // Group remote-tracking branches under their remote server name (e.g. `origin`)
+                    // so the remote server alias is clearly distinguished from remote branches.
                     let sel_oid_rem = selected_commit_oid.as_deref();
-                    el.children(remote_branches.into_iter().take(60).enumerate().map(|(i, b)| {
-                        let name = b.name.clone();
-                        let name_focus = b.name.clone();
-                        let name_co = b.name.clone();
-                        let oid_focus = b.oid.clone();
-                        let is_focused = sel_oid_rem == Some(b.oid.as_str());
-                        h_flex()
-                            .id(("st-rem", i))
+                    struct RemoteGroup {
+                        name: String,
+                        url: String,
+                        branches: Vec<(usize, hedgehog_core::GitRef)>,
+                    }
+                    let mut grouped: Vec<RemoteGroup> = Vec::new();
+                    for rem in &remotes {
+                        grouped.push(RemoteGroup {
+                            name: rem.name.clone(),
+                            url: rem.fetch_url.clone(),
+                            branches: Vec::new(),
+                        });
+                    }
+                    for (idx, br) in remote_branches.into_iter().take(80).enumerate() {
+                        let remote_name = br
+                            .name
+                            .split_once('/')
+                            .map(|(r, _)| r.to_string())
+                            .unwrap_or_else(|| "origin".to_string());
+                        if let Some(group) = grouped.iter_mut().find(|g| g.name == remote_name) {
+                            group.branches.push((idx, br));
+                        } else {
+                            grouped.push(RemoteGroup {
+                                name: remote_name,
+                                url: String::new(),
+                                branches: vec![(idx, br)],
+                            });
+                        }
+                    }
+
+                    el.children(grouped.into_iter().enumerate().map(|(g_idx, group)| {
+                        let RemoteGroup {
+                            name: remote_name,
+                            url: remote_url,
+                            branches,
+                        } = group;
+                        let branch_rows: Vec<AnyElement> = branches
+                            .into_iter()
+                            .map(|(i, b)| {
+                                let name = b.name.clone();
+                                let name_focus = b.name.clone();
+                                let name_co = b.name.clone();
+                                let oid_focus = b.oid.clone();
+                                let short_branch = b
+                                    .name
+                                    .split_once('/')
+                                    .map(|(_, rest)| rest.to_string())
+                                    .unwrap_or_else(|| b.name.clone());
+                                let is_focused = sel_oid_rem == Some(b.oid.as_str());
+                                h_flex()
+                                    .id(("st-rem", i))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .h(px(24.))
+                                    .pl_5()
+                                    .pr_1()
+                                    .rounded_md()
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(if is_focused {
+                                        p.bg_selected
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(p.bg_hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                        if ev.click_count() >= 2 {
+                                            this.checkout_ref(&name, cx);
+                                        } else {
+                                            this.focus_commit_by_oid(&oid_focus, &name_focus, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                svg()
+                                                    .path(gpui_kit::assets::IconName::GitBranch.path())
+                                                    .size(px(11.))
+                                                    .flex_shrink_0()
+                                                    .text_color(p.accent_blue),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_weight(if is_focused {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if is_focused {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_secondary
+                                                    })
+                                                    .child(short_branch),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(("rem-co", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("↱")
+                                            .tooltip(l.t("Checkout remote branch", "원격 브랜치 체크아웃"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.checkout_ref(&name_co, cx);
+                                            })),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+
+                        v_flex()
                             .w_full()
                             .flex_shrink_0()
-                            .h(px(24.))
-                            .pl_3()
-                            .pr_1()
-                            .rounded_md()
-                            .items_center()
-                            .justify_between()
-                            .bg(if is_focused {
-                                p.bg_selected
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(|s| s.bg(p.bg_hover))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                if ev.click_count() >= 2 {
-                                    this.checkout_ref(&name, cx);
-                                } else {
-                                    this.focus_commit_by_oid(&oid_focus, &name_focus, cx);
-                                }
-                            }))
+                            .gap_0p5()
                             .child(
                                 h_flex()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .id(("st-rem-server", g_idx))
+                                    .w_full()
+                                    .h(px(22.))
+                                    .pl_3()
+                                    .pr_2()
                                     .gap_1p5()
                                     .items_center()
+                                    .when(!remote_url.is_empty(), |row| {
+                                        let url_tip = format!(
+                                            "{}: {remote_url}",
+                                            l.t("Remote repository", "원격 저장소")
+                                        );
+                                        row.tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(url_tip.clone())
+                                                .build(window, cx)
+                                        })
+                                    })
                                     .child(
                                         svg()
-                                            .path(gpui_kit::assets::IconName::Cloud.path())
+                                            .path(gpui_kit::assets::IconName::Globe.path())
                                             .size(px(11.))
                                             .flex_shrink_0()
-                                            .text_color(p.accent_blue),
+                                            .text_color(p.text_muted),
                                     )
                                     .child(
                                         div()
@@ -419,30 +529,12 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             .min_w_0()
                                             .truncate()
                                             .text_xs()
-                                            .font_weight(if is_focused {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if is_focused {
-                                                p.text_primary
-                                            } else {
-                                                p.text_secondary
-                                            })
-                                            .child(b.name),
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_muted)
+                                            .child(remote_name),
                                     ),
                             )
-                            .child(
-                                Button::new(("rem-co", i))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("↱")
-                                    .tooltip(l.t("Checkout remote branch", "원격 브랜치 체크아웃"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.checkout_ref(&name_co, cx);
-                                    })),
-                            )
+                            .children(branch_rows)
                     }))
                 })
                 // === STASHES ===
