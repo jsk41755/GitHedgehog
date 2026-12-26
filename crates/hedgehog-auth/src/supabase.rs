@@ -99,6 +99,16 @@ struct LocalFallbackDb {
     cloud_patches: Vec<CloudPatchRecord>,
 }
 
+/// UI & behavior options for the local OAuth callback web page so it matches
+/// the desktop app's active theme, language, and mascot branding.
+#[derive(Clone, Default)]
+pub struct OAuthCallbackUiOptions {
+    pub is_dark: bool,
+    pub is_korean: bool,
+    pub logo_png_bytes: Option<&'static [u8]>,
+    pub on_focus: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
 /// Cloud Auth & Sync Client (GitHub OAuth 2.0 PKCE Only).
 pub struct CloudClient {
     config: AppBackendConfig,
@@ -152,7 +162,7 @@ impl CloudClient {
         Some(session)
     }
 
-    fn load_persisted_session(&self) -> Option<AuthSession> {
+    pub fn load_persisted_session(&self) -> Option<AuthSession> {
         if let Some(meta_raw) = KeyringStore::get_secret(KeyringStore::KEY_AUTH_META)
             && let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&meta_raw)
         {
@@ -178,15 +188,15 @@ impl CloudClient {
     /// Signs in strictly via **GitHub OAuth 2.0 PKCE (S256)** with `repo read:user user:email` scopes.
     /// Returns both cloud session tokens and the GitHub `provider_token` for Private Repository access.
     pub async fn sign_in_github_only(&self) -> anyhow::Result<AuthSession> {
-        self.sign_in_github_only_with_focus(None).await
+        self.sign_in_github_only_with_options(OAuthCallbackUiOptions::default())
+            .await
     }
 
-    /// Signs in via GitHub OAuth 2.0 PKCE and keeps a short-lived `/focus` endpoint alive
-    /// so clicking **"GitHedgehog 앱으로 이동하기"** on the callback web page immediately brings
-    /// the desktop app back to the foreground alongside the `githedgehog://` deep link.
-    pub async fn sign_in_github_only_with_focus(
+    /// Signs in via GitHub OAuth 2.0 PKCE using callback page styling synced with the desktop app's
+    /// active theme, language, and mascot icon, while keeping a short-lived `/focus` endpoint alive.
+    pub async fn sign_in_github_only_with_options(
         &self,
-        on_focus: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+        ui: OAuthCallbackUiOptions,
     ) -> anyhow::Result<AuthSession> {
         if !self.config.is_backend_configured() {
             return Err(anyhow!("Authentication service is not configured."));
@@ -217,13 +227,13 @@ impl CloudClient {
 
         let (auth_code, listener) = tokio::time::timeout(
             std::time::Duration::from_secs(180),
-            wait_for_oauth_callback(listener),
+            wait_for_oauth_callback(listener, &ui),
         )
         .await
         .map_err(|_| anyhow!("GitHub sign-in timed out (3 minutes)"))??;
 
         // Keep the loopback listener briefly alive for 90s to serve `/focus` button clicks from the callback page
-        if let Some(focus_cb) = on_focus {
+        if let Some(focus_cb) = ui.on_focus {
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(90),
@@ -469,7 +479,10 @@ fn generate_pkce() -> (String, String) {
     (verifier, challenge)
 }
 
-async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<(String, TcpListener)> {
+async fn wait_for_oauth_callback(
+    listener: TcpListener,
+    ui: &OAuthCallbackUiOptions,
+) -> anyhow::Result<(String, TcpListener)> {
     loop {
         let (mut socket, _) = listener.accept().await?;
         let mut buf = [0u8; 4096];
@@ -501,15 +514,7 @@ async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<(Strin
         }
 
         if let Some(err) = error_desc {
-            let html = format!(
-                "<!doctype html><html lang='ko'><head><meta charset='utf-8'><title>GitHedgehog</title></head>\
-                <body style='background:#0F1724;color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0'>\
-                <div style='background:#152033;border:1px solid #EF4444;border-radius:16px;padding:36px 44px;max-width:440px;text-align:center'>\
-                <h2 style='margin:0 0 10px'>GitHedgehog Sign-In Failed</h2>\
-                <p style='color:#CBD5E1;font-size:14px;line-height:1.6'>{err}</p>\
-                <a href='githedgehog://open' style='display:inline-block;margin-top:18px;padding:10px 20px;border-radius:8px;background:#1D6FE8;color:#fff;text-decoration:none;font-weight:600;font-size:14px'>GitHedgehog 앱으로 돌아가기</a>\
-                </div></body></html>"
-            );
+            let html = render_callback_html(ui, Some(&err), false);
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 html.len(),
@@ -520,13 +525,12 @@ async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<(Strin
         }
 
         let Some(auth_code) = code else {
-            let html = "<!doctype html><html lang='ko'><head><meta charset='utf-8'><title>GitHedgehog</title></head>\
-                <body style='background:#0F1724;color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0'>\
-                <div style='background:#152033;border:1px solid #263854;border-radius:16px;padding:36px 44px;max-width:440px;text-align:center'>\
-                <h2 style='margin:0 0 10px'>GitHedgehog Sign-In Incomplete</h2>\
-                <p style='color:#94A3B8;font-size:14px;line-height:1.6'>No authorization code was received. Please try signing in again from GitHedgehog.</p>\
-                <a href='githedgehog://open' style='display:inline-block;margin-top:18px;padding:10px 20px;border-radius:8px;background:#1D6FE8;color:#fff;text-decoration:none;font-weight:600;font-size:14px'>GitHedgehog 앱으로 돌아가기</a>\
-                </div></body></html>";
+            let msg = if ui.is_korean {
+                "인증 코드를 받지 못했습니다. GitHedgehog 앱에서 다시 로그인해 주세요."
+            } else {
+                "No authorization code was received. Please try signing in again from GitHedgehog."
+            };
+            let html = render_callback_html(ui, Some(msg), false);
             let resp = format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 html.len(),
@@ -536,148 +540,7 @@ async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<(Strin
             return Err(anyhow!("No authorization code returned"));
         };
 
-        let html = r##"<!doctype html>
-<html lang="ko">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>GitHedgehog — Signed In</title>
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: #0F1724;
-      color: #F1F5F9;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", sans-serif;
-    }
-    .card {
-      width: 100%;
-      max-width: 440px;
-      margin: 24px;
-      padding: 36px 32px;
-      background: #152033;
-      border: 1px solid #263854;
-      border-radius: 16px;
-      text-align: center;
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
-    }
-    .badge {
-      width: 56px;
-      height: 56px;
-      margin: 0 auto 18px;
-      border-radius: 14px;
-      background: rgba(16, 185, 129, 0.14);
-      border: 1px solid rgba(16, 185, 129, 0.35);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    h1 {
-      margin: 0 0 8px;
-      font-size: 20px;
-      font-weight: 700;
-      color: #F8FAFC;
-    }
-    p {
-      margin: 0 0 24px;
-      font-size: 13.5px;
-      line-height: 1.65;
-      color: #94A3B8;
-    }
-    .actions {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .btn-primary {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 100%;
-      padding: 12px 18px;
-      border-radius: 10px;
-      border: none;
-      background: #1D6FE8;
-      color: #FFFFFF;
-      font-size: 14px;
-      font-weight: 600;
-      text-decoration: none;
-      cursor: pointer;
-      transition: background 0.15s ease;
-    }
-    .btn-primary:hover { background: #165CC4; }
-    .btn-secondary {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 100%;
-      padding: 10px 16px;
-      border-radius: 10px;
-      border: 1px solid #263854;
-      background: #1B2940;
-      color: #CBD5E1;
-      font-size: 13px;
-      font-weight: 500;
-      cursor: pointer;
-    }
-    .btn-secondary:hover { background: #233450; }
-    .hint {
-      margin-top: 16px;
-      font-size: 12px;
-      color: #64748B;
-    }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="badge">
-      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#34D399" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-        <polyline points="20 6 9 17 4 12"></polyline>
-      </svg>
-    </div>
-    <h1>GitHedgehog 로그인 완료</h1>
-    <p>
-      GitHub 인증이 완료되었습니다.<br />
-      아래 버튼을 누르면 <strong>GitHedgehog</strong> 앱으로 바로 이동합니다.<br />
-      <span style="font-size:12px;color:#64748B">GitHub sign-in succeeded. Click below to return to GitHedgehog.</span>
-    </p>
-    <div class="actions">
-      <a id="open-app" class="btn-primary" href="githedgehog://auth-complete" onclick="return openApp(event)">
-        GitHedgehog 앱으로 이동하기 (Open App)
-      </a>
-      <button class="btn-secondary" type="button" onclick="window.close()">
-        이 탭 닫기 (Close Tab)
-      </button>
-    </div>
-    <div id="status" class="hint">자동으로 앱으로 전환되지 않으면 위 파란 버튼을 눌러 주세요.</div>
-  </div>
-  <script>
-    function triggerFocus() {
-      try {
-        fetch('/focus', { method: 'POST', keepalive: true }).catch(function () {});
-      } catch (_) {}
-    }
-    function openApp(e) {
-      if (e) e.preventDefault();
-      triggerFocus();
-      window.location.href = 'githedgehog://auth-complete';
-      var st = document.getElementById('status');
-      if (st) st.textContent = 'GitHedgehog 앱을 앞으로 가져오는 중입니다...';
-      return false;
-    }
-    window.addEventListener('load', function () {
-      setTimeout(function () {
-        triggerFocus();
-        window.location.href = 'githedgehog://auth-complete';
-      }, 350);
-    });
-  </script>
-</body>
-</html>"##;
+        let html = render_callback_html(ui, None, true);
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             html.len(),
@@ -687,6 +550,318 @@ async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<(Strin
 
         return Ok((auth_code, listener));
     }
+}
+
+fn render_callback_html(ui: &OAuthCallbackUiOptions, error: Option<&str>, auto_open: bool) -> String {
+    let logo_data_uri = ui.logo_png_bytes.map(|bytes| {
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    });
+
+    // Exact GitHedgehog desktop palette tokens (Crisp Light / Midnight Dark)
+    let (
+        bg_page,
+        bg_bar,
+        bg_card,
+        bg_sec,
+        bg_sec_hover,
+        border,
+        text_pri,
+        text_sec,
+        text_mut,
+        accent,
+        accent_hover,
+        card_shadow,
+    ) = if ui.is_dark {
+        (
+            "#0F1724",
+            "#131E30",
+            "#152033",
+            "#1B2940",
+            "#233450",
+            "#263854",
+            "#F1F5F9",
+            "#CBD5E1",
+            "#8296B3",
+            "#3B82F6",
+            "#2563EB",
+            "0 18px 42px rgba(0, 0, 0, 0.42)",
+        )
+    } else {
+        (
+            "#F6F8FC",
+            "#FFFFFF",
+            "#FFFFFF",
+            "#F1F5FA",
+            "#E6ECF5",
+            "#DCE3EE",
+            "#13223D",
+            "#3B4D6B",
+            "#64748B",
+            "#1D6FE8",
+            "#165CC4",
+            "0 10px 30px rgba(19, 34, 61, 0.08)",
+        )
+    };
+
+    let (badge_bg, badge_fg, badge_border, badge_text) = if error.is_some() {
+        (
+            if ui.is_dark {
+                "rgba(248, 113, 113, 0.16)"
+            } else {
+                "rgba(239, 68, 68, 0.10)"
+            },
+            if ui.is_dark { "#F87171" } else { "#DC2626" },
+            if ui.is_dark {
+                "rgba(248, 113, 113, 0.35)"
+            } else {
+                "rgba(239, 68, 68, 0.28)"
+            },
+            if ui.is_korean {
+                "인증 실패"
+            } else {
+                "Sign-In Failed"
+            },
+        )
+    } else {
+        (
+            if ui.is_dark {
+                "rgba(52, 211, 153, 0.15)"
+            } else {
+                "rgba(16, 185, 129, 0.12)"
+            },
+            if ui.is_dark { "#34D399" } else { "#059669" },
+            if ui.is_dark {
+                "rgba(52, 211, 153, 0.35)"
+            } else {
+                "rgba(16, 185, 129, 0.28)"
+            },
+            if ui.is_korean {
+                "✓ GitHub 연결 완료"
+            } else {
+                "✓ GitHub Connected"
+            },
+        )
+    };
+
+    let html_lang = if ui.is_korean { "ko" } else { "en" };
+    let heading = match (error.is_some(), ui.is_korean) {
+        (true, true) => "GitHedgehog 로그인 실패",
+        (true, false) => "GitHedgehog Sign-In Failed",
+        (false, true) => "GitHedgehog에 로그인되었습니다",
+        (false, false) => "Signed in to GitHedgehog",
+    };
+    let body_msg = if let Some(err) = error {
+        err.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    } else if ui.is_korean {
+        "GitHub 계정 인증이 완료되었습니다.<br />아래 버튼을 눌러 <strong>GitHedgehog</strong> 앱으로 바로 돌아가세요.".to_string()
+    } else {
+        "Your GitHub account is connected.<br />Click below to jump straight back to <strong>GitHedgehog</strong>.".to_string()
+    };
+    let btn_open = if ui.is_korean {
+        "GitHedgehog 앱으로 이동하기"
+    } else {
+        "Open GitHedgehog"
+    };
+    let btn_close = if ui.is_korean {
+        "이 탭 닫기"
+    } else {
+        "Close This Tab"
+    };
+    let hint_default = if ui.is_korean {
+        "자동으로 전환되지 않으면 위 버튼을 눌러 주세요."
+    } else {
+        "If the app did not come to the front automatically, click the button above."
+    };
+    let hint_opening = if ui.is_korean {
+        "GitHedgehog 앱 창을 앞으로 가져오는 중입니다..."
+    } else {
+        "Bringing GitHedgehog to the front..."
+    };
+
+    let favicon_tag = logo_data_uri
+        .as_ref()
+        .map(|u| format!(r#"<link rel="icon" type="image/png" href="{u}" />"#))
+        .unwrap_or_default();
+    let bar_logo_img = logo_data_uri
+        .as_ref()
+        .map(|u| format!(r#"<img src="{u}" alt="GitHedgehog" width="22" height="22" style="border-radius:5px;display:block" />"#))
+        .unwrap_or_default();
+    let hero_logo_img = logo_data_uri
+        .as_ref()
+        .map(|u| format!(r#"<img class="logo" src="{u}" alt="GitHedgehog" width="76" height="76" />"#))
+        .unwrap_or_default();
+    let auto_script = if auto_open {
+        "window.addEventListener('load', function () { setTimeout(function () { triggerFocus(); window.location.href = 'githedgehog://auth-complete'; }, 300); });"
+    } else {
+        ""
+    };
+
+    format!(
+        r##"<!doctype html>
+<html lang="{html_lang}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GitHedgehog</title>
+  {favicon_tag}
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background: {bg_page};
+      color: {text_pri};
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", sans-serif;
+    }}
+    .topbar {{
+      height: 44px;
+      padding: 0 18px;
+      background: {bg_bar};
+      border-bottom: 1px solid {border};
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 700;
+      color: {text_pri};
+    }}
+    .main {{
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }}
+    .card {{
+      width: 100%;
+      max-width: 440px;
+      padding: 32px 28px;
+      background: {bg_card};
+      border: 1px solid {border};
+      border-radius: 14px;
+      text-align: center;
+      box-shadow: {card_shadow};
+    }}
+    .logo {{
+      display: block;
+      margin: 0 auto 14px;
+      border-radius: 17px;
+    }}
+    .pill {{
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 11px;
+      margin-bottom: 14px;
+      border-radius: 999px;
+      background: {badge_bg};
+      border: 1px solid {badge_border};
+      color: {badge_fg};
+      font-size: 12px;
+      font-weight: 600;
+    }}
+    h1 {{
+      margin: 0 0 8px;
+      font-size: 20px;
+      font-weight: 700;
+      color: {text_pri};
+      letter-spacing: -0.01em;
+    }}
+    p {{
+      margin: 0 0 22px;
+      font-size: 13px;
+      line-height: 1.65;
+      color: {text_mut};
+    }}
+    p strong {{ color: {text_sec}; }}
+    .actions {{
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }}
+    .btn-primary {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 38px;
+      padding: 0 16px;
+      border-radius: 8px;
+      border: none;
+      background: {accent};
+      color: #FFFFFF;
+      font-size: 13.5px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background 0.14s ease;
+    }}
+    .btn-primary:hover {{ background: {accent_hover}; }}
+    .btn-secondary {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 36px;
+      padding: 0 16px;
+      border-radius: 8px;
+      border: 1px solid {border};
+      background: {bg_sec};
+      color: {text_sec};
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.14s ease;
+    }}
+    .btn-secondary:hover {{ background: {bg_sec_hover}; }}
+    .hint {{
+      margin-top: 14px;
+      font-size: 11.5px;
+      color: {text_mut};
+    }}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    {bar_logo_img}
+    <span>GitHedgehog</span>
+  </header>
+  <main class="main">
+    <section class="card">
+      {hero_logo_img}
+      <div class="pill">{badge_text}</div>
+      <h1>{heading}</h1>
+      <p>{body_msg}</p>
+      <div class="actions">
+        <a id="open-app" class="btn-primary" href="githedgehog://auth-complete" onclick="return openApp(event)">{btn_open}</a>
+        <button class="btn-secondary" type="button" onclick="window.close()">{btn_close}</button>
+      </div>
+      <div id="status" class="hint">{hint_default}</div>
+    </section>
+  </main>
+  <script>
+    function triggerFocus() {{
+      try {{ fetch('/focus', {{ method: 'POST', keepalive: true }}).catch(function () {{}}); }} catch (_) {{}}
+    }}
+    function openApp(e) {{
+      if (e) e.preventDefault();
+      triggerFocus();
+      window.location.href = 'githedgehog://auth-complete';
+      var st = document.getElementById('status');
+      if (st) st.textContent = '{hint_opening}';
+      return false;
+    }}
+    {auto_script}
+  </script>
+</body>
+</html>"##
+    )
 }
 
 async fn serve_focus_requests(listener: TcpListener, on_focus: std::sync::Arc<dyn Fn() + Send + Sync>) {

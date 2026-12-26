@@ -131,7 +131,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .when(total_changes > 0, |el| {
                     el.child(
                         h_flex()
-                            .id("st-uncommitted-row")
+                            .id("history-uncommitted-row")
                             .h(px(ROW_HEIGHT))
                             .px_2()
                             .items_center()
@@ -194,7 +194,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         .flex_1()
                         .min_h_0()
                         .child(
-                            uniform_list("st-commit-graph", commits_len, move |range, _window, cx| {
+                            uniform_list("history-commit-graph", commits_len, move |range, _window, cx| {
                                 let app_ref = view.read(cx);
                                 let p = app_ref.palette;
                                 let Some(repo) = app_ref.active_repo() else {
@@ -233,7 +233,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             .border_t_1()
                             .border_color(p.border_subtle)
                             .child(
-                                Button::new("st-load-more")
+                                Button::new("history-load-more")
                                     .ghost()
                                     .xsmall()
                                     .label(format!("Load {} more commits...", crate::state::COMMIT_PAGE_SIZE))
@@ -277,14 +277,21 @@ fn render_commit_row(
     let head_col = p.accent_blue;
 
     let refs = commit.refs.clone();
+    let full_oid = commit.oid.clone();
     let subject = commit.subject.clone();
     let author = commit.author_name.clone();
     let short_oid = commit.short_oid.clone();
     let rel_time = format_relative_time(commit.timestamp);
     let is_signed = commit.is_signed;
 
+    let view_click = view.clone();
+    let view_ctx = view;
+    let ctx_oid = full_oid;
+    let ctx_short = short_oid.clone();
+    let ctx_subject = subject.clone();
+
     h_flex()
-        .id(("st-row", idx))
+        .id(("commit-row", idx))
         .h(px(ROW_HEIGHT))
         .px_2()
         .items_center()
@@ -294,15 +301,20 @@ fn render_commit_row(
         .border_color(p.border_subtle)
         .cursor_pointer()
         .on_click(move |_, _window, cx| {
-            view.update(cx, |app, cx| {
-                if let Some(repo) = app.active_repo_mut() {
-                    repo.selected_commit_idx = Some(idx);
-                    repo.selected_commit_file_idx = 0;
-                    if let Some(c) = repo.commits.get(idx) {
-                        let oid = c.oid.clone();
-                        repo.active_commit_diffs = repo.engine.commit_diff(&oid).unwrap_or_default();
-                    }
-                }
+            view_click.update(cx, |app, cx| {
+                app.commit_context_menu = None;
+                app.select_commit(idx, cx);
+            });
+        })
+        .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _window, cx| {
+            view_ctx.update(cx, |app, cx| {
+                app.select_commit(idx, cx);
+                app.commit_context_menu = Some(crate::state::CommitContextMenu {
+                    commit_oid: ctx_oid.clone(),
+                    short_oid: ctx_short.clone(),
+                    subject: ctx_subject.clone(),
+                    position: event.position,
+                });
                 cx.notify();
             });
         })

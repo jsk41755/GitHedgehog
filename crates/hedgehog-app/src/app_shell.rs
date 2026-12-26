@@ -17,10 +17,10 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hedgehog_core::PullMode;
+use hedgehog_core::{PullMode, ResetMode};
 
 impl Render for GitHedgehogApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
 
         let accent_blue = p.accent_blue;
@@ -63,7 +63,9 @@ impl Render for GitHedgehogApp {
             )
             // 5. Bottom Status Bar
             .child(self.render_status_bar(cx))
-            // 6. Modal Layer
+            // 6. Commit Right-Click Context Menu Layer
+            .children(self.render_commit_context_menu(window, cx))
+            // 7. Modal Layer
             .children(render_modal_overlay(self, cx))
     }
 }
@@ -691,6 +693,285 @@ impl GitHedgehogApp {
                     .child(div().child(format!("Rust + GPUI ({})", std::env::consts::OS))),
             )
     }
+
+    fn render_commit_context_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.commit_context_menu.clone()?;
+        let p = self.palette;
+        let l = self.language;
+
+        let menu_w = px(258.0);
+        let menu_h = px(398.0);
+        let vp = window.viewport_size();
+        let left = menu.position.x.min((vp.width - menu_w - px(12.)).max(px(12.)));
+        let top = menu.position.y.min((vp.height - menu_h - px(12.)).max(px(12.)));
+
+        let oid_co = menu.commit_oid.clone();
+        let oid_br = menu.commit_oid.clone();
+        let oid_tag = menu.commit_oid.clone();
+        let oid_cp = menu.commit_oid.clone();
+        let oid_rev = menu.commit_oid.clone();
+        let oid_reb = menu.commit_oid.clone();
+        let oid_soft = menu.commit_oid.clone();
+        let oid_mixed = menu.commit_oid.clone();
+        let oid_hard = menu.commit_oid.clone();
+        let oid_copy_full = menu.commit_oid.clone();
+        let short_copy = menu.short_oid.clone();
+        let subject_copy = menu.subject.clone();
+
+        let panel = v_flex()
+            .id("commit-context-menu")
+            .occlude()
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(menu_w)
+            .py_1p5()
+            .rounded_lg()
+            .bg(p.bg_panel)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            // Header: commit short SHA + subject preview
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(p.bg_selected)
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.accent_blue)
+                            .child(menu.short_oid),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_muted)
+                            .child(menu.subject),
+                    ),
+            )
+            // Group 1: Branch & Tag
+            .child(commit_menu_item(
+                "ctx-checkout",
+                l.t("Checkout this commit", "이 커밋 체크아웃"),
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.commit_context_menu = None;
+                    this.checkout_ref(&oid_co, cx);
+                }),
+            ))
+            .child(commit_menu_item(
+                "ctx-create-branch",
+                l.t("Create branch here...", "여기서 새 브랜치 생성..."),
+                false,
+                p,
+                cx.listener(move |this, _, window, cx| {
+                    this.commit_context_menu = None;
+                    this.modal_primary_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    this.modal = ModalKind::CreateBranch {
+                        from_ref: Some(oid_br.clone()),
+                    };
+                    cx.notify();
+                }),
+            ))
+            .child(commit_menu_item(
+                "ctx-create-tag",
+                l.t("Create tag here...", "여기서 새 태그 생성..."),
+                false,
+                p,
+                cx.listener(move |this, _, window, cx| {
+                    this.commit_context_menu = None;
+                    this.modal_primary_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    this.modal_secondary_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    this.modal = ModalKind::CreateTag {
+                        target_oid: oid_tag.clone(),
+                    };
+                    cx.notify();
+                }),
+            ))
+            .child(div().h(px(1.)).mx_2().my_1().bg(p.border_subtle))
+            // Group 2: Cherry-pick, Revert, Interactive Rebase
+            .child(commit_menu_item(
+                "ctx-cherry-pick",
+                l.t("Cherry-pick commit", "체리픽 (Cherry-pick)"),
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.commit_context_menu = None;
+                    this.cherry_pick_commit(&oid_cp, cx);
+                }),
+            ))
+            .child(commit_menu_item(
+                "ctx-revert",
+                l.t("Revert commit", "커밋 되돌리기 (Revert)"),
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.commit_context_menu = None;
+                    this.revert_commit(&oid_rev, cx);
+                }),
+            ))
+            .child(commit_menu_item(
+                "ctx-rebase-i",
+                l.t("Interactive rebase from here...", "여기서 인터랙티브 리베이스..."),
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.commit_context_menu = None;
+                    this.open_interactive_rebase(&oid_reb, cx);
+                }),
+            ))
+            .child(div().h(px(1.)).mx_2().my_1().bg(p.border_subtle))
+            // Group 3: Reset Current Branch
+            .child(commit_menu_item(
+                "ctx-reset-soft",
+                l.t("Reset branch to here (Soft)", "현재 브랜치 리셋 (Soft)"),
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.commit_context_menu = None;
+                    this.reset_to_commit(&oid_soft, ResetMode::Soft, cx);
+                }),
+            ))
+            .child(commit_menu_item(
+                "ctx-reset-mixed",
+                l.t("Reset branch to here (Mixed)", "현재 브랜치 리셋 (Mixed)"),
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.commit_context_menu = None;
+                    this.reset_to_commit(&oid_mixed, ResetMode::Mixed, cx);
+                }),
+            ))
+            .child(commit_menu_item(
+                "ctx-reset-hard",
+                l.t("Reset branch to here (Hard)", "현재 브랜치 리셋 (Hard)"),
+                true,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.commit_context_menu = None;
+                    this.reset_to_commit(&oid_hard, ResetMode::Hard, cx);
+                }),
+            ))
+            .child(div().h(px(1.)).mx_2().my_1().bg(p.border_subtle))
+            // Group 4: Copy utilities
+            .child(commit_menu_item(
+                "ctx-copy-full-sha",
+                l.t("Copy full commit SHA", "전체 커밋 SHA 복사"),
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.commit_context_menu = None;
+                    cx.write_to_clipboard(ClipboardItem::new_string(oid_copy_full.clone()));
+                    this.notify_toast(
+                        ToastKind::Info,
+                        this.language
+                            .t("Copied full commit SHA", "전체 커밋 SHA를 복사했습니다"),
+                        cx,
+                    );
+                }),
+            ))
+            .child(commit_menu_item(
+                "ctx-copy-short-sha",
+                l.t("Copy short SHA", "짧은 SHA 복사"),
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.commit_context_menu = None;
+                    cx.write_to_clipboard(ClipboardItem::new_string(short_copy.clone()));
+                    this.notify_toast(
+                        ToastKind::Info,
+                        this.language
+                            .t("Copied short SHA", "짧은 커밋 SHA를 복사했습니다"),
+                        cx,
+                    );
+                }),
+            ))
+            .child(commit_menu_item(
+                "ctx-copy-msg",
+                l.t("Copy commit message", "커밋 메시지 복사"),
+                false,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.commit_context_menu = None;
+                    cx.write_to_clipboard(ClipboardItem::new_string(subject_copy.clone()));
+                    this.notify_toast(
+                        ToastKind::Info,
+                        this.language
+                            .t("Copied commit message", "커밋 메시지를 복사했습니다"),
+                        cx,
+                    );
+                }),
+            ));
+
+        Some(
+            div()
+                .id("commit-menu-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.commit_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.commit_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+}
+
+fn commit_menu_item(
+    id: &'static str,
+    label: &'static str,
+    danger: bool,
+    p: crate::theme::HedgehogPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let fg = if danger { p.accent_red } else { p.text_primary };
+    let hover_bg = if danger { p.diff_del_bg } else { p.bg_hover };
+    h_flex()
+        .id(id)
+        .h(px(27.))
+        .mx_1()
+        .px_2p5()
+        .rounded_md()
+        .items_center()
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(on_click)
+        .child(label)
 }
 
 /// Interactive top navigation menu pill sitting in pure HTCLIENT space.

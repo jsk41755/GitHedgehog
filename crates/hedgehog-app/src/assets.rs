@@ -8,7 +8,7 @@ pub const HEDGEHOG_LOGO_SVG: &str = "icons/hedgehog.svg";
 #[allow(dead_code)]
 pub const HEDGEHOG_MARK_SVG: &str = "icons/hedgehog-mark.svg";
 
-const HEDGEHOG_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/icons/app-icon.png");
+pub const HEDGEHOG_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/icons/app-icon.png");
 const HEDGEHOG_LOGO_BYTES: &[u8] = include_bytes!("../../../assets/icons/hedgehog.svg");
 const HEDGEHOG_MARK_BYTES: &[u8] = include_bytes!("../../../assets/icons/hedgehog-mark.svg");
 

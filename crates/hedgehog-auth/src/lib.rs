@@ -9,5 +9,5 @@ pub use github::{
 };
 pub use integrations::{LaunchpadItem, ProviderKind};
 pub use keyring_store::KeyringStore;
-pub use supabase::{AuthSession, CloudClient, CloudPatchRecord, WorkspaceRecord};
+pub use supabase::{AuthSession, CloudClient, CloudPatchRecord, OAuthCallbackUiOptions, WorkspaceRecord};
 pub use supabase_config::AppBackendConfig;

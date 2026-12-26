@@ -84,6 +84,14 @@ pub struct ToastMessage {
 }
 
 #[derive(Debug, Clone)]
+pub struct CommitContextMenu {
+    pub commit_oid: String,
+    pub short_oid: String,
+    pub subject: String,
+    pub position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SidebarSections {
     pub branches: bool,
     pub tags: bool,
@@ -302,6 +310,7 @@ pub struct GitHedgehogApp {
     pub active_repo_idx: usize,
     pub show_terminal: bool,
     pub modal: ModalKind,
+    pub commit_context_menu: Option<CommitContextMenu>,
     pub toast: Option<ToastMessage>,
     pub is_busy: bool,
     pub busy_label: String,
@@ -330,8 +339,24 @@ impl GitHedgehogApp {
         );
 
         let backend_config = AppBackendConfig::load_from_code();
-        let github_token: Option<String> = None;
-        let github_username: Option<String> = None;
+        // Synchronously read cached OS Keyring session before first frame so already-signed-in
+        // users never see a startup flash of the Login modal.
+        let cached_session = CloudClient::new(backend_config.clone())
+            .load_persisted_session()
+            .filter(|s| s.is_offline_local || s.provider == "github");
+        let has_cached_session = cached_session.is_some();
+        let github_token: Option<String> = cached_session
+            .as_ref()
+            .and_then(|s| s.github_provider_token.clone());
+        let github_username: Option<String> = cached_session
+            .as_ref()
+            .filter(|s| !s.github_username.is_empty())
+            .map(|s| s.github_username.clone());
+        let initial_modal = if has_cached_session {
+            ModalKind::None
+        } else {
+            ModalKind::LoginGate
+        };
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search commits, SHA, author..."));
@@ -465,6 +490,14 @@ impl GitHedgehogApp {
                             app.modal = ModalKind::None;
                         }
                         app.refresh_repo_github_prs(cx);
+                    } else if has_cached_session
+                        && app.auth_session.as_ref().is_some_and(|cur| !cur.is_offline_local)
+                    {
+                        // Persisted token expired and could not be refreshed; prompt sign-in.
+                        app.auth_session = None;
+                        app.github_token = None;
+                        app.github_username = None;
+                        app.modal = ModalKind::LoginGate;
                     }
                     cx.notify();
                 });
@@ -475,7 +508,7 @@ impl GitHedgehogApp {
         Self {
             runtime,
             backend_config,
-            auth_session: None,
+            auth_session: cached_session,
             github_token,
             github_username,
             github_repos: Vec::new(),
@@ -490,7 +523,8 @@ impl GitHedgehogApp {
             open_repos,
             active_repo_idx: 0,
             show_terminal: false,
-            modal: ModalKind::LoginGate,
+            modal: initial_modal,
+            commit_context_menu: None,
             toast: None,
             is_busy: false,
             busy_label: String::new(),
@@ -512,6 +546,18 @@ impl GitHedgehogApp {
 
     pub fn active_repo_mut(&mut self) -> Option<&mut OpenRepoTab> {
         self.open_repos.get_mut(self.active_repo_idx)
+    }
+
+    pub fn select_commit(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo_mut() {
+            repo.selected_commit_idx = Some(idx);
+            repo.selected_commit_file_idx = 0;
+            if let Some(c) = repo.commits.get(idx) {
+                let oid = c.oid.clone();
+                repo.active_commit_diffs = repo.engine.commit_diff(&oid).unwrap_or_default();
+            }
+        }
+        cx.notify();
     }
 
     pub fn notify_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -1596,14 +1642,19 @@ impl GitHedgehogApp {
         cx.notify();
 
         let rt = Arc::clone(&self.runtime);
-        cx.spawn(async move |this, cx| {
-            let focus_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+        let ui_options = hedgehog_auth::OAuthCallbackUiOptions {
+            is_dark: self.palette.is_dark,
+            is_korean: self.language == crate::i18n::AppLanguage::Ko,
+            logo_png_bytes: Some(crate::assets::HEDGEHOG_LOGO_PNG_BYTES),
+            on_focus: Some(Arc::new(|| {
                 crate::deeplink::focus_existing_app_window();
-            });
+            })),
+        };
+        cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
                     let cloud = CloudClient::new(cfg);
-                    let session = cloud.sign_in_github_only_with_focus(Some(focus_cb)).await?;
+                    let session = cloud.sign_in_github_only_with_options(ui_options).await?;
                     let ws = cloud.list_workspaces(&session).await.unwrap_or_default();
                     let patches = cloud.list_cloud_patches(&session).await.unwrap_or_default();
                     let repos = if let Some(ref tok) = session.github_provider_token {
