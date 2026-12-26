@@ -29,10 +29,24 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
             })
             .collect();
 
-        // Incoming edges from the previous row into this row
+        // Incoming edges from the previous row into this row.
+        // Duplicate lanes converging on this commit emit ONLY a smooth MergeIn curve
+        // into `first_lane` (never an extra straight stub terminating in mid-air).
+        let first_match = matching_lanes.first().copied();
         let mut incoming_edges: Vec<GraphEdge> = Vec::new();
         for (lane_i, slot) in active_lanes.iter().enumerate() {
-            if let Some((_, color_idx)) = slot {
+            let Some((_, color_idx)) = slot else { continue };
+            if let Some(target_lane) = first_match
+                && lane_i != target_lane
+                && matching_lanes.contains(&lane_i)
+            {
+                incoming_edges.push(GraphEdge {
+                    from_lane: lane_i,
+                    to_lane: target_lane,
+                    color_idx: *color_idx,
+                    kind: EdgeKind::MergeIn,
+                });
+            } else {
                 incoming_edges.push(GraphEdge {
                     from_lane: lane_i,
                     to_lane: lane_i,
@@ -43,18 +57,11 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
         }
 
         // Determine primary lane and color for this commit
-        let (commit_lane, commit_color) = if let Some(&first_lane) = matching_lanes.first() {
+        let (commit_lane, commit_color) = if let Some(first_lane) = first_match {
             let color = active_lanes[first_lane].as_ref().map(|(_, c)| *c).unwrap_or(0);
-            // Collapse duplicate lanes converging on this commit
+            // Release duplicate lanes that converged into `first_lane` above
             for &dup_lane in matching_lanes.iter().skip(1) {
-                if let Some((_, dup_color)) = active_lanes[dup_lane].take() {
-                    incoming_edges.push(GraphEdge {
-                        from_lane: dup_lane,
-                        to_lane: first_lane,
-                        color_idx: dup_color,
-                        kind: EdgeKind::MergeIn,
-                    });
-                }
+                active_lanes[dup_lane] = None;
             }
             (first_lane, color)
         } else {
@@ -228,5 +235,21 @@ mod tests {
         assert_eq!(commits[1].lane, 1);
         assert_eq!(commits[2].lane, 0);
         assert_eq!(commits[3].lane, 0);
+
+        // Converging duplicate lane 1 on `base` must ONLY emit MergeIn(1 -> 0) and ZERO straight stub on lane 1.
+        let base = &commits[3];
+        assert!(
+            base.incoming_edges
+                .iter()
+                .any(|e| e.from_lane == 1 && e.to_lane == 0 && e.kind == EdgeKind::MergeIn)
+        );
+        assert!(
+            !base
+                .incoming_edges
+                .iter()
+                .any(|e| e.from_lane == 1 && e.to_lane == 1 && e.kind == EdgeKind::Straight),
+            "stray vertical stub emitted on converging duplicate lane: {:?}",
+            base.incoming_edges
+        );
     }
 }

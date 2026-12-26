@@ -161,8 +161,34 @@ pub struct OpenRepoTab {
     pub scroll_handle: UniformListScrollHandle,
 }
 
+/// Send-safe repository snapshot loaded on a background thread so opening a repo
+/// never blocks the UI thread or freezes loading animations.
+pub struct LoadedRepoData {
+    engine: GitEngine,
+    summary: RepoSummary,
+    refs: Vec<GitRef>,
+    remotes: Vec<RemoteInfo>,
+    commits: Vec<CommitNode>,
+    status: WorkingTreeStatus,
+    stashes: Vec<StashEntry>,
+    submodules: Vec<SubmoduleInfo>,
+    worktrees: Vec<WorktreeInfo>,
+    lfs_files: Vec<LfsFileInfo>,
+    hooks: Vec<HookInfo>,
+    watcher: Option<RepoWatcher>,
+    sign_commit: bool,
+    terminals: Vec<TerminalSession>,
+    selected_commit_idx: Option<usize>,
+    active_commit_diffs: Vec<FileDiff>,
+    workspace_view: WorkspaceView,
+}
+
 impl OpenRepoTab {
-    pub fn open(path: PathBuf, gh_user: Option<String>, gh_token: Option<String>) -> anyhow::Result<Self> {
+    pub fn load_data_blocking(
+        path: PathBuf,
+        gh_user: Option<String>,
+        gh_token: Option<String>,
+    ) -> anyhow::Result<LoadedRepoData> {
         let mut engine = GitEngine::open(path)?;
         engine.set_github_token(gh_user, gh_token);
         let summary = engine.summary()?;
@@ -196,26 +222,48 @@ impl OpenRepoTab {
             WorkspaceView::History
         };
 
-        Ok(Self {
+        Ok(LoadedRepoData {
             engine,
             summary,
             refs,
             remotes,
             commits,
-            commit_limit: COMMIT_PAGE_SIZE,
             status,
             stashes,
             submodules,
             worktrees,
             lfs_files,
             hooks,
+            watcher,
+            sign_commit,
+            terminals,
+            selected_commit_idx,
+            active_commit_diffs,
+            workspace_view,
+        })
+    }
+
+    pub fn from_loaded(data: LoadedRepoData) -> Self {
+        Self {
+            engine: data.engine,
+            summary: data.summary,
+            refs: data.refs,
+            remotes: data.remotes,
+            commits: data.commits,
+            commit_limit: COMMIT_PAGE_SIZE,
+            status: data.status,
+            stashes: data.stashes,
+            submodules: data.submodules,
+            worktrees: data.worktrees,
+            lfs_files: data.lfs_files,
+            hooks: data.hooks,
             repo_prs: Vec::new(),
             undo: UndoManager::new(),
-            watcher,
-            workspace_view,
-            selected_commit_idx,
+            watcher: data.watcher,
+            workspace_view: data.workspace_view,
+            selected_commit_idx: data.selected_commit_idx,
             selected_commit_file_idx: 0,
-            active_commit_diffs,
+            active_commit_diffs: data.active_commit_diffs,
             diff_mode: DiffViewMode::Inline,
             active_file_diff: None,
             active_diff_staged: false,
@@ -224,12 +272,18 @@ impl OpenRepoTab {
             active_conflict: None,
             rebase_onto: String::new(),
             rebase_items: Vec::new(),
-            terminals,
+            terminals: data.terminals,
             active_terminal_idx: 0,
             amend_commit: false,
-            sign_commit,
+            sign_commit: data.sign_commit,
             scroll_handle: UniformListScrollHandle::new(),
-        })
+        }
+    }
+
+    pub fn open(path: PathBuf, gh_user: Option<String>, gh_token: Option<String>) -> anyhow::Result<Self> {
+        Ok(Self::from_loaded(Self::load_data_blocking(
+            path, gh_user, gh_token,
+        )?))
     }
 
     pub fn refresh(&mut self, search_query: Option<&str>) {
@@ -308,12 +362,14 @@ pub struct GitHedgehogApp {
     pub sidebar_sections: SidebarSections,
     pub open_repos: Vec<OpenRepoTab>,
     pub active_repo_idx: usize,
+    pub show_new_tab: bool,
     pub show_terminal: bool,
     pub modal: ModalKind,
     pub commit_context_menu: Option<CommitContextMenu>,
     pub toast: Option<ToastMessage>,
     pub is_busy: bool,
     pub busy_label: String,
+    pub loading_repo_label: Option<String>,
     pub auth_attempt_id: u64,
 
     // Shared GPUI Kit Input / Textarea states (NO credential input fields!)
@@ -586,12 +642,14 @@ impl GitHedgehogApp {
             sidebar_sections: SidebarSections::default(),
             open_repos,
             active_repo_idx: 0,
+            show_new_tab: false,
             show_terminal: false,
             modal: initial_modal,
             commit_context_menu: None,
             toast: None,
             is_busy: false,
             busy_label: String::new(),
+            loading_repo_label: None,
             auth_attempt_id: 0,
             search_input,
             commit_summary_input,
@@ -607,11 +665,19 @@ impl GitHedgehogApp {
     }
 
     pub fn active_repo(&self) -> Option<&OpenRepoTab> {
-        self.open_repos.get(self.active_repo_idx)
+        if self.show_new_tab {
+            None
+        } else {
+            self.open_repos.get(self.active_repo_idx)
+        }
     }
 
     pub fn active_repo_mut(&mut self) -> Option<&mut OpenRepoTab> {
-        self.open_repos.get_mut(self.active_repo_idx)
+        if self.show_new_tab {
+            None
+        } else {
+            self.open_repos.get_mut(self.active_repo_idx)
+        }
     }
 
     pub fn select_commit(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -690,49 +756,100 @@ impl GitHedgehogApp {
     }
 
     pub fn open_repo_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        // Resolve the real Git repository root (also supports picking a subfolder or single-child ZIP wrapper).
-        let resolved_root = match GitEngine::open(&path) {
-            Ok(engine) => Some(engine.repo_path),
-            Err(_) => find_single_nested_git_repo(&path),
-        };
-
-        let Some(repo_root) = resolved_root else {
-            if path.is_dir() {
-                // Plain directory (e.g., extracted from a GitHub ZIP download without `.git/`):
-                // offer one-click `git init` or switching to Clone instead of a dead-end error.
-                self.modal = ModalKind::DropNonGitFolder(path);
-                cx.notify();
-            } else {
-                self.notify_toast(
-                    ToastKind::Error,
-                    format!("Cannot open repo: Not a Git repository ({})", path.display()),
-                    cx,
-                );
-            }
-            return;
-        };
-
-        if let Some(idx) = self
-            .open_repos
-            .iter()
-            .position(|r| r.engine.repo_path == repo_root)
-        {
+        // Fast path if the exact path is already open in a tab
+        if let Some(idx) = self.open_repos.iter().position(|r| r.engine.repo_path == path) {
+            self.show_new_tab = false;
             self.active_repo_idx = idx;
             self.active_main_tab = MainTab::Repository;
             cx.notify();
             return;
         }
-        match OpenRepoTab::open(repo_root, self.github_username.clone(), self.github_token.clone()) {
-            Ok(tab) => {
-                let name = tab.summary.name.clone();
-                self.open_repos.push(tab);
-                self.active_repo_idx = self.open_repos.len() - 1;
-                self.active_main_tab = MainTab::Repository;
-                self.refresh_repo_github_prs(cx);
-                self.notify_toast(ToastKind::Success, format!("Opened repository: {name}"), cx);
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Cannot open repo: {e}"), cx),
-        }
+
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let load_label = match self.language {
+            crate::i18n::AppLanguage::En => format!("Opening {display_name}..."),
+            crate::i18n::AppLanguage::Ko => format!("{display_name} 프로젝트를 불러오는 중..."),
+        };
+
+        self.is_busy = true;
+        self.busy_label = load_label.clone();
+        self.loading_repo_label = Some(load_label);
+        cx.notify();
+
+        let gh_user = self.github_username.clone();
+        let gh_token = self.github_token.clone();
+        let rt = Arc::clone(&self.runtime);
+        let original_path = path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || -> anyhow::Result<Option<LoadedRepoData>> {
+                    let resolved_root = match GitEngine::open(&path) {
+                        Ok(engine) => Some(engine.repo_path),
+                        Err(_) => find_single_nested_git_repo(&path),
+                    };
+                    let Some(repo_root) = resolved_root else {
+                        return Ok(None);
+                    };
+                    let loaded = OpenRepoTab::load_data_blocking(repo_root, gh_user, gh_token)?;
+                    Ok(Some(loaded))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.loading_repo_label = None;
+
+                match res {
+                    Ok(Ok(Some(loaded))) => {
+                        let root = loaded.engine.repo_path.clone();
+                        if let Some(idx) = app.open_repos.iter().position(|r| r.engine.repo_path == root) {
+                            app.show_new_tab = false;
+                            app.active_repo_idx = idx;
+                            app.active_main_tab = MainTab::Repository;
+                            cx.notify();
+                            return;
+                        }
+                        let name = loaded.summary.name.clone();
+                        app.open_repos.push(OpenRepoTab::from_loaded(loaded));
+                        app.active_repo_idx = app.open_repos.len() - 1;
+                        app.show_new_tab = false;
+                        app.active_main_tab = MainTab::Repository;
+                        app.refresh_repo_github_prs(cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            match app.language {
+                                crate::i18n::AppLanguage::En => format!("Opened repository: {name}"),
+                                crate::i18n::AppLanguage::Ko => format!("저장소를 열었습니다: {name}"),
+                            },
+                            cx,
+                        );
+                    }
+                    Ok(Ok(None)) => {
+                        if original_path.is_dir() {
+                            app.modal = ModalKind::DropNonGitFolder(original_path);
+                            cx.notify();
+                        } else {
+                            app.notify_toast(
+                                ToastKind::Error,
+                                format!(
+                                    "Cannot open repo: Not a Git repository ({})",
+                                    original_path.display()
+                                ),
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cannot open repo: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_repo_dialog(&mut self, cx: &mut Context<Self>) {
@@ -775,66 +892,160 @@ impl GitHedgehogApp {
 
     pub fn init_and_open_path(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.modal = ModalKind::None;
-        match GitEngine::init_repo(&folder, "main") {
-            Ok(_) => self.open_repo_path(folder, cx),
-            Err(e) => self.notify_toast(ToastKind::Error, format!("git init failed: {e}"), cx),
-        }
+        let display_name = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| folder.display().to_string());
+        let label = match self.language {
+            crate::i18n::AppLanguage::En => format!("Initializing {display_name}..."),
+            crate::i18n::AppLanguage::Ko => format!("{display_name} Git 저장소 초기화 중..."),
+        };
+        self.is_busy = true;
+        self.busy_label = label.clone();
+        self.loading_repo_label = Some(label);
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let folder_init = folder.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || GitEngine::init_repo(&folder_init, "main"))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.loading_repo_label = None;
+                match res {
+                    Ok(Ok(_)) => app.open_repo_path(folder, cx),
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("git init failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Handles OS file/folder Drag & Drop onto the GitHedgehog window.
-    /// - Single or multiple Git repositories (or files inside them) open immediately in tabs.
-    /// - A non-Git project folder offers one-click `git init` and open.
+    /// - Single or multiple Git repositories (or files inside them) open asynchronously in tabs.
+    /// - A non-Git project folder offers one-click `git init` or Clone.
     pub fn handle_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
 
-        let mut opened_count = 0usize;
-        let mut first_non_git_dir: Option<PathBuf> = None;
-        let mut seen_roots: Vec<PathBuf> = Vec::new();
+        let label = match self.language {
+            crate::i18n::AppLanguage::En => "Loading dropped project...".to_string(),
+            crate::i18n::AppLanguage::Ko => "드롭한 프로젝트를 불러오는 중...".to_string(),
+        };
+        self.is_busy = true;
+        self.busy_label = label.clone();
+        self.loading_repo_label = Some(label);
+        cx.notify();
 
-        for raw in paths {
-            let candidate = if raw.is_file() {
-                raw.parent().map(PathBuf::from)
-            } else if raw.is_dir() {
-                Some(raw.clone())
-            } else {
-                None
-            };
-            let Some(dir) = candidate else { continue };
+        let owned_paths: Vec<PathBuf> = paths.to_vec();
+        let gh_user = self.github_username.clone();
+        let gh_token = self.github_token.clone();
+        let rt = Arc::clone(&self.runtime);
 
-            match GitEngine::open(&dir)
-                .ok()
-                .map(|e| e.repo_path)
-                .or_else(|| find_single_nested_git_repo(&dir))
-            {
-                Some(root) => {
-                    if !seen_roots.contains(&root) {
-                        seen_roots.push(root.clone());
-                        self.open_repo_path(root, cx);
-                        opened_count += 1;
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn_blocking(move || {
+                    let mut loaded_tabs: Vec<LoadedRepoData> = Vec::new();
+                    let mut first_non_git_dir: Option<PathBuf> = None;
+                    let mut seen_roots: Vec<PathBuf> = Vec::new();
+
+                    for raw in owned_paths {
+                        let candidate = if raw.is_file() {
+                            raw.parent().map(PathBuf::from)
+                        } else if raw.is_dir() {
+                            Some(raw)
+                        } else {
+                            None
+                        };
+                        let Some(dir) = candidate else { continue };
+
+                        match GitEngine::open(&dir)
+                            .ok()
+                            .map(|e| e.repo_path)
+                            .or_else(|| find_single_nested_git_repo(&dir))
+                        {
+                            Some(root) => {
+                                if !seen_roots.contains(&root) {
+                                    seen_roots.push(root.clone());
+                                    if let Ok(data) = OpenRepoTab::load_data_blocking(
+                                        root,
+                                        gh_user.clone(),
+                                        gh_token.clone(),
+                                    ) {
+                                        loaded_tabs.push(data);
+                                    }
+                                }
+                            }
+                            None => {
+                                if first_non_git_dir.is_none() {
+                                    first_non_git_dir = Some(dir);
+                                }
+                            }
+                        }
                     }
-                }
-                None => {
-                    if first_non_git_dir.is_none() {
-                        first_non_git_dir = Some(dir);
-                    }
-                }
-            }
-        }
 
-        if opened_count > 1 {
-            self.notify_toast(
-                ToastKind::Success,
-                format!("Opened {opened_count} repositories via Drag & Drop"),
-                cx,
-            );
-        } else if opened_count == 0
-            && let Some(dir) = first_non_git_dir
-        {
-            self.modal = ModalKind::DropNonGitFolder(dir);
-            cx.notify();
-        }
+                    (loaded_tabs, first_non_git_dir)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.loading_repo_label = None;
+
+                let Ok((loaded_tabs, first_non_git_dir)) = result else {
+                    cx.notify();
+                    return;
+                };
+
+                let mut opened_count = 0usize;
+                let mut last_name = String::new();
+                for data in loaded_tabs {
+                    let root = data.engine.repo_path.clone();
+                    last_name = data.summary.name.clone();
+                    if let Some(idx) = app.open_repos.iter().position(|r| r.engine.repo_path == root) {
+                        app.active_repo_idx = idx;
+                    } else {
+                        app.open_repos.push(OpenRepoTab::from_loaded(data));
+                        app.active_repo_idx = app.open_repos.len() - 1;
+                    }
+                    opened_count += 1;
+                }
+
+                if opened_count > 0 {
+                    app.show_new_tab = false;
+                    app.active_main_tab = MainTab::Repository;
+                    app.refresh_repo_github_prs(cx);
+                    let msg = if opened_count > 1 {
+                        match app.language {
+                            crate::i18n::AppLanguage::En => {
+                                format!("Opened {opened_count} repositories via Drag & Drop")
+                            }
+                            crate::i18n::AppLanguage::Ko => {
+                                format!("드래그 앤 드롭으로 저장소 {opened_count}개를 열었습니다")
+                            }
+                        }
+                    } else {
+                        match app.language {
+                            crate::i18n::AppLanguage::En => format!("Opened repository: {last_name}"),
+                            crate::i18n::AppLanguage::Ko => format!("저장소를 열었습니다: {last_name}"),
+                        }
+                    };
+                    app.notify_toast(ToastKind::Success, msg, cx);
+                } else if let Some(dir) = first_non_git_dir {
+                    app.modal = ModalKind::DropNonGitFolder(dir);
+                    cx.notify();
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn clone_repository(&mut self, url: String, cx: &mut Context<Self>) {
@@ -870,8 +1081,13 @@ impl GitHedgehogApp {
             let dest = parent.join(&repo_name);
 
             let _ = this.update(cx, |app, cx| {
+                let label = match app.language {
+                    crate::i18n::AppLanguage::En => format!("Cloning {repo_name}..."),
+                    crate::i18n::AppLanguage::Ko => format!("{repo_name} 저장소를 클론하는 중..."),
+                };
                 app.is_busy = true;
-                app.busy_label = format!("Cloning {repo_name}...");
+                app.busy_label = label.clone();
+                app.loading_repo_label = Some(label);
                 app.modal = ModalKind::None;
                 cx.notify();
             });
@@ -883,6 +1099,7 @@ impl GitHedgehogApp {
             let _ = this.update(cx, |app, cx| {
                 app.is_busy = false;
                 app.busy_label.clear();
+                app.loading_repo_label = None;
                 match res {
                     Ok(Ok(_)) => app.open_repo_path(dest, cx),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Clone failed: {e}"), cx),

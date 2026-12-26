@@ -742,14 +742,14 @@ fn render_callback_html(ui: &OAuthCallbackUiOptions, error: Option<&str>, auto_o
             .replace('<', "&lt;")
             .replace('>', "&gt;")
     } else if ui.is_korean {
-        "GitHub 계정 인증이 완료되었습니다.<br />아래 버튼을 눌러 <strong>GitHedgehog</strong> 앱으로 바로 돌아가세요.".to_string()
+        "GitHub 계정 인증이 완료되었습니다.<br /><strong>GitHedgehog</strong> 앱으로 자동 전환되며, 이제 이 브라우저 탭을 닫으셔도 됩니다.".to_string()
     } else {
-        "Your GitHub account is connected.<br />Click below to jump straight back to <strong>GitHedgehog</strong>.".to_string()
+        "Your GitHub account is connected.<br /><strong>GitHedgehog</strong> has been brought to the front. You can close this browser tab.".to_string()
     };
     let btn_open = if ui.is_korean {
-        "GitHedgehog 앱으로 이동하기"
+        "GitHedgehog 창 앞으로 가져오기"
     } else {
-        "Open GitHedgehog"
+        "Focus GitHedgehog Window"
     };
     let btn_close = if ui.is_korean {
         "이 탭 닫기"
@@ -757,14 +757,14 @@ fn render_callback_html(ui: &OAuthCallbackUiOptions, error: Option<&str>, auto_o
         "Close This Tab"
     };
     let hint_default = if ui.is_korean {
-        "자동으로 전환되지 않으면 위 버튼을 눌러 주세요."
+        "앱 창이 자동으로 앞으로 오지 않았다면 위 버튼을 눌러 주세요."
     } else {
-        "If the app did not come to the front automatically, click the button above."
+        "If the app window did not come to the front, click the button above."
     };
     let hint_opening = if ui.is_korean {
-        "GitHedgehog 앱 창을 앞으로 가져오는 중입니다..."
+        "GitHedgehog 창을 앞으로 가져왔습니다."
     } else {
-        "Bringing GitHedgehog to the front..."
+        "Brought GitHedgehog window to the front."
     };
 
     let favicon_tag = logo_data_uri
@@ -780,7 +780,7 @@ fn render_callback_html(ui: &OAuthCallbackUiOptions, error: Option<&str>, auto_o
         .map(|u| format!(r#"<img class="logo" src="{u}" alt="GitHedgehog" width="76" height="76" />"#))
         .unwrap_or_default();
     let auto_script = if auto_open {
-        "window.addEventListener('load', function () { setTimeout(function () { triggerFocus(); window.location.href = 'githedgehog://auth-complete'; }, 300); });"
+        "window.addEventListener('load', function () { triggerFocus(); });"
     } else {
         ""
     };
@@ -923,7 +923,7 @@ fn render_callback_html(ui: &OAuthCallbackUiOptions, error: Option<&str>, auto_o
       <h1>{heading}</h1>
       <p>{body_msg}</p>
       <div class="actions">
-        <a id="open-app" class="btn-primary" href="githedgehog://auth-complete" onclick="return openApp(event)">{btn_open}</a>
+        <button id="open-app" class="btn-primary" type="button" onclick="openApp()">{btn_open}</button>
         <button class="btn-secondary" type="button" onclick="window.close()">{btn_close}</button>
       </div>
       <div id="status" class="hint">{hint_default}</div>
@@ -933,13 +933,10 @@ fn render_callback_html(ui: &OAuthCallbackUiOptions, error: Option<&str>, auto_o
     function triggerFocus() {{
       try {{ fetch('/focus', {{ method: 'POST', keepalive: true }}).catch(function () {{}}); }} catch (_) {{}}
     }}
-    function openApp(e) {{
-      if (e) e.preventDefault();
+    function openApp() {{
       triggerFocus();
-      window.location.href = 'githedgehog://auth-complete';
       var st = document.getElementById('status');
       if (st) st.textContent = '{hint_opening}';
-      return false;
     }}
     {auto_script}
   </script>

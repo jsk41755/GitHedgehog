@@ -14,6 +14,7 @@ use crate::views::{
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -43,10 +44,11 @@ impl Render for GitHedgehogApp {
             .child(self.render_window_titlebar())
             // 2. Top Repository Tab Bar & Main Menu Strip (100% HTCLIENT space -> instant single left-click!)
             .child(self.render_top_tab_and_nav_bar(cx))
-            // 3. Big-Icon Git Action Toolbar (when viewing Repository)
-            .when(self.active_main_tab == MainTab::Repository, |el| {
-                el.child(self.render_action_toolbar(cx))
-            })
+            // 3. Big-Icon Git Action Toolbar (when viewing an open Repository tab)
+            .when(
+                self.active_main_tab == MainTab::Repository && self.active_repo().is_some(),
+                |el| el.child(self.render_action_toolbar(cx)),
+            )
             // 4. Main Content Area
             .child(
                 div()
@@ -65,7 +67,9 @@ impl Render for GitHedgehogApp {
             .child(self.render_status_bar(cx))
             // 6. Commit Right-Click Context Menu Layer
             .children(self.render_commit_context_menu(window, cx))
-            // 7. Modal Layer
+            // 7. Animated Project Loading Overlay Layer
+            .children(self.render_loading_overlay())
+            // 8. Modal Layer
             .children(render_modal_overlay(self, cx))
     }
 }
@@ -130,12 +134,14 @@ impl GitHedgehogApp {
                     .gap_1()
                     .overflow_hidden()
                     .children(self.open_repos.iter().enumerate().map(|(i, repo)| {
-                        let is_active =
-                            self.active_main_tab == MainTab::Repository && i == self.active_repo_idx;
+                        let is_active = self.active_main_tab == MainTab::Repository
+                            && !self.show_new_tab
+                            && i == self.active_repo_idx;
                         let name = repo.summary.name.clone();
                         let dirty = repo.status.total_changes();
                         h_flex()
                             .id(("repo-tab", i))
+                            .flex_shrink_0()
                             .h(px(30.))
                             .px_3()
                             .gap_1p5()
@@ -147,6 +153,7 @@ impl GitHedgehogApp {
                             .border_color(if is_active { p.accent_blue } else { p.border })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.show_new_tab = false;
                                 this.active_repo_idx = i;
                                 this.active_main_tab = MainTab::Repository;
                                 cx.notify();
@@ -186,9 +193,10 @@ impl GitHedgehogApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if i < this.open_repos.len() {
                                             this.open_repos.remove(i);
-                                            if this.active_repo_idx >= this.open_repos.len()
-                                                && !this.open_repos.is_empty()
-                                            {
+                                            if this.open_repos.is_empty() {
+                                                this.active_repo_idx = 0;
+                                                this.show_new_tab = false;
+                                            } else if this.active_repo_idx >= this.open_repos.len() {
                                                 this.active_repo_idx = this.open_repos.len() - 1;
                                             }
                                             cx.notify();
@@ -196,17 +204,77 @@ impl GitHedgehogApp {
                                     })),
                             )
                     }))
+                    // Active "New Tab" pill when adding another project via the welcome screen
+                    .when(self.show_new_tab && !self.open_repos.is_empty(), |row| {
+                        let is_new_active = self.active_main_tab == MainTab::Repository;
+                        row.child(
+                            h_flex()
+                                .id("repo-tab-new-active")
+                                .flex_shrink_0()
+                                .h(px(30.))
+                                .px_3()
+                                .gap_1p5()
+                                .rounded_t_md()
+                                .items_center()
+                                .bg(if is_new_active {
+                                    p.bg_toolbar
+                                } else {
+                                    p.bg_elevated
+                                })
+                                .border_t_2()
+                                .border_x_1()
+                                .border_color(if is_new_active { p.accent_blue } else { p.border })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_main_tab = MainTab::Repository;
+                                    this.show_new_tab = true;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(l.t("New Tab", "새 탭")),
+                                )
+                                .child(Button::new("close-new-tab").ghost().xsmall().label("×").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_new_tab = false;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                    })
+                    // `+` Button to open the welcome / drag-and-drop start screen anytime
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .h(px(30.))
                             .items_center()
                             .gap_1()
                             .pl_1()
+                            .when(!self.show_new_tab && !self.open_repos.is_empty(), |row| {
+                                row.child(
+                                    Button::new("tab-new-welcome")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("+")
+                                        .tooltip(l.t(
+                                            "New Tab — Drag & drop, open, clone, or create a repository",
+                                            "새 탭 — 프로젝트 드래그 앤 드롭, 열기, 클론 또는 생성",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_new_tab = true;
+                                            this.active_main_tab = MainTab::Repository;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("tab-open-repo")
                                     .ghost()
                                     .xsmall()
-                                    .label(l.t("+ Open", "+ 열기"))
+                                    .label(l.t("Open", "열기"))
                                     .on_click(cx.listener(|this, _, _, cx| this.open_repo_dialog(cx))),
                             )
                             .child(
@@ -582,10 +650,14 @@ impl GitHedgehogApp {
     }
 
     fn render_repository_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let view_mode = self
-            .active_repo()
-            .map(|r| r.workspace_view)
-            .unwrap_or(WorkspaceView::History);
+        let Some(repo) = self.active_repo() else {
+            // New Tab / No open repositories: show full-width Welcome + Drag & Drop start canvas
+            return v_flex()
+                .size_full()
+                .child(render_history_view(self, cx))
+                .into_any_element();
+        };
+        let view_mode = repo.workspace_view;
 
         v_flex()
             .size_full()
@@ -605,9 +677,61 @@ impl GitHedgehogApp {
                     })),
             )
             // Optional Bottom Dockable Terminal
-            .when(self.show_terminal && self.active_repo().is_some(), |el| {
-                el.child(render_terminal_panel(self, cx))
-            })
+            .when(self.show_terminal, |el| el.child(render_terminal_panel(self, cx)))
+            .into_any_element()
+    }
+
+    fn render_loading_overlay(&self) -> Option<AnyElement> {
+        let label = self.loading_repo_label.clone()?;
+        let p = self.palette;
+        let l = self.language;
+
+        Some(
+            div()
+                .id("repo-loading-overlay")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0A122277))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    v_flex()
+                        .w(px(340.))
+                        .px_6()
+                        .py_5()
+                        .gap_3()
+                        .items_center()
+                        .rounded_xl()
+                        .bg(p.bg_panel)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow_lg()
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(img(HEDGEHOG_LOGO_PNG).size(px(34.)).rounded(px(8.)))
+                                .child(Spinner::new().large().color(p.accent_blue)),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .text_center()
+                                .child(label),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).text_center().child(l.t(
+                            "Loading repository graph, branches, and working tree...",
+                            "커밋 그래프, 브랜치 및 파일 상태를 불러오는 중입니다...",
+                        ))),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -669,9 +793,11 @@ impl GitHedgehogApp {
                     )
                     .when(self.is_busy, |row| {
                         row.child(
-                            div()
-                                .text_color(p.accent_blue)
-                                .child(format!("⟳ {}", self.busy_label)),
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(Spinner::new().xsmall().color(p.accent_blue))
+                                .child(div().text_color(p.accent_blue).child(self.busy_label.clone())),
                         )
                     })
                     .children(toast_el),
