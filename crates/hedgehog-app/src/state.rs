@@ -324,6 +324,7 @@ pub struct GitHedgehogApp {
     pub terminal_input: Entity<InputState>,
     pub modal_primary_input: Entity<InputState>,
     pub modal_secondary_input: Entity<InputState>,
+    pub clone_search_input: Entity<InputState>,
     pub command_palette_input: Entity<InputState>,
 
     pub _subscriptions: Vec<Subscription>,
@@ -376,9 +377,13 @@ impl GitHedgehogApp {
         let terminal_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Enter git or shell command and press Enter...")
         });
-        let modal_primary_input = cx.new(|cx| InputState::new(window, cx).placeholder("Enter value..."));
+        let modal_primary_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://github.com/owner/repo.git"));
         let modal_secondary_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional details..."));
+        let clone_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search your GitHub repositories (name, owner)...")
+        });
         let command_palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Type command (fetch, pull, push, branch, stash, terminal, theme)...")
@@ -406,6 +411,55 @@ impl GitHedgehogApp {
             |this, _state, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Change) {
                     this.refresh_active_repo(cx);
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &clone_search_input,
+            window,
+            |_this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &modal_primary_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } if this.modal == ModalKind::CloneRepo => {
+                    let val = state.read(cx).value().trim().to_string();
+                    if val.contains("://") || val.starts_with("git@") {
+                        this.clone_repository(val, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &modal_secondary_input,
+            window,
+            |_this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &command_palette_input,
+            window,
+            |_this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             },
         ));
@@ -546,6 +600,7 @@ impl GitHedgehogApp {
             terminal_input,
             modal_primary_input,
             modal_secondary_input,
+            clone_search_input,
             command_palette_input,
             _subscriptions: subscriptions,
         }
@@ -603,14 +658,71 @@ impl GitHedgehogApp {
 
     // --- Repository Opening / Cloning / Refreshing ---
 
+    pub fn open_clone_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal_primary_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.clone_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.modal = ModalKind::CloneRepo;
+        if self.github_token.is_some() && self.github_repos.is_empty() {
+            self.refresh_github_repos(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_github_repos(&mut self, cx: &mut Context<Self>) {
+        let Some(token) = self.github_token.clone() else {
+            return;
+        };
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { GitHubClient::new().list_repositories(&token).await })
+                .await;
+            if let Ok(Ok(repos)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    app.github_repos = repos;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn open_repo_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if let Some(idx) = self.open_repos.iter().position(|r| r.engine.repo_path == path) {
+        // Resolve the real Git repository root (also supports picking a subfolder or single-child ZIP wrapper).
+        let resolved_root = match GitEngine::open(&path) {
+            Ok(engine) => Some(engine.repo_path),
+            Err(_) => find_single_nested_git_repo(&path),
+        };
+
+        let Some(repo_root) = resolved_root else {
+            if path.is_dir() {
+                // Plain directory (e.g., extracted from a GitHub ZIP download without `.git/`):
+                // offer one-click `git init` or switching to Clone instead of a dead-end error.
+                self.modal = ModalKind::DropNonGitFolder(path);
+                cx.notify();
+            } else {
+                self.notify_toast(
+                    ToastKind::Error,
+                    format!("Cannot open repo: Not a Git repository ({})", path.display()),
+                    cx,
+                );
+            }
+            return;
+        };
+
+        if let Some(idx) = self
+            .open_repos
+            .iter()
+            .position(|r| r.engine.repo_path == repo_root)
+        {
             self.active_repo_idx = idx;
             self.active_main_tab = MainTab::Repository;
             cx.notify();
             return;
         }
-        match OpenRepoTab::open(path, self.github_username.clone(), self.github_token.clone()) {
+        match OpenRepoTab::open(repo_root, self.github_username.clone(), self.github_token.clone()) {
             Ok(tab) => {
                 let name = tab.summary.name.clone();
                 self.open_repos.push(tab);
@@ -691,16 +803,19 @@ impl GitHedgehogApp {
             };
             let Some(dir) = candidate else { continue };
 
-            match GitEngine::open(&dir) {
-                Ok(engine) => {
-                    let root = engine.repo_path;
+            match GitEngine::open(&dir)
+                .ok()
+                .map(|e| e.repo_path)
+                .or_else(|| find_single_nested_git_repo(&dir))
+            {
+                Some(root) => {
                     if !seen_roots.contains(&root) {
                         seen_roots.push(root.clone());
                         self.open_repo_path(root, cx);
                         opened_count += 1;
                     }
                 }
-                Err(_) => {
+                None => {
                     if first_non_git_dir.is_none() {
                         first_non_git_dir = Some(dir);
                     }
@@ -2098,4 +2213,23 @@ impl GitHedgehogApp {
             Err(e) => self.notify_toast(ToastKind::Error, format!("Apply patch failed: {e}"), cx),
         }
     }
+}
+
+/// If the user picked an archive-extraction wrapper directory (e.g. `repo-main/repo-main`)
+/// whose sole subdirectory is a valid Git repository, automatically locate that inner root.
+fn find_single_nested_git_repo(dir: &std::path::Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut subdirs = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.file_name().is_none_or(|n| n != "__MACOSX"));
+
+    let first = subdirs.next()?;
+    if subdirs.next().is_some() {
+        return None;
+    }
+    GitEngine::open(&first).ok().map(|e| e.repo_path)
 }

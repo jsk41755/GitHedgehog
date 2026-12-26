@@ -1024,10 +1024,7 @@ fn render_empty_repo_welcome(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 .small()
                                 .label(l.t("Clone Repository", "저장소 클론"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.modal_primary_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.modal = ModalKind::CloneRepo;
-                                    cx.notify();
+                                    this.open_clone_modal(window, cx);
                                 })),
                         )
                         .child(

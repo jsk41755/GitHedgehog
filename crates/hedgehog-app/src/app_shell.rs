@@ -215,10 +215,7 @@ impl GitHedgehogApp {
                                     .xsmall()
                                     .label(l.t("Clone", "클론"))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.modal_primary_input
-                                            .update(cx, |s, cx| s.set_value("", window, cx));
-                                        this.modal = ModalKind::CloneRepo;
-                                        cx.notify();
+                                        this.open_clone_modal(window, cx);
                                     })),
                             )
                             .child(

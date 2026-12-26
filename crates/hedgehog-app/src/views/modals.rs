@@ -2,7 +2,7 @@ use crate::assets::HEDGEHOG_LOGO_PNG;
 use crate::state::{GitHedgehogApp, MainTab, ModalKind};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hedgehog_core::RefKind;
@@ -104,7 +104,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                 .unwrap_or_else(|| folder_display.clone());
             let folder_init = folder.clone();
             v_flex()
-                .w(px(460.))
+                .w(px(500.))
                 .p_5()
                 .gap_3()
                 .rounded_xl()
@@ -131,10 +131,10 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         .text_color(p.text_muted)
                         .child(match l {
                             crate::i18n::AppLanguage::En => format!(
-                                "Path: {folder_display}\nInitialize a new Git repository (git init -b main) and open it now?"
+                                "Path: {folder_display}\n\nFolders extracted from a GitHub ZIP download do not include a .git history directory.\n• Initialize this folder as a new Git repository (git init -b main) to open it immediately, or\n• Use Clone Repository if you need the full Git commit history and remote tracking."
                             ),
                             crate::i18n::AppLanguage::Ko => format!(
-                                "폴더 경로: {folder_display}\n이 폴더를 새 Git 저장소(git init -b main)로 초기화하고 바로 열까요?"
+                                "폴더 경로: {folder_display}\n\nGitHub에서 ZIP으로 다운로드해 압축을 푼 폴더에는 .git 기록 폴더가 포함되어 있지 않습니다.\n• 이 폴더를 새 Git 저장소(git init -b main)로 초기화하여 바로 열거나,\n• 기존 커밋 히스토리와 원격 저장소 연결이 필요하면 '저장소 클론'을 사용해 보세요."
                             ),
                         }),
                 )
@@ -150,6 +150,15 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.modal = ModalKind::None;
                                     cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("drop-open-clone")
+                                .secondary()
+                                .small()
+                                .label(l.t("Clone Instead...", "저장소 클론..."))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_clone_modal(window, cx);
                                 })),
                         )
                         .child(
@@ -441,8 +450,60 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
 
 fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
-    let gh_repos = app.github_repos.clone();
+    let l = app.language;
+    let total_repos = app.github_repos.len();
     let gh_connected = app.github_token.is_some();
+
+    let primary_val = app.modal_primary_input.read(cx).value().trim().to_string();
+    let search_val = app.clone_search_input.read(cx).value().trim().to_string();
+    // Filter using the dedicated repository search box, or fall back to the URL field if the user
+    // typed a plain search keyword (not a full URL) there.
+    let active_filter = if !search_val.is_empty() {
+        search_val.to_lowercase()
+    } else if !primary_val.is_empty() && !primary_val.contains("://") && !primary_val.starts_with("git@") {
+        primary_val.to_lowercase()
+    } else {
+        String::new()
+    };
+
+    let filtered_repos: Vec<_> = app
+        .github_repos
+        .iter()
+        .filter(|repo| {
+            if active_filter.is_empty() {
+                return true;
+            }
+            let visibility = if repo.private { "private" } else { "public" };
+            repo.full_name.to_lowercase().contains(&active_filter)
+                || repo.name.to_lowercase().contains(&active_filter)
+                || repo.clone_url.to_lowercase().contains(&active_filter)
+                || repo
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.to_lowercase().contains(&active_filter))
+                || visibility.contains(&active_filter)
+        })
+        .cloned()
+        .collect();
+
+    let repo_header_label = if active_filter.is_empty() {
+        match l {
+            crate::i18n::AppLanguage::En => format!("YOUR GITHUB REPOSITORIES ({total_repos})"),
+            crate::i18n::AppLanguage::Ko => format!("내 GitHub 저장소 ({total_repos})"),
+        }
+    } else {
+        match l {
+            crate::i18n::AppLanguage::En => {
+                format!(
+                    "YOUR GITHUB REPOSITORIES ({} / {total_repos})",
+                    filtered_repos.len()
+                )
+            }
+            crate::i18n::AppLanguage::Ko => {
+                format!("내 GitHub 저장소 ({} / {total_repos})", filtered_repos.len())
+            }
+        }
+    };
 
     v_flex()
         .w(px(560.))
@@ -461,7 +522,10 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                         .text_base()
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.text_primary)
-                        .child("Clone Repository (Public & GitHub Private)"),
+                        .child(l.t(
+                            "Clone Repository (Public & GitHub Private)",
+                            "저장소 클론 (공개 및 GitHub 비공개)",
+                        )),
                 )
                 .child(
                     Button::new("clone-close")
@@ -474,59 +538,126 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                         })),
                 ),
         )
-        .child(Input::new(&app.modal_primary_input).small())
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child(l.t("Repository URL (HTTPS or SSH)", "저장소 URL (HTTPS 또는 SSH)")),
+                )
+                .child(Input::new(&app.modal_primary_input).small()),
+        )
         .child(
             h_flex()
                 .justify_between()
                 .items_center()
-                .child(
+                .child(if gh_connected {
                     Button::new("clone-gh-auth")
                         .secondary()
                         .xsmall()
-                        .label(if gh_connected {
-                            "GitHub Connected ✓ (Private Repos Ready)"
-                        } else {
-                            "Sign in with GitHub for Private Repos"
-                        })
+                        .disabled(true)
+                        .label(l.t(
+                            "GitHub Connected ✓ (Private Repos Ready)",
+                            "GitHub 연결됨 ✓ (Private 저장소 사용 가능)",
+                        ))
+                        .into_any_element()
+                } else {
+                    Button::new("clone-gh-auth")
+                        .secondary()
+                        .xsmall()
+                        .label(l.t(
+                            "Sign in with GitHub for Private Repos",
+                            "Private 저장소 접근을 위해 GitHub 로그인",
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sign_in_with_github(cx);
-                        })),
-                )
+                        }))
+                        .into_any_element()
+                })
                 .child(
                     Button::new("clone-submit")
                         .primary()
                         .small()
-                        .label("Choose Folder & Clone")
+                        .label(l.t("Choose Folder & Clone", "폴더 선택 후 클론"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let url = this.modal_primary_input.read(cx).value().to_string();
                             this.clone_repository(url, cx);
                         })),
                 ),
         )
-        .when(!gh_repos.is_empty(), |el| {
+        .when(gh_connected || total_repos > 0, |el| {
+            let empty_msg = if total_repos == 0 {
+                l.t(
+                    "Loading GitHub repositories...",
+                    "GitHub 저장소 목록을 불러오는 중입니다...",
+                )
+                .to_string()
+            } else {
+                match l {
+                    crate::i18n::AppLanguage::En => {
+                        format!("No repositories match '{active_filter}'.")
+                    }
+                    crate::i18n::AppLanguage::Ko => {
+                        format!("'{active_filter}'와 일치하는 저장소가 없습니다.")
+                    }
+                }
+            };
+            let selected_url = primary_val.clone();
+
             el.child(
                 v_flex()
-                    .mt_2()
-                    .gap_1()
+                    .mt_1()
+                    .gap_1p5()
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_muted)
-                            .child(format!("YOUR GITHUB REPOSITORIES ({})", gh_repos.len())),
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text_muted)
+                                    .child(repo_header_label),
+                            )
+                            .child(
+                                Button::new("clone-gh-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("↻")
+                                    .tooltip(l.t("Refresh GitHub repositories", "GitHub 저장소 새로고침"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_github_repos(cx);
+                                    })),
+                            ),
                     )
+                    .child(Input::new(&app.clone_search_input).xsmall())
                     .child(
                         div()
                             .id("clone-gh-repos-scroll")
                             .w_full()
-                            .h(px(220.))
+                            .h(px(210.))
                             .overflow_y_scroll()
                             .child(
                                 v_flex()
                                     .w_full()
                                     .gap_1()
-                                    .children(gh_repos.into_iter().enumerate().map(|(i, repo)| {
+                                    .when(filtered_repos.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .py_6()
+                                                .text_center()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child(empty_msg),
+                                        )
+                                    })
+                                    .children(filtered_repos.into_iter().enumerate().map(|(i, repo)| {
                                         let clone_url = repo.clone_url.clone();
+                                        let is_selected = selected_url == clone_url;
                                         h_flex()
                                             .id(("gh-repo-pick", i))
                                             .w_full()
@@ -534,7 +665,13 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                                             .h(px(30.))
                                             .px_2()
                                             .rounded_md()
-                                            .bg(p.bg_surface)
+                                            .bg(if is_selected { p.bg_selected } else { p.bg_surface })
+                                            .border_1()
+                                            .border_color(if is_selected {
+                                                p.accent_blue
+                                            } else {
+                                                gpui_kit::transparent_black()
+                                            })
                                             .hover(|s| s.bg(p.bg_hover))
                                             .items_center()
                                             .justify_between()
@@ -543,13 +680,18 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                                                 this.modal_primary_input.update(cx, |s, cx| {
                                                     s.set_value(clone_url.clone(), window, cx)
                                                 });
+                                                cx.notify();
                                             }))
                                             .child(
                                                 h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .gap_2()
                                                     .items_center()
+                                                    .overflow_hidden()
                                                     .child(
                                                         div()
+                                                            .flex_shrink_0()
                                                             .text_xs()
                                                             .text_color(if repo.private {
                                                                 p.accent_coral
@@ -564,6 +706,11 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .truncate()
                                                             .text_xs()
                                                             .text_color(p.text_primary)
                                                             .child(repo.full_name),
@@ -755,9 +902,7 @@ fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                         "terminal" => this.show_terminal = !this.show_terminal,
                                         "open" => this.open_repo_dialog(cx),
                                         "clone" => {
-                                            this.modal_primary_input
-                                                .update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.modal = ModalKind::CloneRepo;
+                                            this.open_clone_modal(window, cx);
                                         }
                                         "workspaces" => this.active_main_tab = MainTab::Workspaces,
                                         "launchpad" => this.active_main_tab = MainTab::Launchpad,
