@@ -137,14 +137,7 @@ mod windows_impl {
         let data_w = to_wide(data);
         let byte_len = (data_w.len() * 2) as Dword;
         unsafe {
-            RegSetValueExW(
-                hkey,
-                val_ptr,
-                0,
-                REG_SZ,
-                data_w.as_ptr() as *const u8,
-                byte_len,
-            );
+            RegSetValueExW(hkey, val_ptr, 0, REG_SZ, data_w.as_ptr() as *const u8, byte_len);
             RegCloseKey(hkey);
         }
     }
@@ -154,11 +147,7 @@ mod windows_impl {
             return;
         };
         let exe_str = exe.display().to_string();
-        set_reg_sz(
-            r"Software\Classes\githedgehog",
-            None,
-            "URL:GitHedgehog Protocol",
-        );
+        set_reg_sz(r"Software\Classes\githedgehog", None, "URL:GitHedgehog Protocol");
         set_reg_sz(r"Software\Classes\githedgehog", Some("URL Protocol"), "");
         set_reg_sz(
             r"Software\Classes\githedgehog\DefaultIcon",

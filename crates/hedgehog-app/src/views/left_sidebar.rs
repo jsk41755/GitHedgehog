@@ -27,15 +27,10 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     .text_color(p.text_muted)
                     .child(l.t("WORKSPACE", "작업 공간")),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child(l.t(
-                        "Open or clone a repository to inspect File Status, History, Branches, and Remotes.",
-                        "저장소를 열거나 클론하면 파일 상태, 히스토리, 브랜치 및 원격 저장소를 확인할 수 있습니다.",
-                    )),
-            )
+            .child(div().text_xs().text_color(p.text_muted).child(l.t(
+                "Open or clone a repository to inspect File Status, History, Branches, and Remotes.",
+                "저장소를 열거나 클론하면 파일 상태, 히스토리, 브랜치 및 원격 저장소를 확인할 수 있습니다.",
+            )))
             .into_any_element();
     };
 
@@ -168,7 +163,11 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     .rounded_md()
                     .items_center()
                     .justify_between()
-                    .bg(if is_cur { p.bg_selected } else { gpui_kit::transparent_black() })
+                    .bg(if is_cur {
+                        p.bg_selected
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
                     .hover(|s| s.bg(p.bg_hover))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -192,7 +191,11 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                 div()
                                     .truncate()
                                     .text_xs()
-                                    .font_weight(if is_cur { FontWeight::BOLD } else { FontWeight::NORMAL })
+                                    .font_weight(if is_cur {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .text_color(if is_cur { p.text_primary } else { p.text_secondary })
                                     .child(b.name.clone()),
                             ),
@@ -302,7 +305,13 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.checkout_ref(&name, cx)))
                     .child(div().text_xs().text_color(p.text_muted).child("☁"))
-                    .child(div().truncate().text_xs().text_color(p.text_secondary).child(b.name))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(b.name),
+                    )
             }))
         })
         // === STASHES ===
@@ -382,7 +391,8 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         .xsmall()
                         .label("+ Add Worktree")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal_primary_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                             this.modal = ModalKind::AddWorktree;
                             cx.notify();
                         })),
@@ -414,34 +424,30 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             .truncate()
                             .text_xs()
                             .text_color(p.text_secondary)
-                            .child(if is_main { format!("★ {label}") } else { format!("⎇ {label}") }),
+                            .child(if is_main {
+                                format!("★ {label}")
+                            } else {
+                                format!("⎇ {label}")
+                            }),
                     )
                     .child(
                         h_flex()
                             .gap_0p5()
-                            .child(
-                                Button::new(("st-wt-t", i))
-                                    .ghost()
-                                    .xsmall()
-                                    .label(">_")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.spawn_terminal_session(
-                                            wt_term_title.clone(),
-                                            wt_term_path.clone(),
-                                            cx,
-                                        );
-                                    })),
-                            )
+                            .child(Button::new(("st-wt-t", i)).ghost().xsmall().label(">_").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.spawn_terminal_session(
+                                        wt_term_title.clone(),
+                                        wt_term_path.clone(),
+                                        cx,
+                                    );
+                                }),
+                            ))
                             .when(!is_main, |row| {
-                                row.child(
-                                    Button::new(("st-wt-rm", i))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("×")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.remove_worktree(wt_path.clone(), cx);
-                                        })),
-                                )
+                                row.child(Button::new(("st-wt-rm", i)).ghost().xsmall().label("×").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.remove_worktree(wt_path.clone(), cx);
+                                    }),
+                                ))
                             }),
                     )
             }))
@@ -502,8 +508,10 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             .xsmall()
                             .label("+ Create PR")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                this.modal_secondary_input.update(cx, |s, cx| s.set_value("main", window, cx));
+                                this.modal_primary_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.modal_secondary_input
+                                    .update(cx, |s, cx| s.set_value("main", window, cx));
                                 this.modal = ModalKind::CreatePullRequest;
                                 cx.notify();
                             })),
@@ -565,12 +573,11 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(if lfs_installed { "LFS: Active" } else { "LFS: Not Installed" }),
-                            )
+                            .child(div().text_xs().text_color(p.text_muted).child(if lfs_installed {
+                                "LFS: Active"
+                            } else {
+                                "LFS: Not Installed"
+                            }))
                             .when(lfs_installed, |r| {
                                 r.child(
                                     Button::new("st-lfs-pull")
@@ -611,7 +618,11 @@ fn workspace_nav_row(
         .items_center()
         .justify_between()
         .cursor_pointer()
-        .bg(if active { p.accent_blue } else { gpui_kit::transparent_black() })
+        .bg(if active {
+            p.accent_blue
+        } else {
+            gpui_kit::transparent_black()
+        })
         .hover(|s| {
             if active {
                 s.bg(p.accent_blue)
@@ -627,14 +638,26 @@ fn workspace_nav_row(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(if active { rgb(0xFFFFFF).into() } else { p.accent_blue })
+                        .text_color(if active {
+                            rgb(0xFFFFFF).into()
+                        } else {
+                            p.accent_blue
+                        })
                         .child(icon),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
-                        .text_color(if active { rgb(0xFFFFFF).into() } else { p.text_primary })
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active {
+                            rgb(0xFFFFFF).into()
+                        } else {
+                            p.text_primary
+                        })
                         .child(label),
                 ),
         )

@@ -44,10 +44,7 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
 
         // Determine primary lane and color for this commit
         let (commit_lane, commit_color) = if let Some(&first_lane) = matching_lanes.first() {
-            let color = active_lanes[first_lane]
-                .as_ref()
-                .map(|(_, c)| *c)
-                .unwrap_or(0);
+            let color = active_lanes[first_lane].as_ref().map(|(_, c)| *c).unwrap_or(0);
             // Collapse duplicate lanes converging on this commit
             for &dup_lane in matching_lanes.iter().skip(1) {
                 if let Some((_, dup_color)) = active_lanes[dup_lane].take() {
@@ -103,9 +100,7 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
             let first_parent = &commit.parents[0];
             if let Some(existing_lane) = active_lanes.iter().enumerate().find_map(|(i, s)| {
                 if i < commit_lane {
-                    s.as_ref()
-                        .filter(|(oid, _)| oid == first_parent)
-                        .map(|_| i)
+                    s.as_ref().filter(|(oid, _)| oid == first_parent).map(|_| i)
                 } else {
                     None
                 }
@@ -169,16 +164,13 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
             active_lanes.pop();
         }
 
-        let max_lanes = active_lanes
-            .len()
-            .max(commit_lane + 1)
-            .max(
-                outgoing_edges
-                    .iter()
-                    .map(|e| e.from_lane.max(e.to_lane) + 1)
-                    .max()
-                    .unwrap_or(1),
-            );
+        let max_lanes = active_lanes.len().max(commit_lane + 1).max(
+            outgoing_edges
+                .iter()
+                .map(|e| e.from_lane.max(e.to_lane) + 1)
+                .max()
+                .unwrap_or(1),
+        );
 
         commit.lane = commit_lane;
         commit.color_idx = commit_color;

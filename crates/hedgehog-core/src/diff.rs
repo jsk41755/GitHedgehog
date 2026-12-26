@@ -94,10 +94,10 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
         } else {
             if let Some(p) = line.strip_prefix("+++ b/") {
                 file.path = p.to_string();
-            } else if let Some(p) = line.strip_prefix("--- a/") {
-                if p != file.path {
-                    file.old_path = Some(p.to_string());
-                }
+            } else if let Some(p) = line.strip_prefix("--- a/")
+                && p != file.path
+            {
+                file.old_path = Some(p.to_string());
             }
             file.header_lines.push(line.to_string());
         }
@@ -181,6 +181,7 @@ pub fn build_hunk_patch(file: &FileDiff, hunk_index: usize) -> Result<String> {
 /// When `reverse` is false (staging an unstaged change):
 /// - Unselected Added lines are omitted.
 /// - Unselected Removed lines become Context lines.
+///
 /// When `reverse` is true (unstaging a staged change):
 /// - Unselected Removed lines are omitted.
 /// - Unselected Added lines become Context lines.

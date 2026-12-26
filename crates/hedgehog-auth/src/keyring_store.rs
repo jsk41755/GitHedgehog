@@ -55,10 +55,7 @@ impl KeyringStore {
             let mut assembled = Vec::with_capacity(count * MAX_CHUNK_BYTES);
             for idx in 0..count.min(MAX_CHUNKS) {
                 let chunk_key = format!("{key}__c{idx}");
-                let chunk = Entry::new(SERVICE_NAME, &chunk_key)
-                    .ok()?
-                    .get_secret()
-                    .ok()?;
+                let chunk = Entry::new(SERVICE_NAME, &chunk_key).ok()?.get_secret().ok()?;
                 assembled.extend_from_slice(&chunk);
             }
             return String::from_utf8(assembled).ok().filter(|s| !s.is_empty());

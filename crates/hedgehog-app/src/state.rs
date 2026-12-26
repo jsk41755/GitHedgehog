@@ -3,18 +3,17 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 use hedgehog_auth::{
-    AppBackendConfig, AuthSession, CloudClient, CloudPatchRecord, GitHubClient, GitHubRepo,
-    LaunchpadItem, ProviderKind, WorkspaceRecord, parse_github_owner_repo,
+    AppBackendConfig, AuthSession, CloudClient, CloudPatchRecord, GitHubClient, GitHubRepo, LaunchpadItem,
+    ProviderKind, WorkspaceRecord, parse_github_owner_repo,
 };
 use hedgehog_core::merge::load_conflict_file;
 use hedgehog_core::rebase::{
     execute_interactive_rebase, plan_interactive_rebase, rebase_abort, rebase_continue, rebase_skip,
 };
 use hedgehog_core::{
-    BlameLine, CommitNode, ConflictChoice, ConflictFile, FileDiff, GitEngine, GitFlow,
-    GitFlowConfig, GitRef, HookInfo, LfsFileInfo, PullMode, RebaseTodoItem, RemoteInfo,
-    RepoSummary, RepoWatcher, ResetMode, StashEntry, SubmoduleInfo, UndoActionKind, UndoManager,
-    WorkingTreeStatus, WorktreeInfo,
+    BlameLine, CommitNode, ConflictChoice, ConflictFile, FileDiff, GitEngine, GitFlow, GitFlowConfig, GitRef,
+    HookInfo, LfsFileInfo, PullMode, RebaseTodoItem, RemoteInfo, RepoSummary, RepoWatcher, ResetMode,
+    StashEntry, SubmoduleInfo, UndoActionKind, UndoManager, WorkingTreeStatus, WorktreeInfo,
 };
 use hedgehog_terminal::TerminalSession;
 use std::path::PathBuf;
@@ -155,17 +154,15 @@ pub struct OpenRepoTab {
 }
 
 impl OpenRepoTab {
-    pub fn open(
-        path: PathBuf,
-        gh_user: Option<String>,
-        gh_token: Option<String>,
-    ) -> anyhow::Result<Self> {
+    pub fn open(path: PathBuf, gh_user: Option<String>, gh_token: Option<String>) -> anyhow::Result<Self> {
         let mut engine = GitEngine::open(path)?;
         engine.set_github_token(gh_user, gh_token);
         let summary = engine.summary()?;
         let refs = engine.list_refs().unwrap_or_default();
         let remotes = engine.list_remotes().unwrap_or_default();
-        let commits = engine.load_commit_graph(COMMIT_PAGE_SIZE, 0, None).unwrap_or_default();
+        let commits = engine
+            .load_commit_graph(COMMIT_PAGE_SIZE, 0, None)
+            .unwrap_or_default();
         let status = engine.working_tree_status().unwrap_or_default();
         let stashes = engine.list_stashes().unwrap_or_default();
         let submodules = engine.list_submodules().unwrap_or_default();
@@ -353,8 +350,7 @@ impl GitHedgehogApp {
         let terminal_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Enter git or shell command and press Enter...")
         });
-        let modal_primary_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Enter value..."));
+        let modal_primary_input = cx.new(|cx| InputState::new(window, cx).placeholder("Enter value..."));
         let modal_secondary_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional details..."));
         let command_palette_input = cx.new(|cx| {
@@ -431,7 +427,10 @@ impl GitHedgehogApp {
                         let w = cloud.list_workspaces(s).await.unwrap_or_default();
                         let p = cloud.list_cloud_patches(s).await.unwrap_or_default();
                         let repos = if let Some(ref tok) = s.github_provider_token {
-                            GitHubClient::new().list_repositories(tok).await.unwrap_or_default()
+                            GitHubClient::new()
+                                .list_repositories(tok)
+                                .await
+                                .unwrap_or_default()
                         } else {
                             Vec::new()
                         };
@@ -542,10 +541,7 @@ impl GitHedgehogApp {
         lang.save();
         self.notify_toast(
             ToastKind::Info,
-            lang.t(
-                "Language switched to English",
-                "언어가 한국어로 변경되었습니다",
-            ),
+            lang.t("Language switched to English", "언어가 한국어로 변경되었습니다"),
             cx,
         );
     }
@@ -729,7 +725,11 @@ impl GitHedgehogApp {
 
     pub fn refresh_active_repo(&mut self, cx: &mut Context<Self>) {
         let q = self.search_input.read(cx).value().to_string();
-        let filter = if q.trim().is_empty() { None } else { Some(q.as_str()) };
+        let filter = if q.trim().is_empty() {
+            None
+        } else {
+            Some(q.as_str())
+        };
         if let Some(repo) = self.open_repos.get_mut(self.active_repo_idx) {
             repo.refresh(filter);
         }
@@ -782,7 +782,9 @@ impl GitHedgehogApp {
         let path = self
             .active_repo()
             .and_then(|r| r.active_file_diff.as_ref().map(|d| d.path.clone()));
-        let Some(path) = path else { return; };
+        let Some(path) = path else {
+            return;
+        };
         if let Some(repo) = self.active_repo_mut() {
             match repo.engine.write_working_file(&path, &content) {
                 Ok(_) => {
@@ -843,9 +845,7 @@ impl GitHedgehogApp {
 
     pub fn discard_file(&mut self, path: &str, is_untracked: bool, cx: &mut Context<Self>) {
         if let Some(repo) = self.active_repo_mut() {
-            if !is_untracked
-                && let Ok(patch) = repo.engine.run_git(&["diff", "--no-color", "--", path])
-            {
+            if !is_untracked && let Ok(patch) = repo.engine.run_git(&["diff", "--no-color", "--", path]) {
                 repo.undo.push(
                     format!("Discard {path}"),
                     UndoActionKind::DiscardPatch {
@@ -865,8 +865,12 @@ impl GitHedgehogApp {
     }
 
     pub fn stage_or_unstage_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else { return; };
-        let Some(diff) = repo.active_file_diff.clone() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
+        let Some(diff) = repo.active_file_diff.clone() else {
+            return;
+        };
         let staged = repo.active_diff_staged;
         let res = if staged {
             repo.engine.unstage_hunk(&diff, hunk_idx)
@@ -885,8 +889,12 @@ impl GitHedgehogApp {
     }
 
     pub fn discard_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else { return; };
-        let Some(diff) = repo.active_file_diff.clone() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
+        let Some(diff) = repo.active_file_diff.clone() else {
+            return;
+        };
         match repo.engine.discard_hunk(&diff, hunk_idx) {
             Ok(_) => {
                 if let Ok(updated) = repo.engine.file_diff(&diff.path, false, false) {
@@ -900,8 +908,12 @@ impl GitHedgehogApp {
     }
 
     pub fn stage_or_unstage_line(&mut self, hunk_idx: usize, line_idx: usize, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else { return; };
-        let Some(diff) = repo.active_file_diff.clone() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
+        let Some(diff) = repo.active_file_diff.clone() else {
+            return;
+        };
         let staged = repo.active_diff_staged;
         let res = if staged {
             repo.engine.unstage_lines(&diff, hunk_idx, &[line_idx])
@@ -934,7 +946,9 @@ impl GitHedgehogApp {
             format!("{summary}\n\n{body}")
         };
 
-        let Some(repo) = self.active_repo_mut() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
         let prev_oid = repo.summary.head_oid.clone().unwrap_or_default();
         let amend = repo.amend_commit;
         let sign = repo.sign_commit;
@@ -959,8 +973,10 @@ impl GitHedgehogApp {
                 }
                 repo.amend_commit = false;
                 repo.active_file_diff = None;
-                self.commit_summary_input.update(cx, |s, cx| s.set_value("", window, cx));
-                self.commit_body_input.update(cx, |s, cx| s.set_value("", window, cx));
+                self.commit_summary_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.commit_body_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
                 self.refresh_active_repo(cx);
                 self.notify_toast(ToastKind::Success, format!("Committed: {summary}"), cx);
             }
@@ -969,7 +985,9 @@ impl GitHedgehogApp {
     }
 
     pub fn undo_last(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
         match repo.undo.undo(&repo.engine) {
             Ok(msg) => {
                 self.refresh_active_repo(cx);
@@ -980,7 +998,9 @@ impl GitHedgehogApp {
     }
 
     pub fn redo_last(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
         match repo.undo.redo(&repo.engine) {
             Ok(msg) => {
                 self.refresh_active_repo(cx);
@@ -993,7 +1013,9 @@ impl GitHedgehogApp {
     // --- Branches, Merge, Rebase, Cherry-pick, Revert, Reset, Tags ---
 
     pub fn checkout_ref(&mut self, target: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
         let from_ref = repo
             .summary
             .head_branch
@@ -1045,7 +1067,11 @@ impl GitHedgehogApp {
                         },
                     );
                     self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Info, format!("Deleted branch '{name}' (Undo available)"), cx);
+                    self.notify_toast(
+                        ToastKind::Info,
+                        format!("Deleted branch '{name}' (Undo available)"),
+                        cx,
+                    );
                 }
                 Err(e) => self.notify_toast(ToastKind::Error, format!("Delete branch failed: {e}"), cx),
             }
@@ -1062,7 +1088,11 @@ impl GitHedgehogApp {
                 }
                 Err(e) => {
                     self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Error, format!("Merge conflict or error ({branch}): {e}"), cx);
+                    self.notify_toast(
+                        ToastKind::Error,
+                        format!("Merge conflict or error ({branch}): {e}"),
+                        cx,
+                    );
                 }
             }
         }
@@ -1073,7 +1103,11 @@ impl GitHedgehogApp {
             match repo.engine.cherry_pick(oid) {
                 Ok(_) => {
                     self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, format!("Cherry-picked {}", &oid[..7.min(oid.len())]), cx);
+                    self.notify_toast(
+                        ToastKind::Success,
+                        format!("Cherry-picked {}", &oid[..7.min(oid.len())]),
+                        cx,
+                    );
                 }
                 Err(e) => {
                     self.refresh_active_repo(cx);
@@ -1088,7 +1122,11 @@ impl GitHedgehogApp {
             match repo.engine.revert_commit(oid) {
                 Ok(_) => {
                     self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, format!("Reverted {}", &oid[..7.min(oid.len())]), cx);
+                    self.notify_toast(
+                        ToastKind::Success,
+                        format!("Reverted {}", &oid[..7.min(oid.len())]),
+                        cx,
+                    );
                 }
                 Err(e) => {
                     self.refresh_active_repo(cx);
@@ -1148,7 +1186,9 @@ impl GitHedgehogApp {
     // --- Network: Fetch / Pull / Push ---
 
     pub fn fetch_all(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo() else { return; };
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
         let engine = repo.engine.clone();
         self.is_busy = true;
         self.busy_label = "Fetching all remotes...".into();
@@ -1174,7 +1214,9 @@ impl GitHedgehogApp {
     }
 
     pub fn pull_current(&mut self, mode: PullMode, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo() else { return; };
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
         let engine = repo.engine.clone();
         self.is_busy = true;
         self.busy_label = format!("Pulling ({mode:?})...");
@@ -1198,7 +1240,9 @@ impl GitHedgehogApp {
     }
 
     pub fn push_current(&mut self, force_with_lease: bool, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo() else { return; };
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
         let engine = repo.engine.clone();
         let branch = repo.summary.head_branch.clone();
         let remote = repo
@@ -1233,7 +1277,9 @@ impl GitHedgehogApp {
     // --- 3-Way Merge Conflict Editor ---
 
     pub fn open_merge_conflict(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
         match load_conflict_file(&repo.engine.repo_path, path) {
             Ok(cf) => {
                 repo.active_conflict = Some(cf);
@@ -1279,7 +1325,11 @@ impl GitHedgehogApp {
             return;
         };
         if unresolved > 0 {
-            self.notify_toast(ToastKind::Error, format!("{unresolved} conflict(s) still unresolved"), cx);
+            self.notify_toast(
+                ToastKind::Error,
+                format!("{unresolved} conflict(s) still unresolved"),
+                cx,
+            );
             return;
         }
         if let Err(e) = cf.save_to_disk(&repo_root) {
@@ -1297,7 +1347,11 @@ impl GitHedgehogApp {
         match stage_res {
             Some(Ok(_)) => {
                 self.refresh_active_repo(cx);
-                self.notify_toast(ToastKind::Success, format!("Marked '{path}' resolved & staged"), cx);
+                self.notify_toast(
+                    ToastKind::Success,
+                    format!("Marked '{path}' resolved & staged"),
+                    cx,
+                );
             }
             Some(Err(e)) => self.notify_toast(ToastKind::Error, format!("git add failed: {e}"), cx),
             None => {}
@@ -1307,7 +1361,9 @@ impl GitHedgehogApp {
     // --- Interactive Rebase ---
 
     pub fn open_interactive_rebase(&mut self, onto_oid: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
         match plan_interactive_rebase(&repo.engine, onto_oid) {
             Ok(items) if !items.is_empty() => {
                 repo.rebase_onto = onto_oid.to_string();
@@ -1321,7 +1377,9 @@ impl GitHedgehogApp {
     }
 
     pub fn execute_rebase(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo() else { return; };
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
         let engine = repo.engine.clone();
         let onto = repo.rebase_onto.clone();
         let items = repo.rebase_items.clone();
@@ -1341,7 +1399,9 @@ impl GitHedgehogApp {
     }
 
     pub fn rebase_control(&mut self, action: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo() else { return; };
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
         let res = match action {
             "continue" => rebase_continue(&repo.engine),
             "skip" => rebase_skip(&repo.engine),
@@ -1416,7 +1476,11 @@ impl GitHedgehogApp {
                 Ok(branch) => {
                     self.modal = ModalKind::None;
                     self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, format!("Started GitFlow branch '{branch}'"), cx);
+                    self.notify_toast(
+                        ToastKind::Success,
+                        format!("Started GitFlow branch '{branch}'"),
+                        cx,
+                    );
                 }
                 Err(e) => self.notify_toast(ToastKind::Error, format!("GitFlow start failed: {e}"), cx),
             }
@@ -1498,7 +1562,9 @@ impl GitHedgehogApp {
     // --- Embedded Terminal ---
 
     pub fn spawn_terminal_session(&mut self, title: String, cwd: PathBuf, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else { return; };
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
         let id = uuid::Uuid::new_v4().to_string();
         match TerminalSession::spawn(id, title, cwd) {
             Ok(session) => {
@@ -1541,7 +1607,10 @@ impl GitHedgehogApp {
                     let ws = cloud.list_workspaces(&session).await.unwrap_or_default();
                     let patches = cloud.list_cloud_patches(&session).await.unwrap_or_default();
                     let repos = if let Some(ref tok) = session.github_provider_token {
-                        GitHubClient::new().list_repositories(tok).await.unwrap_or_default()
+                        GitHubClient::new()
+                            .list_repositories(tok)
+                            .await
+                            .unwrap_or_default()
                     } else {
                         Vec::new()
                     };
@@ -1556,7 +1625,11 @@ impl GitHedgehogApp {
                     Ok(Ok((session, ws, patches, repos))) => {
                         let uname = session.github_username.clone();
                         let gh_tok = session.github_provider_token.clone();
-                        let gh_user = if uname.is_empty() { None } else { Some(uname.clone()) };
+                        let gh_user = if uname.is_empty() {
+                            None
+                        } else {
+                            Some(uname.clone())
+                        };
                         app.github_token = gh_tok.clone();
                         app.github_username = gh_user.clone();
                         for r in &mut app.open_repos {
@@ -1576,7 +1649,9 @@ impl GitHedgehogApp {
                             cx,
                         );
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("GitHub sign-in failed: {e}"), cx),
+                    Ok(Err(e)) => {
+                        app.notify_toast(ToastKind::Error, format!("GitHub sign-in failed: {e}"), cx)
+                    }
                     Err(e) => app.notify_toast(ToastKind::Error, format!("Auth task error: {e}"), cx),
                 }
             });
@@ -1630,9 +1705,13 @@ impl GitHedgehogApp {
     }
 
     pub fn refresh_repo_github_prs(&mut self, cx: &mut Context<Self>) {
-        let Some(token) = self.github_token.clone() else { return; };
+        let Some(token) = self.github_token.clone() else {
+            return;
+        };
         let owner_repo = self.active_repo().and_then(|r| r.github_owner_repo());
-        let Some((owner, repo_name)) = owner_repo else { return; };
+        let Some((owner, repo_name)) = owner_repo else {
+            return;
+        };
 
         let rt = Arc::clone(&self.runtime);
         let full = format!("{owner}/{repo_name}");
@@ -1640,8 +1719,14 @@ impl GitHedgehogApp {
             let fetched = rt
                 .spawn(async move {
                     let gh = GitHubClient::new();
-                    let prs = gh.list_pull_requests(&token, &owner, &repo_name).await.unwrap_or_default();
-                    let issues = gh.list_issues(&token, &owner, &repo_name).await.unwrap_or_default();
+                    let prs = gh
+                        .list_pull_requests(&token, &owner, &repo_name)
+                        .await
+                        .unwrap_or_default();
+                    let issues = gh
+                        .list_issues(&token, &owner, &repo_name)
+                        .await
+                        .unwrap_or_default();
                     (prs, issues)
                 })
                 .await
@@ -1660,7 +1745,11 @@ impl GitHedgehogApp {
                             number: format!("#{}", pr.number),
                             title: pr.title,
                             author: pr.user.login,
-                            status: if pr.draft.unwrap_or(false) { "Draft".into() } else { pr.state },
+                            status: if pr.draft.unwrap_or(false) {
+                                "Draft".into()
+                            } else {
+                                pr.state
+                            },
                             head_branch: Some(pr.head.branch_name),
                             base_branch: Some(pr.base.branch_name),
                             web_url: pr.html_url,
@@ -1701,13 +1790,19 @@ impl GitHedgehogApp {
             self.notify_toast(ToastKind::Error, "Connect GitHub first", cx);
             return;
         };
-        let Some(repo) = self.active_repo() else { return; };
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
         let Some((owner, repo_name)) = repo.github_owner_repo() else {
             self.notify_toast(ToastKind::Error, "Current repository has no GitHub remote", cx);
             return;
         };
         let head = repo.summary.head_branch.clone().unwrap_or_else(|| "main".into());
-        let base = if base.trim().is_empty() { "main".into() } else { base.trim().to_string() };
+        let base = if base.trim().is_empty() {
+            "main".into()
+        } else {
+            base.trim().to_string()
+        };
 
         self.modal = ModalKind::None;
         self.is_busy = true;
@@ -1729,7 +1824,11 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(pr)) => {
                         app.refresh_repo_github_prs(cx);
-                        app.notify_toast(ToastKind::Success, format!("Created PR #{}: {}", pr.number, pr.title), cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            format!("Created PR #{}: {}", pr.number, pr.title),
+                            cx,
+                        );
                     }
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("PR error: {e}"), cx),
                     Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
@@ -1782,7 +1881,9 @@ impl GitHedgehogApp {
     }
 
     pub fn batch_fetch_workspace(&mut self, ws_idx: usize, cx: &mut Context<Self>) {
-        let Some(ws) = self.workspaces.get(ws_idx) else { return; };
+        let Some(ws) = self.workspaces.get(ws_idx) else {
+            return;
+        };
         let paths = ws.repo_paths.clone();
         let gh_u = self.github_username.clone();
         let gh_t = self.github_token.clone();
@@ -1811,7 +1912,11 @@ impl GitHedgehogApp {
                 app.is_busy = false;
                 app.busy_label.clear();
                 app.refresh_active_repo(cx);
-                app.notify_toast(ToastKind::Success, format!("Batch fetched {count} repositories"), cx);
+                app.notify_toast(
+                    ToastKind::Success,
+                    format!("Batch fetched {count} repositories"),
+                    cx,
+                );
             });
         })
         .detach();
@@ -1825,13 +1930,17 @@ impl GitHedgehogApp {
         let patch_content = match repo.engine.export_wip_patch() {
             Ok(p) if !p.trim().is_empty() => p,
             _ => {
-                self.notify_toast(ToastKind::Error, "No working-tree diff to package into a Cloud Patch", cx);
+                self.notify_toast(
+                    ToastKind::Error,
+                    "No working-tree diff to package into a Cloud Patch",
+                    cx,
+                );
                 return;
             }
         };
 
         let id = uuid::Uuid::new_v4().to_string();
-        let share_code = format!("HEDGE-{}", &id[..8].to_uppercase());
+        let share_code = format!("HEDGE-{}", id[..8].to_uppercase());
         let session = self
             .auth_session
             .clone()
@@ -1877,7 +1986,9 @@ impl GitHedgehogApp {
     }
 
     pub fn apply_cloud_patch(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(patch) = self.cloud_patches.get(idx).cloned() else { return; };
+        let Some(patch) = self.cloud_patches.get(idx).cloned() else {
+            return;
+        };
         let Some(repo) = self.active_repo_mut() else {
             self.notify_toast(ToastKind::Error, "Open target repository first", cx);
             return;

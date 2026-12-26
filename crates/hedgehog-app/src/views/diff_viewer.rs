@@ -9,10 +9,7 @@ use hedgehog_core::{DiffHunk, DiffLineKind, FileDiff};
 
 /// Interactive Diff Viewer (Inline & Split + Hunk/Line Stage/Discard + Built-in File Editor + Git Blame)
 /// embedded directly inside the File Status workspace.
-pub fn render_working_diff_pane(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let Some(repo) = app.active_repo() else {
         return div().into_any_element();
@@ -31,12 +28,9 @@ pub fn render_working_diff_pane(
                     .text_color(p.text_secondary)
                     .child("Select a staged or unstaged file on the left"),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("Inspect Inline/Split diffs, stage individual Hunks or Lines, edit files, or view Git Blame."),
-            )
+            .child(div().text_xs().text_color(p.text_muted).child(
+                "Inspect Inline/Split diffs, stage individual Hunks or Lines, edit files, or view Git Blame.",
+            ))
             .into_any_element();
     };
 
@@ -96,23 +90,44 @@ pub fn render_working_diff_pane(
                 .child(
                     h_flex()
                         .gap_1()
-                        .child(mode_btn("dm-inline", "Inline", mode == DiffViewMode::Inline, DiffViewMode::Inline, cx))
-                        .child(mode_btn("dm-split", "Split", mode == DiffViewMode::Split, DiffViewMode::Split, cx))
-                        .child(mode_btn("dm-editor", "Edit File", mode == DiffViewMode::Editor, DiffViewMode::Editor, cx))
-                        .child(mode_btn("dm-blame", "Blame", mode == DiffViewMode::Blame, DiffViewMode::Blame, cx)),
+                        .child(mode_btn(
+                            "dm-inline",
+                            "Inline",
+                            mode == DiffViewMode::Inline,
+                            DiffViewMode::Inline,
+                            cx,
+                        ))
+                        .child(mode_btn(
+                            "dm-split",
+                            "Split",
+                            mode == DiffViewMode::Split,
+                            DiffViewMode::Split,
+                            cx,
+                        ))
+                        .child(mode_btn(
+                            "dm-editor",
+                            "Edit File",
+                            mode == DiffViewMode::Editor,
+                            DiffViewMode::Editor,
+                            cx,
+                        ))
+                        .child(mode_btn(
+                            "dm-blame",
+                            "Blame",
+                            mode == DiffViewMode::Blame,
+                            DiffViewMode::Blame,
+                            cx,
+                        )),
                 ),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .child(match mode {
-                    DiffViewMode::Inline => render_inline_diff_interactive(&diff, staged, untracked, p, cx).into_any_element(),
-                    DiffViewMode::Split => render_split_diff_readonly(&diff, p).into_any_element(),
-                    DiffViewMode::Editor => render_file_editor(app, cx).into_any_element(),
-                    DiffViewMode::Blame => render_blame_view(&blame, p).into_any_element(),
-                }),
-        )
+        .child(div().flex_1().min_h_0().child(match mode {
+            DiffViewMode::Inline => {
+                render_inline_diff_interactive(&diff, staged, untracked, p, cx).into_any_element()
+            }
+            DiffViewMode::Split => render_split_diff_readonly(&diff, p).into_any_element(),
+            DiffViewMode::Editor => render_file_editor(app, cx).into_any_element(),
+            DiffViewMode::Blame => render_blame_view(&blame, p).into_any_element(),
+        }))
         .into_any_element()
 }
 
@@ -189,7 +204,12 @@ fn render_hunk_block(
                 .bg(p.bg_surface)
                 .border_b_1()
                 .border_color(p.border)
-                .child(div().text_xs().text_color(p.accent_blue).child(hunk.header.clone()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.accent_blue)
+                        .child(hunk.header.clone()),
+                )
                 .when(!untracked, |el| {
                     el.child(
                         h_flex()
@@ -277,10 +297,7 @@ fn render_hunk_block(
         .into_any_element()
 }
 
-pub fn render_inline_diff_readonly(
-    diff: &FileDiff,
-    p: crate::theme::HedgehogPalette,
-) -> impl IntoElement {
+pub fn render_inline_diff_readonly(diff: &FileDiff, p: crate::theme::HedgehogPalette) -> impl IntoElement {
     if diff.is_binary {
         return v_flex()
             .size_full()
@@ -340,17 +357,26 @@ pub fn render_inline_diff_readonly(
                                 .text_color(p.text_muted)
                                 .child(line.new_line.map(|n| n.to_string()).unwrap_or_default()),
                         )
-                        .child(div().w(px(14.)).font_weight(FontWeight::BOLD).text_color(sign_col).child(sign))
-                        .child(div().flex_1().truncate().text_color(p.text_primary).child(line.content.clone()))
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(sign_col)
+                                .child(sign),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(p.text_primary)
+                                .child(line.content.clone()),
+                        )
                 }))
         }))
         .into_any_element()
 }
 
-pub fn render_split_diff_readonly(
-    diff: &FileDiff,
-    p: crate::theme::HedgehogPalette,
-) -> impl IntoElement {
+pub fn render_split_diff_readonly(diff: &FileDiff, p: crate::theme::HedgehogPalette) -> impl IntoElement {
     v_flex()
         .id("split-diff-scroll")
         .size_full()
@@ -414,7 +440,13 @@ pub fn render_split_diff_readonly(
                                 .border_r_1()
                                 .border_color(p.border_subtle)
                                 .child(div().w(px(34.)).text_color(p.text_muted).child(left_num))
-                                .child(div().flex_1().truncate().text_color(p.text_primary).child(left_txt)),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(p.text_primary)
+                                        .child(left_txt),
+                                ),
                         )
                         .child(
                             h_flex()
@@ -425,7 +457,13 @@ pub fn render_split_diff_readonly(
                                 .items_center()
                                 .bg(right_bg)
                                 .child(div().w(px(34.)).text_color(p.text_muted).child(right_num))
-                                .child(div().flex_1().truncate().text_color(p.text_primary).child(right_txt)),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(p.text_primary)
+                                        .child(right_txt),
+                                ),
                         )
                 }))
         }))
@@ -492,11 +530,39 @@ fn render_blame_view(
                 .border_b_1()
                 .border_color(p.border_subtle)
                 .text_xs()
-                .child(div().w(px(62.)).text_color(p.accent_blue).child(b.short_oid.clone()))
-                .child(div().w(px(110.)).truncate().text_color(p.accent_coral).child(b.author.clone()))
-                .child(div().w(px(66.)).text_color(p.text_muted).child(format_relative_time(b.timestamp)))
-                .child(div().w(px(34.)).text_right().text_color(p.text_muted).child(b.line_no.to_string()))
-                .child(div().flex_1().truncate().text_color(p.text_primary).child(b.content.clone()))
+                .child(
+                    div()
+                        .w(px(62.))
+                        .text_color(p.accent_blue)
+                        .child(b.short_oid.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(110.))
+                        .truncate()
+                        .text_color(p.accent_coral)
+                        .child(b.author.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(66.))
+                        .text_color(p.text_muted)
+                        .child(format_relative_time(b.timestamp)),
+                )
+                .child(
+                    div()
+                        .w(px(34.))
+                        .text_right()
+                        .text_color(p.text_muted)
+                        .child(b.line_no.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(p.text_primary)
+                        .child(b.content.clone()),
+                )
         }))
         .into_any_element()
 }

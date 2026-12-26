@@ -62,7 +62,11 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                 .px_2()
                                 .py(px(2.))
                                 .rounded_full()
-                                .bg(if unresolved == 0 { p.accent_green } else { p.accent_red })
+                                .bg(if unresolved == 0 {
+                                    p.accent_green
+                                } else {
+                                    p.accent_red
+                                })
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(0x0D111A))
@@ -111,123 +115,125 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .overflow_y_scroll()
                 .p_3()
                 .gap_3()
-                .children(cf.segments.iter().enumerate().map(|(seg_idx, seg)| match seg {
-                    ConflictSegment::Clean(lines) => div()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(p.bg_surface)
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(format!("… {} unchanged context line(s) …", lines.len()))
-                        .into_any_element(),
-                    ConflictSegment::Conflict(hunk) => {
-                        let hid = hunk.id;
-                        let choice = hunk.choice;
-                        v_flex()
-                            .id(("conflict-hunk", seg_idx))
+                .children(cf.segments.iter().enumerate().map(|(seg_idx, seg)| {
+                    match seg {
+                        ConflictSegment::Clean(lines) => div()
+                            .px_3()
+                            .py_1()
                             .rounded_md()
-                            .border_1()
-                            .border_color(if choice == ConflictChoice::Unresolved {
-                                p.accent_red
-                            } else {
-                                p.accent_green
-                            })
-                            .overflow_hidden()
-                            // Conflict Hunk Toolbar
-                            .child(
-                                h_flex()
-                                    .h(px(32.))
-                                    .px_3()
-                                    .items_center()
-                                    .justify_between()
-                                    .bg(p.bg_elevated)
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(p.text_primary)
-                                            .child(format!("Conflict #{}", hid + 1)),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .child(choice_btn(
-                                                ("c-ours", hid),
-                                                "☑ Current",
-                                                choice == ConflictChoice::Current,
-                                                hid,
-                                                ConflictChoice::Current,
-                                                cx,
-                                            ))
-                                            .child(choice_btn(
-                                                ("c-theirs", hid),
-                                                "☑ Incoming",
-                                                choice == ConflictChoice::Incoming,
-                                                hid,
-                                                ConflictChoice::Incoming,
-                                                cx,
-                                            ))
-                                            .child(choice_btn(
-                                                ("c-both", hid),
-                                                "☑ Both",
-                                                choice == ConflictChoice::BothCurrentFirst,
-                                                hid,
-                                                ConflictChoice::BothCurrentFirst,
-                                                cx,
-                                            )),
-                                    ),
-                            )
-                            // Side-by-side Current vs Incoming code panes
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .p_2()
-                                            .bg(p.conflict_ours_bg)
-                                            .border_r_1()
-                                            .border_color(p.border)
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(p.accent_teal)
-                                                    .mb_1()
-                                                    .child(format!("CURRENT ({})", hunk.current_label)),
-                                            )
-                                            .children(hunk.current_lines.iter().map(|l| {
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.text_primary)
-                                                    .child(l.clone())
-                                            })),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .p_2()
-                                            .bg(p.conflict_theirs_bg)
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(p.accent_amber)
-                                                    .mb_1()
-                                                    .child(format!("INCOMING ({})", hunk.incoming_label)),
-                                            )
-                                            .children(hunk.incoming_lines.iter().map(|l| {
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.text_primary)
-                                                    .child(l.clone())
-                                            })),
-                                    ),
-                            )
-                            .into_any_element()
+                            .bg(p.bg_surface)
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!("… {} unchanged context line(s) …", lines.len()))
+                            .into_any_element(),
+                        ConflictSegment::Conflict(hunk) => {
+                            let hid = hunk.id;
+                            let choice = hunk.choice;
+                            v_flex()
+                                .id(("conflict-hunk", seg_idx))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if choice == ConflictChoice::Unresolved {
+                                    p.accent_red
+                                } else {
+                                    p.accent_green
+                                })
+                                .overflow_hidden()
+                                // Conflict Hunk Toolbar
+                                .child(
+                                    h_flex()
+                                        .h(px(32.))
+                                        .px_3()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(p.bg_elevated)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.text_primary)
+                                                .child(format!("Conflict #{}", hid + 1)),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(choice_btn(
+                                                    ("c-ours", hid),
+                                                    "☑ Current",
+                                                    choice == ConflictChoice::Current,
+                                                    hid,
+                                                    ConflictChoice::Current,
+                                                    cx,
+                                                ))
+                                                .child(choice_btn(
+                                                    ("c-theirs", hid),
+                                                    "☑ Incoming",
+                                                    choice == ConflictChoice::Incoming,
+                                                    hid,
+                                                    ConflictChoice::Incoming,
+                                                    cx,
+                                                ))
+                                                .child(choice_btn(
+                                                    ("c-both", hid),
+                                                    "☑ Both",
+                                                    choice == ConflictChoice::BothCurrentFirst,
+                                                    hid,
+                                                    ConflictChoice::BothCurrentFirst,
+                                                    cx,
+                                                )),
+                                        ),
+                                )
+                                // Side-by-side Current vs Incoming code panes
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .p_2()
+                                                .bg(p.conflict_ours_bg)
+                                                .border_r_1()
+                                                .border_color(p.border)
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.accent_teal)
+                                                        .mb_1()
+                                                        .child(format!("CURRENT ({})", hunk.current_label)),
+                                                )
+                                                .children(hunk.current_lines.iter().map(|l| {
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text_primary)
+                                                        .child(l.clone())
+                                                })),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .p_2()
+                                                .bg(p.conflict_theirs_bg)
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.accent_amber)
+                                                        .mb_1()
+                                                        .child(format!("INCOMING ({})", hunk.incoming_label)),
+                                                )
+                                                .children(hunk.incoming_lines.iter().map(|l| {
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text_primary)
+                                                        .child(l.clone())
+                                                })),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
                     }
                 })),
         )
@@ -265,7 +271,13 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             h_flex()
                                 .gap_2()
                                 .text_xs()
-                                .child(div().w(px(32.)).text_right().text_color(p.text_muted).child((i + 1).to_string()))
+                                .child(
+                                    div()
+                                        .w(px(32.))
+                                        .text_right()
+                                        .text_color(p.text_muted)
+                                        .child((i + 1).to_string()),
+                                )
                                 .child(div().text_color(p.text_primary).child(l.to_string()))
                         })),
                 ),

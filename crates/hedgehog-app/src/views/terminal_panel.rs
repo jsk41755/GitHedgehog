@@ -138,7 +138,13 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                 .bg(p.bg_surface)
                 .border_t_1()
                 .border_color(p.border_subtle)
-                .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(p.accent_green).child("$"))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.accent_green)
+                        .child("$"),
+                )
                 .child(div().flex_1().child(Input::new(&app.terminal_input).xsmall()))
                 .child(
                     Button::new("term-run-btn")
@@ -149,7 +155,8 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                             let cmd = this.terminal_input.read(cx).value().to_string();
                             if !cmd.trim().is_empty() {
                                 this.send_terminal_command(&cmd, cx);
-                                this.terminal_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                this.terminal_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
                             }
                         })),
                 ),
@@ -157,11 +164,7 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
         .into_any_element()
 }
 
-fn quick_cmd_btn(
-    id: &'static str,
-    cmd: &'static str,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+fn quick_cmd_btn(id: &'static str, cmd: &'static str, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     Button::new(id)
         .ghost()
         .xsmall()

@@ -1,0 +1,3 @@
+# Clippy workspace lint configuration for GitHedgehog
+too-many-arguments-threshold = 8
+cognitive-complexity-threshold = 30

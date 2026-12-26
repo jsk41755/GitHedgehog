@@ -1,0 +1,12 @@
+#!/usr/bin/env sh
+# GitHedgehog pre-push hook:
+# Reminds contributors if outgoing commits lack a GPG/SSH signature before opening a PR.
+
+UNSIGNED=$(git log @{u}..HEAD --format="%h %G? %s" 2>/dev/null | grep -E '^[0-9a-f]+ N ' || true)
+if [ -n "$UNSIGNED" ]; then
+    echo "[pre-push] WARNING: The following outgoing commits are NOT signed (GPG/SSH):"
+    printf '%s\n' "$UNSIGNED"
+    echo "[pre-push] Pull Requests require verified commit signatures (GPG, SSH, or GitHub-signed bot)."
+    echo "[pre-push] Enable signing with: git config --global commit.gpgsign true"
+fi
+exit 0

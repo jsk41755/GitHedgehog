@@ -8,10 +8,7 @@ use hedgehog_auth::ProviderKind;
 use std::path::PathBuf;
 
 /// Multi-Repo Workspaces View (Synced with Supabase PostgreSQL or Local DB).
-pub fn render_workspaces_view(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
     let workspaces = app.workspaces.clone();
@@ -172,10 +169,7 @@ pub fn render_workspaces_view(
 }
 
 /// Unified Launchpad View (GitHub Private Repos PRs & Issues + GitLab / Bitbucket / Jira / Trello tabs).
-pub fn render_launchpad_view(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
     let filter = app.launchpad_filter;
@@ -394,10 +388,7 @@ fn provider_pill(
 }
 
 /// Cloud Patches View (Share & apply WIP patches securely via Supabase PostgreSQL).
-pub fn render_cloud_patches_view(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
     let patches = app.cloud_patches.clone();
@@ -538,10 +529,7 @@ pub fn render_cloud_patches_view(
 }
 
 /// Clean Settings View (ZERO credential/API-key text inputs).
-pub fn render_settings_view(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
     let session = app.auth_session.clone();

@@ -3,8 +3,7 @@ use crate::state::{GitHedgehogApp, MainTab, ModalKind, ToastKind, WorkspaceView}
 use crate::views::{
     commit_graph::render_history_view,
     devex_views::{
-        render_cloud_patches_view, render_launchpad_view, render_settings_view,
-        render_workspaces_view,
+        render_cloud_patches_view, render_launchpad_view, render_settings_view, render_workspaces_view,
     },
     left_sidebar::render_left_sidebar,
     merge_editor::render_merge_editor,
@@ -357,8 +356,7 @@ impl GitHedgehogApp {
         let can_undo = active_repo.is_some_and(|r| r.undo.can_undo());
         let can_redo = active_repo.is_some_and(|r| r.undo.can_redo());
         let gitflow_init = active_repo.is_some_and(|r| r.summary.gitflow_initialized);
-        let remote_url = active_repo
-            .and_then(|r| r.remotes.first().map(|rem| rem.fetch_url.clone()));
+        let remote_url = active_repo.and_then(|r| r.remotes.first().map(|rem| rem.fetch_url.clone()));
 
         h_flex()
             .h(px(56.))
@@ -395,7 +393,11 @@ impl GitHedgehogApp {
                         "st-pull",
                         "↓",
                         "Pull",
-                        if behind > 0 { Some(behind.to_string()) } else { None },
+                        if behind > 0 {
+                            Some(behind.to_string())
+                        } else {
+                            None
+                        },
                         has_repo,
                         p.accent_blue,
                         p,
@@ -432,7 +434,8 @@ impl GitHedgehogApp {
                         p.accent_blue,
                         p,
                         cx.listener(|this, _, window, cx| {
-                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal_primary_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                             this.modal = ModalKind::CreateBranch { from_ref: None };
                             cx.notify();
                         }),
@@ -463,8 +466,10 @@ impl GitHedgehogApp {
                                 .active_repo()
                                 .and_then(|r| r.summary.head_oid.clone())
                                 .unwrap_or_else(|| "HEAD".into());
-                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.modal_secondary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal_primary_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal_secondary_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                             this.modal = ModalKind::CreateTag { target_oid: head };
                             cx.notify();
                         }),
@@ -478,7 +483,8 @@ impl GitHedgehogApp {
                         p.accent_coral,
                         p,
                         cx.listener(|this, _, window, cx| {
-                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            this.modal_primary_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                             this.modal = ModalKind::CreateStash;
                             cx.notify();
                         }),
@@ -592,18 +598,12 @@ impl GitHedgehogApp {
                     // Left Navigation Sidebar
                     .child(render_left_sidebar(self, cx))
                     // Primary Workspace Pane (History Split OR File Status Split OR Merge/Rebase)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(match view_mode {
-                                WorkspaceView::History => render_history_view(self, cx).into_any_element(),
-                                WorkspaceView::FileStatus => render_file_status_view(self, cx).into_any_element(),
-                                WorkspaceView::MergeConflict => render_merge_editor(self, cx).into_any_element(),
-                                WorkspaceView::InteractiveRebase => render_rebase_view(self, cx).into_any_element(),
-                            }),
-                    ),
+                    .child(div().flex_1().min_w_0().h_full().child(match view_mode {
+                        WorkspaceView::History => render_history_view(self, cx).into_any_element(),
+                        WorkspaceView::FileStatus => render_file_status_view(self, cx).into_any_element(),
+                        WorkspaceView::MergeConflict => render_merge_editor(self, cx).into_any_element(),
+                        WorkspaceView::InteractiveRebase => render_rebase_view(self, cx).into_any_element(),
+                    })),
             )
             // Optional Bottom Dockable Terminal
             .when(self.show_terminal && self.active_repo().is_some(), |el| {
@@ -669,7 +669,11 @@ impl GitHedgehogApp {
                             ),
                     )
                     .when(self.is_busy, |row| {
-                        row.child(div().text_color(p.accent_blue).child(format!("⟳ {}", self.busy_label)))
+                        row.child(
+                            div()
+                                .text_color(p.accent_blue)
+                                .child(format!("⟳ {}", self.busy_label)),
+                        )
                     })
                     .children(toast_el),
             )
@@ -678,7 +682,9 @@ impl GitHedgehogApp {
                     .gap_3()
                     .items_center()
                     .child(div().child(match &self.auth_session {
-                        Some(s) if !s.is_offline_local => format!("GitHub: @{} (Private ✓)", s.github_username),
+                        Some(s) if !s.is_offline_local => {
+                            format!("GitHub: @{} (Private ✓)", s.github_username)
+                        }
                         Some(_) => l.t("Local Mode", "로컬 모드").into(),
                         None => l.t("Signed Out", "로그아웃됨").into(),
                     }))
@@ -704,7 +710,11 @@ fn nav_menu_item(
         .flex()
         .items_center()
         .cursor_pointer()
-        .bg(if active { p.accent_blue } else { gpui_kit::transparent_black() })
+        .bg(if active {
+            p.accent_blue
+        } else {
+            gpui_kit::transparent_black()
+        })
         .hover(|s| {
             if active {
                 s.bg(p.accent_blue)
@@ -713,8 +723,16 @@ fn nav_menu_item(
             }
         })
         .text_xs()
-        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-        .text_color(if active { rgb(0xFFFFFF).into() } else { p.text_secondary })
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active {
+            rgb(0xFFFFFF).into()
+        } else {
+            p.text_secondary
+        })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.active_main_tab = target;
             cx.notify();
@@ -745,9 +763,7 @@ fn st_toolbar_btn(
         .justify_center()
         .gap(px(2.))
         .when(enabled, |el| {
-            el.cursor_pointer()
-                .hover(|s| s.bg(p.bg_hover))
-                .on_click(on_click)
+            el.cursor_pointer().hover(|s| s.bg(p.bg_hover)).on_click(on_click)
         })
         .when(!enabled, |el| el.opacity(0.4))
         .child(

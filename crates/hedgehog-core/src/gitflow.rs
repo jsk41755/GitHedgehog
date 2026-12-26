@@ -16,7 +16,10 @@ impl GitFlow {
 
         // Ensure develop branch exists
         let develop_ref = format!("refs/heads/{}", cfg.develop_branch);
-        if engine.run_git(&["show-ref", "--verify", "--quiet", &develop_ref]).is_err() {
+        if engine
+            .run_git(&["show-ref", "--verify", "--quiet", &develop_ref])
+            .is_err()
+        {
             engine.create_branch(&cfg.develop_branch, None, true)?;
         }
         Ok(())

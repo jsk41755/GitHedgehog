@@ -2,9 +2,9 @@ use crate::diff::{build_hunk_patch, build_line_patch, parse_unified_diff};
 use crate::error::{HedgehogError, Result};
 use crate::graph::compute_commit_graph_layout;
 use crate::models::{
-    BlameLine, CommitNode, FileChange, FileChangeKind, FileDiff, GitRef, HookInfo, LfsFileInfo,
-    PullMode, RefKind, RemoteInfo, RepoState, RepoSummary, ResetMode, StashEntry, SubmoduleInfo,
-    WorkingTreeStatus, WorktreeInfo,
+    BlameLine, CommitNode, FileChange, FileChangeKind, FileDiff, GitRef, HookInfo, LfsFileInfo, PullMode,
+    RefKind, RemoteInfo, RepoState, RepoSummary, ResetMode, StashEntry, SubmoduleInfo, WorkingTreeStatus,
+    WorktreeInfo,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -71,11 +71,7 @@ impl GitEngine {
 
     /// Clones a public or private Git repository (supports GitHub OAuth token injection
     /// via ephemeral GIT_ASKPASS without ever storing secrets in `.git/config`).
-    pub fn clone_repo<P: AsRef<Path>>(
-        url: &str,
-        dest: P,
-        github_token: Option<&str>,
-    ) -> Result<Self> {
+    pub fn clone_repo<P: AsRef<Path>>(url: &str, dest: P, github_token: Option<&str>) -> Result<Self> {
         let git_binary = detect_git_binary()?;
         if let Some(parent) = dest.as_ref().parent() {
             std::fs::create_dir_all(parent)?;
@@ -87,8 +83,7 @@ impl GitEngine {
         };
 
         let mut cmd = base_command(&git_binary);
-        cmd.args(["clone", "--progress", url])
-            .arg(dest.as_ref());
+        cmd.args(["clone", "--progress", url]).arg(dest.as_ref());
         if let Some(ref ap) = askpass {
             ap.apply(&mut cmd);
         }
@@ -263,7 +258,13 @@ impl GitEngine {
     /// Lists all local branches, remote branches, and tags with ahead/behind info.
     pub fn list_refs(&self) -> Result<Vec<GitRef>> {
         let fmt = "%(refname)\x1f%(refname:short)\x1f%(objectname)\x1f%(HEAD)\x1f%(upstream:short)\x1f%(upstream:track)";
-        let out = self.run_git(&["for-each-ref", &format!("--format={fmt}"), "refs/heads", "refs/remotes", "refs/tags"])?;
+        let out = self.run_git(&[
+            "for-each-ref",
+            &format!("--format={fmt}"),
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ])?;
         let mut refs = Vec::new();
         for line in out.lines() {
             if line.trim().is_empty() {
@@ -406,10 +407,7 @@ impl GitEngine {
             }
             let oid = fields[0].trim().to_string();
             let short_oid = fields[1].trim().to_string();
-            let parents: Vec<String> = fields[2]
-                .split_whitespace()
-                .map(|s| s.to_string())
-                .collect();
+            let parents: Vec<String> = fields[2].split_whitespace().map(|s| s.to_string()).collect();
             let author_name = fields[3].to_string();
             let author_email = fields[4].to_string();
             let timestamp = fields[5].trim().parse::<i64>().unwrap_or(0);
@@ -458,10 +456,7 @@ impl GitEngine {
             let raw_path = line[3..].trim();
 
             let (old_path, path) = if let Some((a, b)) = raw_path.split_once(" -> ") {
-                (
-                    Some(unquote_git_path(a)),
-                    unquote_git_path(b),
-                )
+                (Some(unquote_git_path(a)), unquote_git_path(b))
             } else {
                 (None, unquote_git_path(raw_path))
             };
@@ -469,13 +464,7 @@ impl GitEngine {
             // Conflict combinations: DD, AU, UD, UA, DU, AA, UU
             if matches!(
                 (x, y),
-                ('D', 'D')
-                    | ('A', 'U')
-                    | ('U', 'D')
-                    | ('U', 'A')
-                    | ('D', 'U')
-                    | ('A', 'A')
-                    | ('U', 'U')
+                ('D', 'D') | ('A', 'U') | ('U', 'D') | ('U', 'A') | ('D', 'U') | ('A', 'A') | ('U', 'U')
             ) {
                 status.conflicted.push(FileChange {
                     path,
@@ -764,7 +753,13 @@ impl GitEngine {
         }
     }
 
-    pub fn push(&self, force_with_lease: bool, set_upstream: bool, remote: &str, branch: Option<&str>) -> Result<String> {
+    pub fn push(
+        &self,
+        force_with_lease: bool,
+        set_upstream: bool,
+        remote: &str,
+        branch: Option<&str>,
+    ) -> Result<String> {
         let mut args = vec!["push"];
         if force_with_lease {
             args.push("--force-with-lease");
@@ -842,7 +837,12 @@ impl GitEngine {
             let oid = parts.next().unwrap_or("").to_string();
             let path = parts.next().unwrap_or("").to_string();
             let url = self
-                .run_git(&["config", "--file", ".gitmodules", &format!("submodule.{path}.url")])
+                .run_git(&[
+                    "config",
+                    "--file",
+                    ".gitmodules",
+                    &format!("submodule.{path}.url"),
+                ])
                 .ok()
                 .map(|s| s.trim().to_string());
             res.push(SubmoduleInfo {
@@ -991,7 +991,10 @@ impl GitEngine {
                 let mut parts = line.split_whitespace();
                 oid = parts.next().unwrap_or("").to_string();
                 let _orig_ln = parts.next();
-                line_no = parts.next().and_then(|s| s.parse().ok()).unwrap_or(result.len() + 1);
+                line_no = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(result.len() + 1);
             }
         }
         Ok(result)

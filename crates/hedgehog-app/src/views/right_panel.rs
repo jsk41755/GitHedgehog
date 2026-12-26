@@ -11,10 +11,7 @@ use hedgehog_core::{FileChange, FileChangeKind};
 /// - Left Column: Staged Files (top) + Unstaged Files (bottom) + Merge Conflict alert
 /// - Right Column: Live Diff / Code Editor / Blame Pane (Hunk & Line staging)
 /// - Bottom Full-Width Bar: Commit Message + Amend / GPG Sign / Cloud Patch / Commit button
-pub fn render_file_status_view(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let Some(repo) = app.active_repo() else {
         return div().size_full().bg(p.bg_base).into_any_element();
@@ -137,7 +134,9 @@ pub fn render_file_status_view(
                                                     .ghost()
                                                     .xsmall()
                                                     .label("Unstage all")
-                                                    .on_click(cx.listener(|this, _, _, cx| this.unstage_all(cx))),
+                                                    .on_click(
+                                                        cx.listener(|this, _, _, cx| this.unstage_all(cx)),
+                                                    ),
                                             )
                                         }),
                                 )
@@ -179,7 +178,9 @@ pub fn render_file_status_view(
                                                     .secondary()
                                                     .xsmall()
                                                     .label("Stage all")
-                                                    .on_click(cx.listener(|this, _, _, cx| this.stage_all(cx))),
+                                                    .on_click(
+                                                        cx.listener(|this, _, _, cx| this.stage_all(cx)),
+                                                    ),
                                             )
                                         }),
                                 )
@@ -196,7 +197,13 @@ pub fn render_file_status_view(
                         ),
                 )
                 // RIGHT COLUMN: LIVE DIFF / CODE EDITOR / BLAME
-                .child(div().flex_1().min_w_0().h_full().child(render_working_diff_pane(app, cx))),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(render_working_diff_pane(app, cx)),
+                ),
         )
         // Bottom Full-Width Commit Bar
         .child(
@@ -245,8 +252,10 @@ pub fn render_file_status_view(
                                 .xsmall()
                                 .label("☁ Cloud Patch")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.modal_secondary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.modal_primary_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.modal_secondary_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
                                     this.modal = ModalKind::CreateCloudPatch;
                                     cx.notify();
                                 })),
@@ -294,7 +303,11 @@ fn render_file_row(
         .rounded_sm()
         .items_center()
         .justify_between()
-        .bg(if active { p.bg_selected } else { gpui_kit::transparent_black() })
+        .bg(if active {
+            p.bg_selected
+        } else {
+            gpui_kit::transparent_black()
+        })
         .hover(|s| s.bg(p.bg_hover))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {

@@ -9,10 +9,7 @@ use hedgehog_core::RefKind;
 
 /// Renders modal overlays: Unified GitHub OAuth2 Login Gate, Clone Private Repo,
 /// Merge Branch Picker, Create Branch/Tag/Stash/PR/Worktree/CloudPatch/Workspace, Drop Non-Git Folder, Command Palette.
-pub fn render_modal_overlay(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> Option<AnyElement> {
+pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> Option<AnyElement> {
     if app.modal == ModalKind::None {
         return None;
     }
@@ -308,17 +305,16 @@ fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> 
         )
 }
 
-fn render_merge_picker_modal(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let branches: Vec<String> = app
         .active_repo()
         .map(|r| {
             r.refs
                 .iter()
-                .filter(|rf| matches!(rf.kind, RefKind::LocalBranch | RefKind::RemoteBranch) && !rf.is_current)
+                .filter(|rf| {
+                    matches!(rf.kind, RefKind::LocalBranch | RefKind::RemoteBranch) && !rf.is_current
+                })
                 .map(|rf| rf.name.clone())
                 .collect()
         })
@@ -499,7 +495,11 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                                                     } else {
                                                         p.accent_blue
                                                     })
-                                                    .child(if repo.private { "🔒 PRIVATE" } else { "PUBLIC" }),
+                                                    .child(if repo.private {
+                                                        "🔒 PRIVATE"
+                                                    } else {
+                                                        "PUBLIC"
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -585,10 +585,7 @@ fn render_gitflow_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) 
         )
 }
 
-fn render_command_palette(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let query = app.command_palette_input.read(cx).value().to_lowercase();
 
@@ -673,12 +670,14 @@ fn render_command_palette(
                                 "pull-rebase" => this.pull_current(hedgehog_core::PullMode::Rebase, cx),
                                 "push" => this.push_current(false, cx),
                                 "branch" => {
-                                    this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.modal_primary_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
                                     this.modal = ModalKind::CreateBranch { from_ref: None };
                                 }
                                 "merge" => this.modal = ModalKind::MergeBranchPicker,
                                 "stash" => {
-                                    this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.modal_primary_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
                                     this.modal = ModalKind::CreateStash;
                                 }
                                 "undo" => this.undo_last(cx),
@@ -686,7 +685,8 @@ fn render_command_palette(
                                 "terminal" => this.show_terminal = !this.show_terminal,
                                 "open" => this.open_repo_dialog(cx),
                                 "clone" => {
-                                    this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.modal_primary_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
                                     this.modal = ModalKind::CloneRepo;
                                 }
                                 "workspaces" => this.active_main_tab = MainTab::Workspaces,
@@ -720,7 +720,13 @@ fn render_simple_input_modal(
         .bg(p.bg_panel)
         .border_1()
         .border_color(p.border)
-        .child(div().text_base().font_weight(FontWeight::BOLD).text_color(p.text_primary).child(title))
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_primary)
+                .child(title),
+        )
         .child(div().text_xs().text_color(p.text_muted).child(hint))
         .child(Input::new(&app.modal_primary_input).small())
         .child(
@@ -768,7 +774,13 @@ fn render_two_input_modal(
         .bg(p.bg_panel)
         .border_1()
         .border_color(p.border)
-        .child(div().text_base().font_weight(FontWeight::BOLD).text_color(p.text_primary).child(title))
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_primary)
+                .child(title),
+        )
         .child(div().text_xs().text_color(p.text_muted).child(hint1))
         .child(Input::new(&app.modal_primary_input).small())
         .child(div().text_xs().text_color(p.text_muted).child(hint2))

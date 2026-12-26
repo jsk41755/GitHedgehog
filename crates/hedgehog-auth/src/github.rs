@@ -131,6 +131,7 @@ impl GitHubClient {
         Ok(resp.json().await?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_pull_request(
         &self,
         token: &str,
@@ -216,7 +217,9 @@ pub fn parse_github_owner_repo(remote_url: &str) -> Option<(String, String)> {
         return Some((o.to_string(), r.to_string()));
     }
     if let Ok(url) = url::Url::parse(trimmed)
-        && url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+        && url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
     {
         let mut segs = url.path_segments()?;
         let o = segs.next()?.to_string();

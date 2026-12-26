@@ -1,0 +1,65 @@
+name: PR Checks (Signed Commits & Title)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  verify-signatures:
+    name: Verify Commit Signatures (GPG / SSH / Verified Bot)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all PR commits to be cryptographically verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          COMMITS_JSON=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/commits")
+          TOTAL=$(printf '%s' "$COMMITS_JSON" | jq 'length')
+          echo "Inspecting ${TOTAL} commit(s) in PR #${PR_NUMBER}..."
+
+          UNVERIFIED=$(printf '%s' "$COMMITS_JSON" | jq -r '
+            .[]
+            | select(.commit.verification.verified != true)
+            | "  - \(.sha[0:8]) | author=\(.author.login // .commit.author.name) | reason=\(.commit.verification.reason) | \(.commit.message | split("\n")[0])"
+          ')
+
+          if [ -n "$UNVERIFIED" ]; then
+            echo "::error::All commits in a Pull Request must carry a GitHub-verified signature (GPG, SSH, S/MIME, or verified Bot)."
+            echo ""
+            echo "Unverified commits found:"
+            printf '%s\n' "$UNVERIFIED"
+            echo ""
+            echo "How to fix:"
+            echo "  1. Configure GPG or SSH commit signing on your GitHub account."
+            echo "  2. Run: git config --global commit.gpgsign true"
+            echo "  3. Re-sign commits: git rebase --exec 'git commit --amend --no-edit -S' origin/main"
+            echo "  4. Force-push your PR branch."
+            exit 1
+          fi
+
+          echo "All ${TOTAL} commit(s) carry verified signatures."
+
+  verify-pr-title:
+    name: Validate PR Title (Conventional Commits)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Conventional Commits PR title format
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          PATTERN='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-zA-Z0-9._/-]+\))?!?: .+'
+          if ! printf '%s\n' "$PR_TITLE" | grep -Eq "$PATTERN"; then
+            echo "::error::PR title must follow Conventional Commits (e.g. 'feat(graph): improve branch colors'). Got: '$PR_TITLE'"
+            exit 1
+          fi
+          echo "PR title format OK: $PR_TITLE"

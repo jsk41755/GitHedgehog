@@ -25,7 +25,9 @@ mod integration_tests {
         let dir = std::env::temp_dir().join(format!("git_hedgehog_test_{}", uuid::Uuid::new_v4()));
         let engine = GitEngine::init_repo(&dir, "main").expect("git init");
         engine.run_git(&["config", "user.name", "Hedgehog CI"]).unwrap();
-        engine.run_git(&["config", "user.email", "ci@git-hedgehog.app"]).unwrap();
+        engine
+            .run_git(&["config", "user.email", "ci@git-hedgehog.app"])
+            .unwrap();
 
         // 1. Create file, check status, stage, commit
         std::fs::write(dir.join("README.md"), "# GitHedgehog\nline 2\n").unwrap();
@@ -53,7 +55,10 @@ mod integration_tests {
 
         // 3. Undo checkout returns to feature/demo, Redo returns to main
         undo.undo(&engine).unwrap();
-        assert_eq!(engine.summary().unwrap().head_branch.as_deref(), Some("feature/demo"));
+        assert_eq!(
+            engine.summary().unwrap().head_branch.as_deref(),
+            Some("feature/demo")
+        );
         undo.redo(&engine).unwrap();
         assert_eq!(engine.summary().unwrap().head_branch.as_deref(), Some("main"));
 

@@ -162,10 +162,8 @@ impl CloudClient {
                 email: meta.email,
                 display_name: meta.display_name,
                 avatar_url: meta.avatar_url,
-                access_token: KeyringStore::get_secret(KeyringStore::KEY_ACCESS_TOKEN)
-                    .unwrap_or_default(),
-                refresh_token: KeyringStore::get_secret(KeyringStore::KEY_AUTH_REFRESH)
-                    .unwrap_or_default(),
+                access_token: KeyringStore::get_secret(KeyringStore::KEY_ACCESS_TOKEN).unwrap_or_default(),
+                refresh_token: KeyringStore::get_secret(KeyringStore::KEY_AUTH_REFRESH).unwrap_or_default(),
                 github_provider_token: KeyringStore::get_secret(KeyringStore::KEY_GITHUB_TOKEN),
                 expires_at: meta.expires_at,
                 provider: meta.provider,
@@ -379,11 +377,7 @@ impl CloudClient {
         Ok(resp.json().await.unwrap_or_else(|_| load_local_db().workspaces))
     }
 
-    pub async fn save_workspace(
-        &self,
-        session: &AuthSession,
-        ws: &WorkspaceRecord,
-    ) -> anyhow::Result<()> {
+    pub async fn save_workspace(&self, session: &AuthSession, ws: &WorkspaceRecord) -> anyhow::Result<()> {
         let mut db = load_local_db();
         if let Some(existing) = db.workspaces.iter_mut().find(|w| w.id == ws.id) {
             *existing = ws.clone();
@@ -430,7 +424,10 @@ impl CloudClient {
         if !resp.status().is_success() {
             return Ok(load_local_db().cloud_patches);
         }
-        Ok(resp.json().await.unwrap_or_else(|_| load_local_db().cloud_patches))
+        Ok(resp
+            .json()
+            .await
+            .unwrap_or_else(|_| load_local_db().cloud_patches))
     }
 
     pub async fn create_cloud_patch(
@@ -692,10 +689,7 @@ async fn wait_for_oauth_callback(listener: TcpListener) -> anyhow::Result<(Strin
     }
 }
 
-async fn serve_focus_requests(
-    listener: TcpListener,
-    on_focus: std::sync::Arc<dyn Fn() + Send + Sync>,
-) {
+async fn serve_focus_requests(listener: TcpListener, on_focus: std::sync::Arc<dyn Fn() + Send + Sync>) {
     while let Ok((mut socket, _)) = listener.accept().await {
         let mut buf = [0u8; 1024];
         let Ok(n) = socket.read(&mut buf).await else {
@@ -735,10 +729,7 @@ fn parse_auth_response(val: Value) -> anyhow::Result<AuthSession> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let expires_in = val
-        .get("expires_in")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(3600);
+    let expires_in = val.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
     let expires_at = val
         .get("expires_at")
         .and_then(|v| v.as_i64())

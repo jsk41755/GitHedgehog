@@ -60,7 +60,10 @@ pub fn execute_interactive_rebase(
     #[cfg(target_os = "windows")]
     let seq_editor_path = {
         let p = temp.join(format!("hedgehog_seq_ed_{id}.cmd"));
-        let script = format!("@echo off\r\ncopy /Y \"{}\" \"%~1\" >nul\r\n", todo_file.display());
+        let script = format!(
+            "@echo off\r\ncopy /Y \"{}\" \"%~1\" >nul\r\n",
+            todo_file.display()
+        );
         std::fs::write(&p, script)?;
         p
     };
@@ -89,7 +92,10 @@ pub fn execute_interactive_rebase(
         #[cfg(target_os = "windows")]
         let p = {
             let p = temp.join(format!("hedgehog_msg_ed_{id}.cmd"));
-            std::fs::write(&p, format!("@echo off\r\ncopy /Y \"{}\" \"%~1\" >nul\r\n", msg_file.display()))?;
+            std::fs::write(
+                &p,
+                format!("@echo off\r\ncopy /Y \"{}\" \"%~1\" >nul\r\n", msg_file.display()),
+            )?;
             p
         };
         #[cfg(not(target_os = "windows"))]

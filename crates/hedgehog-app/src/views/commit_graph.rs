@@ -259,7 +259,11 @@ fn render_commit_row(
     let row_bg = if is_selected {
         p.bg_selected
     } else if idx % 2 == 1 {
-        if p.is_dark { rgba(0xFFFFFF04).into() } else { rgb(0xFAFBFC).into() }
+        if p.is_dark {
+            rgba(0xFFFFFF04).into()
+        } else {
+            rgb(0xFAFBFC).into()
+        }
     } else {
         p.bg_base
     };
@@ -432,7 +436,11 @@ fn render_commit_row(
                         .min_w_0()
                         .truncate()
                         .text_xs()
-                        .font_weight(if is_head { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .font_weight(if is_head {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(p.text_primary)
                         .child(subject),
                 ),
@@ -469,10 +477,7 @@ fn render_commit_row(
 /// Bottom Split Panel:
 /// Left = Commit Details + Quick Git Actions + Changed Files List
 /// Right = Instant Live File Diff Viewer (Inline / Split)
-fn render_bottom_commit_split(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let repo = app.active_repo().unwrap();
     let Some(commit) = repo.selected_commit().cloned() else {
@@ -550,12 +555,10 @@ fn render_bottom_commit_split(
                                 .text_color(p.text_primary)
                                 .child(commit.subject.clone()),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child(format!("Author: {} <{}>", commit.author_name, commit.author_email)),
-                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(format!(
+                            "Author: {} <{}>",
+                            commit.author_name, commit.author_email
+                        )))
                         // Quick Actions
                         .child(
                             h_flex()
@@ -567,7 +570,9 @@ fn render_bottom_commit_split(
                                         .secondary()
                                         .xsmall()
                                         .label("Checkout")
-                                        .on_click(cx.listener(move |this, _, _, cx| this.checkout_ref(&oid_co, cx))),
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| this.checkout_ref(&oid_co, cx)),
+                                        ),
                                 )
                                 .child(
                                     Button::new("h-br")
@@ -575,47 +580,46 @@ fn render_bottom_commit_split(
                                         .xsmall()
                                         .label("+ Branch")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.modal_primary_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
                                             this.modal = ModalKind::CreateBranch {
                                                 from_ref: Some(oid_br.clone()),
                                             };
                                             cx.notify();
                                         })),
                                 )
-                                .child(
-                                    Button::new("h-tag")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("+ Tag")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.modal_secondary_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.modal = ModalKind::CreateTag {
-                                                target_oid: oid_tag.clone(),
-                                            };
-                                            cx.notify();
-                                        })),
-                                )
+                                .child(Button::new("h-tag").ghost().xsmall().label("+ Tag").on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.modal_primary_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.modal_secondary_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.modal = ModalKind::CreateTag {
+                                            target_oid: oid_tag.clone(),
+                                        };
+                                        cx.notify();
+                                    }),
+                                ))
                                 .child(
                                     Button::new("h-cp")
                                         .ghost()
                                         .xsmall()
                                         .label("Cherry-pick")
-                                        .on_click(cx.listener(move |this, _, _, cx| this.cherry_pick_commit(&oid_cp, cx))),
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cherry_pick_commit(&oid_cp, cx)
+                                        })),
                                 )
-                                .child(
-                                    Button::new("h-rev")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Revert")
-                                        .on_click(cx.listener(move |this, _, _, cx| this.revert_commit(&oid_rev, cx))),
-                                )
+                                .child(Button::new("h-rev").ghost().xsmall().label("Revert").on_click(
+                                    cx.listener(move |this, _, _, cx| this.revert_commit(&oid_rev, cx)),
+                                ))
                                 .child(
                                     Button::new("h-rb")
                                         .warning()
                                         .xsmall()
                                         .label("Rebase -i")
-                                        .on_click(cx.listener(move |this, _, _, cx| this.open_interactive_rebase(&oid_rb, cx))),
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_interactive_rebase(&oid_rb, cx)
+                                        })),
                                 )
                                 .child(
                                     Button::new("h-rs-s")
@@ -655,7 +659,11 @@ fn render_bottom_commit_split(
                                 .rounded_sm()
                                 .items_center()
                                 .justify_between()
-                                .bg(if active { p.bg_selected } else { gpui_kit::transparent_black() })
+                                .bg(if active {
+                                    p.bg_selected
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
                                 .hover(|s| s.bg(p.bg_hover))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -677,8 +685,16 @@ fn render_bottom_commit_split(
                                     h_flex()
                                         .gap_1()
                                         .text_xs()
-                                        .child(div().text_color(p.accent_green).child(format!("+{}", fd.additions)))
-                                        .child(div().text_color(p.accent_red).child(format!("-{}", fd.deletions))),
+                                        .child(
+                                            div()
+                                                .text_color(p.accent_green)
+                                                .child(format!("+{}", fd.additions)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(p.accent_red)
+                                                .child(format!("-{}", fd.deletions)),
+                                        ),
                                 )
                         })),
                 ),
@@ -748,29 +764,28 @@ fn render_bottom_commit_split(
                                 ),
                         ),
                 )
-                .child(div().flex_1().min_h_0().child(match active_diff {
-                    Some(ref d) if is_split => render_split_diff_readonly(d, p).into_any_element(),
-                    Some(ref d) => render_inline_diff_readonly(d, p).into_any_element(),
-                    None => v_flex()
-                        .size_full()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(app.language.t(
-                            "Select a changed file to preview its diff.",
-                            "변경된 파일을 선택하면 Diff를 미리볼 수 있습니다.",
-                        ))
-                        .into_any_element(),
-                })),
+                .child(
+                    div().flex_1().min_h_0().child(match active_diff {
+                        Some(ref d) if is_split => render_split_diff_readonly(d, p).into_any_element(),
+                        Some(ref d) => render_inline_diff_readonly(d, p).into_any_element(),
+                        None => v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(app.language.t(
+                                "Select a changed file to preview its diff.",
+                                "변경된 파일을 선택하면 Diff를 미리볼 수 있습니다.",
+                            ))
+                            .into_any_element(),
+                    }),
+                ),
         )
         .into_any_element()
 }
 
-fn render_empty_repo_welcome(
-    app: &GitHedgehogApp,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
+fn render_empty_repo_welcome(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
     let accent_blue = p.accent_blue;
@@ -805,15 +820,10 @@ fn render_empty_repo_welcome(
                                 .text_color(p.text_primary)
                                 .child("GitHedgehog"),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child(l.t(
-                                    "Open, clone, or create a Git repository to get started",
-                                    "로컬 저장소를 열거나 클론·생성하여 시작하세요",
-                                )),
-                        ),
+                        .child(div().text_xs().text_color(p.text_muted).child(l.t(
+                            "Open, clone, or create a Git repository to get started",
+                            "로컬 저장소를 열거나 클론·생성하여 시작하세요",
+                        ))),
                 )
                 .child(
                     h_flex()
@@ -865,15 +875,10 @@ fn render_empty_repo_welcome(
                                             "프로젝트 폴더를 여기에 드래그 앤 드롭하세요",
                                         )),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_muted)
-                                        .child(l.t(
-                                            "Git repos open immediately; regular folders support one-click git init",
-                                            "Git 저장소는 즉시 열리며, 일반 폴더는 원클릭 git init을 지원합니다",
-                                        )),
-                                ),
+                                .child(div().text_xs().text_color(p.text_muted).child(l.t(
+                                    "Git repos open immediately; regular folders support one-click git init",
+                                    "Git 저장소는 즉시 열리며, 일반 폴더는 원클릭 git init을 지원합니다",
+                                ))),
                         ),
                 )
                 .child(

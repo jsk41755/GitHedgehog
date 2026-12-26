@@ -12,6 +12,8 @@
 
 ## Checklist
 
+- [ ] All commits in this PR are signed (GPG / SSH / Verified Bot)
+- [ ] `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass with zero warnings
 - [ ] `cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal` passes locally
 - [ ] `cargo check --workspace` passes with zero warnings
 - [ ] User-facing UI text includes both English and Korean via `app.language.t(...)`

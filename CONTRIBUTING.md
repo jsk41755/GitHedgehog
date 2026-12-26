@@ -53,17 +53,40 @@ cargo run --bin git-hedgehog
 
 ---
 
+### Local Git Hooks (Pre-Commit Lint & Commit Message Validation)
+Activate the repository's shared Git hooks once after cloning so formatting (`rustfmt`), `clippy -D warnings`, secret guards, and Conventional Commits checks run automatically on every commit:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+### Signed Commits Requirement (GPG / SSH / Verified Bot)
+All commits submitted via Pull Request **must be cryptographically signed** and show as **Verified** on GitHub (GPG, SSH, S/MIME, or GitHub-verified bots such as Dependabot):
+
+```bash
+# Option A: Sign with GPG
+git config --global user.signingkey <YOUR_GPG_KEY_ID>
+git config --global commit.gpgsign true
+
+# Option B: Sign with your existing SSH key (Git 2.34+)
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/id_ed25519.pub
+git config --global commit.gpgsign true
+```
+
 ## Pull Request Process
 
 1. Fork the repository and create a descriptive branch from `main` (e.g., `feat/keyboard-nav` or `fix/diff-scroll`).
-2. Follow [Conventional Commits](https://www.conventionalcommits.org/) for commit messages (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `ci:`).
-3. Ensure formatting, compilation, and tests pass cleanly:
+2. Activate `.githooks` (`git config core.hooksPath .githooks`) and ensure all commits are **GPG/SSH signed**.
+3. Follow [Conventional Commits](https://www.conventionalcommits.org/) for both commit messages and the PR title (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `ci:`).
+4. Ensure formatting, lints, compilation, and tests pass cleanly:
    ```bash
    cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets -- -D warnings
    cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
    cargo check --workspace
    ```
-4. Open a Pull Request describing the motivation, changes, and screenshots (for UI changes).
+5. Open a Pull Request describing the motivation, changes, and screenshots (for UI changes).
 
 ---
 

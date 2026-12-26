@@ -114,7 +114,10 @@ impl TerminalSession {
     }
 
     pub fn send_command(&self, command: &str) -> anyhow::Result<()> {
-        let mut w = self.writer.lock().map_err(|_| anyhow::anyhow!("PTY lock poisoned"))?;
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PTY lock poisoned"))?;
         #[cfg(target_os = "windows")]
         write!(w, "{command}\r\n")?;
         #[cfg(not(target_os = "windows"))]
@@ -124,7 +127,10 @@ impl TerminalSession {
     }
 
     pub fn write_raw(&self, input: &str) -> anyhow::Result<()> {
-        let mut w = self.writer.lock().map_err(|_| anyhow::anyhow!("PTY lock poisoned"))?;
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PTY lock poisoned"))?;
         w.write_all(input.as_bytes())?;
         w.flush()?;
         Ok(())
@@ -142,10 +148,7 @@ impl TerminalSession {
     }
 
     pub fn lines(&self) -> Vec<String> {
-        self.buffer
-            .lock()
-            .map(|b| b.snapshot())
-            .unwrap_or_default()
+        self.buffer.lock().map(|b| b.snapshot()).unwrap_or_default()
     }
 
     pub fn clear(&self) {

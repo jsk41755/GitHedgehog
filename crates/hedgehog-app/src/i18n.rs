@@ -65,9 +65,7 @@ impl AppLanguage {
     pub fn save(self) {
         let dir = AppBackendConfig::data_dir();
         if std::fs::create_dir_all(&dir).is_ok() {
-            let prefs = UserPreferences {
-                language: Some(self),
-            };
+            let prefs = UserPreferences { language: Some(self) };
             if let Ok(json) = serde_json::to_string_pretty(&prefs) {
                 let _ = std::fs::write(Self::prefs_path(), json);
             }
@@ -86,7 +84,7 @@ impl AppLanguage {
             if (lang_id & 0x03FF) == 0x12 {
                 return Self::Ko;
             }
-            return Self::En;
+            Self::En
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -96,11 +94,7 @@ impl AppLanguage {
                 .or_else(|_| std::env::var("LANG"))
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if loc.starts_with("ko") {
-                Self::Ko
-            } else {
-                Self::En
-            }
+            if loc.starts_with("ko") { Self::Ko } else { Self::En }
         }
     }
 }
