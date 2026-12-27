@@ -37,35 +37,85 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
     let view = repo.workspace_view;
     let dirty = repo.status.total_changes();
     let has_conflicts = repo.status.has_conflicts();
+    let sec = app.sidebar_sections.clone();
 
-    let local_branches: Vec<_> = repo
+    // Compute section counts cheaply and only clone vectors for expanded sections.
+    let local_branch_count = repo
         .refs
         .iter()
         .filter(|r| r.kind == RefKind::LocalBranch)
-        .cloned()
-        .collect();
-    let remote_branches: Vec<_> = repo
+        .count();
+    let remote_branch_count = repo
         .refs
         .iter()
         .filter(|r| r.kind == RefKind::RemoteBranch)
-        .cloned()
-        .collect();
-    let tags: Vec<_> = repo
-        .refs
-        .iter()
-        .filter(|r| r.kind == RefKind::Tag)
-        .cloned()
-        .collect();
-    let stashes = repo.stashes.clone();
-    let remotes = repo.remotes.clone();
-    let submodules = repo.submodules.clone();
-    let worktrees = repo.worktrees.clone();
-    let lfs_files = repo.lfs_files.clone();
-    let hooks = repo.hooks.clone();
-    let prs = repo.repo_prs.clone();
+        .count();
+    let tag_count = repo.refs.iter().filter(|r| r.kind == RefKind::Tag).count();
+    let stash_count = repo.stashes.len();
+    let worktree_count = repo.worktrees.len();
+    let submodule_count = repo.submodules.len();
+    let pr_count = repo.repo_prs.len();
+    let lfs_hooks_count = repo.lfs_files.len() + repo.hooks.iter().filter(|h| h.enabled).count();
+
+    let local_branches: Vec<_> = if sec.branches {
+        repo.refs
+            .iter()
+            .filter(|r| r.kind == RefKind::LocalBranch)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let remote_branches: Vec<_> = if sec.remotes {
+        repo.refs
+            .iter()
+            .filter(|r| r.kind == RefKind::RemoteBranch)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tags: Vec<_> = if sec.tags {
+        repo.refs
+            .iter()
+            .filter(|r| r.kind == RefKind::Tag)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let stashes = if sec.stashes {
+        repo.stashes.clone()
+    } else {
+        Vec::new()
+    };
+    let remotes = if sec.remotes {
+        repo.remotes.clone()
+    } else {
+        Vec::new()
+    };
+    let submodules = if sec.submodules {
+        repo.submodules.clone()
+    } else {
+        Vec::new()
+    };
+    let worktrees = if sec.worktrees {
+        repo.worktrees.clone()
+    } else {
+        Vec::new()
+    };
+    let hooks = if sec.lfs_hooks {
+        repo.hooks.clone()
+    } else {
+        Vec::new()
+    };
+    let prs = if sec.pull_requests {
+        repo.repo_prs.clone()
+    } else {
+        Vec::new()
+    };
     let lfs_installed = repo.summary.lfs_installed;
     let selected_commit_oid = repo.selected_commit().map(|c| c.oid.clone());
-    let sec = app.sidebar_sections.clone();
 
     div()
         .id("workspace-sidebar")
@@ -160,7 +210,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .child(tree_header(
                     "sec-branches",
                     "BRANCHES",
-                    local_branches.len(),
+                    local_branch_count,
                     sec.branches,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -293,7 +343,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .child(tree_header(
                     "sec-tags",
                     "TAGS",
-                    tags.len(),
+                    tag_count,
                     sec.tags,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -378,7 +428,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .child(tree_header(
                     "sec-remotes",
                     "REMOTES",
-                    remote_branches.len(),
+                    remote_branch_count,
                     sec.remotes,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -577,7 +627,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .child(tree_header(
                     "sec-stashes",
                     "STASHES",
-                    stashes.len(),
+                    stash_count,
                     sec.stashes,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -653,7 +703,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .child(tree_header(
                     "sec-wt",
                     "WORKTREES",
-                    worktrees.len(),
+                    worktree_count,
                     sec.worktrees,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -735,7 +785,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .child(tree_header(
                     "sec-sub",
                     "SUBMODULES",
-                    submodules.len(),
+                    submodule_count,
                     sec.submodules,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -767,7 +817,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .child(tree_header(
                     "sec-prs",
                     "PULL REQUESTS",
-                    prs.len(),
+                    pr_count,
                     sec.pull_requests,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -835,7 +885,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .child(tree_header(
                     "sec-lfs",
                     "GIT LFS & HOOKS",
-                    lfs_files.len() + hooks.iter().filter(|h| h.enabled).count(),
+                    lfs_hooks_count,
                     sec.lfs_hooks,
                     p,
                     cx.listener(|this, _, _, cx| {

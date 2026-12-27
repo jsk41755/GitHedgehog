@@ -604,13 +604,18 @@ pub struct GitHedgehogApp {
     pub commit_context_menu: Option<CommitContextMenu>,
     pub toast: Option<ToastMessage>,
     pub is_busy: bool,
+    pub busy_count: usize,
     pub is_signing_in: bool,
     pub busy_label: String,
     pub loading_repo_label: Option<String>,
     pub is_refreshing: bool,
     pub show_startup_splash: bool,
     pub startup_status: String,
-    pub anim_epoch: std::time::Instant,
+    pub status_spinner: Entity<crate::app_shell::ArcSpinnerView>,
+    pub overlay_spinner: Entity<crate::app_shell::ArcSpinnerView>,
+    pub auth_spinner: Entity<crate::app_shell::ArcSpinnerView>,
+    pub diff_spinner: Entity<crate::app_shell::ArcSpinnerView>,
+    pub splash_progress: Entity<crate::app_shell::SplashProgressView>,
     pub auth_attempt_id: u64,
 
     // Shared GPUI Kit Input / Textarea states (NO credential input fields!)
@@ -932,6 +937,13 @@ impl GitHedgehogApp {
         }
         crate::theme::apply_tooltip_theme_colors(initial_dark, cx);
 
+        let anim_epoch = std::time::Instant::now();
+        let status_spinner = cx.new(|_| crate::app_shell::ArcSpinnerView::new(13.0, 2.0, anim_epoch));
+        let overlay_spinner = cx.new(|_| crate::app_shell::ArcSpinnerView::new(26.0, 3.0, anim_epoch));
+        let auth_spinner = cx.new(|_| crate::app_shell::ArcSpinnerView::new(28.0, 3.0, anim_epoch));
+        let diff_spinner = cx.new(|_| crate::app_shell::ArcSpinnerView::new(22.0, 2.5, anim_epoch));
+        let splash_progress = cx.new(|_| crate::app_shell::SplashProgressView::new(188.0, 64.0, anim_epoch));
+
         Self {
             runtime,
             backend_config,
@@ -959,13 +971,18 @@ impl GitHedgehogApp {
             commit_context_menu: None,
             toast: None,
             is_busy: false,
+            busy_count: 0,
             is_signing_in: false,
             busy_label: String::new(),
             loading_repo_label: None,
             is_refreshing: false,
             show_startup_splash: true,
             startup_status: initial_startup_status,
-            anim_epoch: std::time::Instant::now(),
+            status_spinner,
+            overlay_spinner,
+            auth_spinner,
+            diff_spinner,
+            splash_progress,
             auth_attempt_id: 0,
             search_input,
             displayed_search: String::new(),
@@ -1084,10 +1101,8 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::Ko => format!("{label} 커밋 위치로 이동하는 중..."),
         };
         let label_owned = label.to_string();
-        self.is_busy = true;
-        self.busy_label = load_msg.clone();
-        self.loading_repo_label = Some(load_msg);
-        cx.notify();
+        self.loading_repo_label = Some(load_msg.clone());
+        self.begin_busy(load_msg, cx);
 
         let expanded_limit = (current_limit + COMMIT_PAGE_SIZE * 4).clamp(2000, 5000);
         let oid_search = target_oid.clone();
@@ -1111,8 +1126,7 @@ impl GitHedgehogApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
 
                 if let Ok((commits, found, diffs)) = loaded
@@ -1150,6 +1164,40 @@ impl GitHedgehogApp {
             });
         })
         .detach();
+    }
+
+    pub fn begin_busy(&mut self, label: impl Into<String>, cx: &mut Context<Self>) {
+        self.busy_count = self.busy_count.saturating_add(1);
+        self.is_busy = true;
+        self.busy_label = label.into();
+        cx.notify();
+    }
+
+    pub fn end_busy(&mut self) {
+        self.busy_count = self.busy_count.saturating_sub(1);
+        self.is_busy = self.busy_count > 0;
+        if !self.is_busy {
+            self.busy_label.clear();
+        }
+    }
+
+    pub fn select_repo_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.open_repos.len() {
+            return;
+        }
+        self.show_new_tab = false;
+        self.active_repo_idx = idx;
+        self.active_main_tab = MainTab::Repository;
+        let query = self.open_repos[idx].history_query.clone();
+        if self.displayed_search != query {
+            self.displayed_search = query.clone();
+            self.search_input
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+        }
+        self.save_open_repos();
+        self.ensure_active_terminal_if_visible(cx);
+        self.refresh_repo_github_prs(cx);
+        cx.notify();
     }
 
     pub fn notify_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -1256,10 +1304,8 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::Ko => format!("{display_name} 프로젝트를 불러오는 중..."),
         };
 
-        self.is_busy = true;
-        self.busy_label = load_label.clone();
-        self.loading_repo_label = Some(load_label);
-        cx.notify();
+        self.loading_repo_label = Some(load_label.clone());
+        self.begin_busy(load_label, cx);
 
         let rt = Arc::clone(&self.runtime);
         let original_path = path.clone();
@@ -1274,8 +1320,7 @@ impl GitHedgehogApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
 
                 match res {
@@ -1376,10 +1421,8 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::En => format!("Initializing {display_name}..."),
             crate::i18n::AppLanguage::Ko => format!("{display_name} Git 저장소 초기화 중..."),
         };
-        self.is_busy = true;
-        self.busy_label = label.clone();
-        self.loading_repo_label = Some(label);
-        cx.notify();
+        self.loading_repo_label = Some(label.clone());
+        self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
         let folder_init = folder.clone();
@@ -1388,8 +1431,7 @@ impl GitHedgehogApp {
                 .spawn_blocking(move || GitEngine::init_repo(&folder_init, "main"))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
                 match res {
                     Ok(Ok(_)) => app.open_repo_path(folder, cx),
@@ -1413,10 +1455,8 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::En => "Loading dropped project...".to_string(),
             crate::i18n::AppLanguage::Ko => "드롭한 프로젝트를 불러오는 중...".to_string(),
         };
-        self.is_busy = true;
-        self.busy_label = label.clone();
-        self.loading_repo_label = Some(label);
-        cx.notify();
+        self.loading_repo_label = Some(label.clone());
+        self.begin_busy(label, cx);
 
         let owned_paths: Vec<PathBuf> = paths.to_vec();
         let rt = Arc::clone(&self.runtime);
@@ -1467,8 +1507,7 @@ impl GitHedgehogApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
 
                 let Ok((loaded_tabs, first_non_git_dir, failure)) = result else {
@@ -1563,11 +1602,9 @@ impl GitHedgehogApp {
                     crate::i18n::AppLanguage::En => format!("Cloning {repo_name}..."),
                     crate::i18n::AppLanguage::Ko => format!("{repo_name} 저장소를 클론하는 중..."),
                 };
-                app.is_busy = true;
-                app.busy_label = label.clone();
-                app.loading_repo_label = Some(label);
+                app.loading_repo_label = Some(label.clone());
                 app.modal = ModalKind::None;
-                cx.notify();
+                app.begin_busy(label, cx);
             });
 
             let dest_c = dest.clone();
@@ -1575,8 +1612,7 @@ impl GitHedgehogApp {
                 .spawn_blocking(move || GitEngine::clone_repo(&url, &dest_c, token.as_deref()))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
                 match res {
                     Ok(Ok(_)) => app.open_repo_path(dest, cx),
@@ -1590,6 +1626,56 @@ impl GitHedgehogApp {
 
     pub fn refresh_active_repo(&mut self, cx: &mut Context<Self>) {
         self.refresh_active_repo_inner(true, None, false, cx);
+    }
+
+    /// Refreshes a specific open repository tab by path (even if the user switched tabs
+    /// while a background Git operation was running).
+    pub fn refresh_repo_by_path(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
+        if self.active_repo().is_some_and(|r| r.engine.repo_path == root) {
+            self.refresh_active_repo_inner(true, None, false, cx);
+            return;
+        }
+        let Some(repo) = self.open_repos.iter_mut().find(|r| r.engine.repo_path == root) else {
+            return;
+        };
+        let request = uuid::Uuid::new_v4();
+        repo.refresh_request = request;
+        repo.history_request = request;
+        repo.loading_history = false;
+        let engine = repo.engine.clone();
+        let commit_limit = repo.commit_limit;
+        let current_oid = repo.selected_commit().map(|c| c.oid.clone());
+        let search_query = Some(repo.history_query.clone());
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let snap = rt
+                .spawn_blocking(move || {
+                    OpenRepoTab::load_refresh_snapshot_blocking(
+                        engine,
+                        commit_limit,
+                        search_query,
+                        current_oid,
+                        None,
+                    )
+                })
+                .await;
+            if let Ok(Ok(snap)) = snap {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(repo) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == snap.repo_path && r.refresh_request == request)
+                    {
+                        repo.apply_refresh_snapshot(snap);
+                        if let Some(ref w) = repo.watcher {
+                            w.clear();
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn refresh_active_repo_inner(
@@ -1625,13 +1711,13 @@ impl GitHedgehogApp {
                 crate::i18n::AppLanguage::En => "Refreshing repository...".to_string(),
                 crate::i18n::AppLanguage::Ko => "저장소 새로고침 중...".to_string(),
             };
-            self.is_busy = true;
-            self.busy_label = label.clone();
             if show_overlay {
-                self.loading_repo_label = Some(label);
+                self.loading_repo_label = Some(label.clone());
             }
+            self.begin_busy(label, cx);
+        } else {
+            cx.notify();
         }
-        cx.notify();
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -1650,8 +1736,7 @@ impl GitHedgehogApp {
             let _ = this.update(cx, |app, cx| {
                 app.is_refreshing = false;
                 if show_status_spinner {
-                    app.is_busy = false;
-                    app.busy_label.clear();
+                    app.end_busy();
                     if show_overlay {
                         app.loading_repo_label = None;
                     }
@@ -1671,9 +1756,13 @@ impl GitHedgehogApp {
                         .iter_mut()
                         .find(|r| r.engine.repo_path == snap.repo_path && r.refresh_request == request)
                     {
-                        if repo.history_request != request || repo.diff_request != diff_request {
-                            // A newer selection owns the detail pane.
+                        if repo.history_request != request {
                             snap.commits = None;
+                        } else if repo.diff_request != diff_request {
+                            // User clicked a different commit while refreshing: keep new commit list
+                            // but preserve their newer detail preview selection.
+                            snap.selected_idx = repo.selected_commit_idx;
+                            snap.commit_preview = None;
                         }
                         repo.apply_refresh_snapshot(snap);
                         if let Some(ref w) = repo.watcher {
@@ -1954,10 +2043,44 @@ impl GitHedgehogApp {
         );
     }
 
+    fn refresh_open_working_diff(&mut self, cx: &mut Context<Self>) {
+        let Some((path, staged, untracked)) = self.active_repo().and_then(|r| {
+            r.active_file_diff
+                .as_ref()
+                .map(|d| (d.path.clone(), r.active_diff_staged, r.active_diff_untracked))
+        }) else {
+            return;
+        };
+        let still_exists = self.active_repo().is_some_and(|r| {
+            if staged {
+                r.status.staged.iter().any(|f| f.path == path)
+            } else {
+                r.status.unstaged.iter().any(|f| f.path == path)
+            }
+        });
+        if !still_exists {
+            if let Some(r) = self.active_repo_mut() {
+                r.active_file_diff = None;
+            }
+            cx.notify();
+            return;
+        }
+        self.open_working_file_diff(path, staged, untracked, cx);
+    }
+
     pub fn stage_file(&mut self, path: &str, cx: &mut Context<Self>) {
         if let Some(repo) = self.active_repo_mut() {
             match repo.engine.stage_file(path) {
-                Ok(_) => self.refresh_active_repo(cx),
+                Ok(_) => {
+                    if repo
+                        .active_file_diff
+                        .as_ref()
+                        .is_some_and(|d| d.path == path && !repo.active_diff_staged)
+                    {
+                        repo.active_file_diff = None;
+                    }
+                    self.refresh_active_repo(cx);
+                }
                 Err(e) => self.notify_toast(ToastKind::Error, format!("Stage failed: {e}"), cx),
             }
         }
@@ -1966,7 +2089,16 @@ impl GitHedgehogApp {
     pub fn unstage_file(&mut self, path: &str, cx: &mut Context<Self>) {
         if let Some(repo) = self.active_repo_mut() {
             match repo.engine.unstage_file(path) {
-                Ok(_) => self.refresh_active_repo(cx),
+                Ok(_) => {
+                    if repo
+                        .active_file_diff
+                        .as_ref()
+                        .is_some_and(|d| d.path == path && repo.active_diff_staged)
+                    {
+                        repo.active_file_diff = None;
+                    }
+                    self.refresh_active_repo(cx);
+                }
                 Err(e) => self.notify_toast(ToastKind::Error, format!("Unstage failed: {e}"), cx),
             }
         }
@@ -1976,8 +2108,16 @@ impl GitHedgehogApp {
         if let Some(repo) = self.active_repo_mut() {
             match repo.engine.stage_all() {
                 Ok(_) => {
+                    if !repo.active_diff_staged {
+                        repo.active_file_diff = None;
+                    }
                     self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Info, "Staged all changes", cx);
+                    self.notify_toast(
+                        ToastKind::Info,
+                        self.language
+                            .t("Staged all changes", "모든 변경 사항을 스테이징했습니다"),
+                        cx,
+                    );
                 }
                 Err(e) => self.notify_toast(ToastKind::Error, format!("Stage all failed: {e}"), cx),
             }
@@ -1988,8 +2128,16 @@ impl GitHedgehogApp {
         if let Some(repo) = self.active_repo_mut() {
             match repo.engine.unstage_all() {
                 Ok(_) => {
+                    if repo.active_diff_staged {
+                        repo.active_file_diff = None;
+                    }
                     self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Info, "Unstaged all changes", cx);
+                    self.notify_toast(
+                        ToastKind::Info,
+                        self.language
+                            .t("Unstaged all changes", "모든 스테이징을 해제했습니다"),
+                        cx,
+                    );
                 }
                 Err(e) => self.notify_toast(ToastKind::Error, format!("Unstage all failed: {e}"), cx),
             }
@@ -2212,7 +2360,12 @@ impl GitHedgehogApp {
     pub fn commit_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let summary = self.commit_summary_input.read(cx).value().trim().to_string();
         if summary.is_empty() {
-            self.notify_toast(ToastKind::Error, "Please enter a commit message", cx);
+            self.notify_toast(
+                ToastKind::Error,
+                self.language
+                    .t("Please enter a commit message", "커밋 메시지를 입력해 주세요"),
+                cx,
+            );
             return;
         }
         let body = self.commit_body_input.read(cx).value().trim().to_string();
@@ -2222,43 +2375,72 @@ impl GitHedgehogApp {
             format!("{summary}\n\n{body}")
         };
 
-        let Some(repo) = self.active_repo_mut() else {
+        let Some(repo) = self.active_repo() else {
             return;
         };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
         let prev_oid = repo.summary.head_oid.clone().unwrap_or_default();
+        let head_branch = repo.summary.head_branch.clone();
         let amend = repo.amend_commit;
         let sign = repo.sign_commit;
 
-        match repo.engine.commit(&full_msg, amend, sign) {
-            Ok(_) => {
-                let new_oid = repo
-                    .engine
-                    .run_git(&["rev-parse", "HEAD"])
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if !prev_oid.is_empty() && !amend {
-                    repo.undo.push(
-                        format!("Commit '{summary}'"),
-                        UndoActionKind::Commit {
-                            branch: repo.summary.head_branch.clone(),
-                            prev_oid,
-                            commit_oid: new_oid,
-                            message: full_msg,
-                        },
-                    );
+        self.begin_busy(self.language.t("Creating commit...", "커밋 생성 중..."), cx);
+        let rt = Arc::clone(&self.runtime);
+        let msg_for_git = full_msg.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    engine.commit(&msg_for_git, amend, sign)?;
+                    let new_oid = engine
+                        .run_git(&["rev-parse", "HEAD"])
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    Ok::<String, hedgehog_core::HedgehogError>(new_oid)
+                })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(new_oid)) => {
+                        if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                            if !prev_oid.is_empty() && !amend {
+                                repo.undo.push(
+                                    format!("Commit '{summary}'"),
+                                    UndoActionKind::Commit {
+                                        branch: head_branch,
+                                        prev_oid,
+                                        commit_oid: new_oid,
+                                        message: full_msg,
+                                    },
+                                );
+                            }
+                            repo.amend_commit = false;
+                            repo.drafts.clear();
+                            repo.clear_file_selection();
+                        }
+                        app.commit_summary_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        app.commit_body_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            format!("{}: {summary}", app.language.t("Committed", "커밋 완료")),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        app.notify_toast(ToastKind::Error, format!("Commit failed: {e}"), cx);
+                    }
+                    Err(e) => {
+                        app.notify_toast(ToastKind::Error, format!("Commit task error: {e}"), cx);
+                    }
                 }
-                repo.amend_commit = false;
-                repo.clear_file_selection();
-                self.commit_summary_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.commit_body_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.refresh_active_repo(cx);
-                self.notify_toast(ToastKind::Success, format!("Committed: {summary}"), cx);
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Commit failed: {e}"), cx),
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn undo_last(&mut self, cx: &mut Context<Self>) {
@@ -2267,10 +2449,12 @@ impl GitHedgehogApp {
         };
         match repo.undo.undo(&repo.engine) {
             Ok(msg) => {
+                repo.drafts.clear();
                 self.refresh_active_repo(cx);
+                self.refresh_open_working_diff(cx);
                 self.notify_toast(ToastKind::Success, msg, cx);
             }
-            Err(e) => self.notify_toast(ToastKind::Info, e.to_string(), cx),
+            Err(e) => self.notify_toast(ToastKind::Error, e.to_string(), cx),
         }
     }
 
@@ -2280,10 +2464,12 @@ impl GitHedgehogApp {
         };
         match repo.undo.redo(&repo.engine) {
             Ok(msg) => {
+                repo.drafts.clear();
                 self.refresh_active_repo(cx);
+                self.refresh_open_working_diff(cx);
                 self.notify_toast(ToastKind::Success, msg, cx);
             }
-            Err(e) => self.notify_toast(ToastKind::Info, e.to_string(), cx),
+            Err(e) => self.notify_toast(ToastKind::Error, e.to_string(), cx),
         }
     }
 
@@ -2307,18 +2493,15 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::Ko => format!("{target_owned} 체크아웃 중..."),
         };
 
-        self.is_busy = true;
-        self.busy_label = label.clone();
-        self.loading_repo_label = Some(label);
-        cx.notify();
+        self.loading_repo_label = Some(label.clone());
+        self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
         let t_run = target_owned.clone();
         cx.spawn(async move |this, cx| {
             let res = rt.spawn_blocking(move || engine.checkout(&t_run)).await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
                 match res {
                     Ok(Ok(_)) => {
@@ -2335,7 +2518,7 @@ impl GitHedgehogApp {
                                 },
                             );
                         }
-                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.refresh_repo_by_path(&repo_path, cx);
                         app.notify_toast(ToastKind::Success, format!("Checked out {target_owned}"), cx);
                     }
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Checkout failed: {e}"), cx),
@@ -2355,16 +2538,15 @@ impl GitHedgehogApp {
             return;
         };
         let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
         let from_owned = from_ref.map(str::to_string);
         self.modal = ModalKind::None;
         let label = match self.language {
             crate::i18n::AppLanguage::En => format!("Creating branch '{name}'..."),
             crate::i18n::AppLanguage::Ko => format!("'{name}' 브랜치 생성 중..."),
         };
-        self.is_busy = true;
-        self.busy_label = label.clone();
-        self.loading_repo_label = Some(label);
-        cx.notify();
+        self.loading_repo_label = Some(label.clone());
+        self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
         let n_run = name.clone();
@@ -2373,12 +2555,11 @@ impl GitHedgehogApp {
                 .spawn_blocking(move || engine.create_branch(&n_run, from_owned.as_deref(), true))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
                 match res {
                     Ok(Ok(_)) => {
-                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(ToastKind::Success, format!("Created & checked out '{name}'"), cx);
                     }
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Branch failed: {e}"), cx),
@@ -2397,9 +2578,7 @@ impl GitHedgehogApp {
         let repo_path = repo.engine.repo_path.clone();
         let name_owned = name.to_string();
         let oid_owned = oid.to_string();
-        self.is_busy = true;
-        self.busy_label = format!("Deleting branch '{name_owned}'...");
-        cx.notify();
+        self.begin_busy(format!("Deleting branch '{name_owned}'..."), cx);
 
         let rt = Arc::clone(&self.runtime);
         let n_run = name_owned.clone();
@@ -2408,8 +2587,7 @@ impl GitHedgehogApp {
                 .spawn_blocking(move || engine.delete_branch(&n_run, force))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 match res {
                     Ok(Ok(_)) => {
                         if let Some(repo) = app
@@ -2425,7 +2603,7 @@ impl GitHedgehogApp {
                                 },
                             );
                         }
-                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.refresh_repo_by_path(&repo_path, cx);
                         app.notify_toast(
                             ToastKind::Info,
                             format!("Deleted branch '{name_owned}' (Undo available)"),
@@ -2448,25 +2626,23 @@ impl GitHedgehogApp {
             return;
         };
         let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
         let branch_owned = branch.to_string();
         let label = match self.language {
             crate::i18n::AppLanguage::En => format!("Merging '{branch_owned}'..."),
             crate::i18n::AppLanguage::Ko => format!("'{branch_owned}' 병합 중..."),
         };
-        self.is_busy = true;
-        self.busy_label = label.clone();
-        self.loading_repo_label = Some(label);
-        cx.notify();
+        self.loading_repo_label = Some(label.clone());
+        self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
         let b_run = branch_owned.clone();
         cx.spawn(async move |this, cx| {
             let res = rt.spawn_blocking(move || engine.merge(&b_run, false)).await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
-                app.refresh_active_repo_inner(true, None, false, cx);
+                app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Merged '{branch_owned}'"), cx),
                     Ok(Err(e)) => app.notify_toast(
@@ -2486,25 +2662,23 @@ impl GitHedgehogApp {
             return;
         };
         let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
         let oid_owned = oid.to_string();
         let short = oid_owned[..7.min(oid_owned.len())].to_string();
         let label = match self.language {
             crate::i18n::AppLanguage::En => format!("Cherry-picking {short}..."),
             crate::i18n::AppLanguage::Ko => format!("{short} 체리픽 중..."),
         };
-        self.is_busy = true;
-        self.busy_label = label.clone();
-        self.loading_repo_label = Some(label);
-        cx.notify();
+        self.loading_repo_label = Some(label.clone());
+        self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt.spawn_blocking(move || engine.cherry_pick(&oid_owned)).await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
-                app.refresh_active_repo_inner(true, None, false, cx);
+                app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Cherry-picked {short}"), cx),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cherry-pick failed: {e}"), cx),
@@ -2520,25 +2694,23 @@ impl GitHedgehogApp {
             return;
         };
         let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
         let oid_owned = oid.to_string();
         let short = oid_owned[..7.min(oid_owned.len())].to_string();
         let label = match self.language {
             crate::i18n::AppLanguage::En => format!("Reverting {short}..."),
             crate::i18n::AppLanguage::Ko => format!("{short} 리버트 중..."),
         };
-        self.is_busy = true;
-        self.busy_label = label.clone();
-        self.loading_repo_label = Some(label);
-        cx.notify();
+        self.loading_repo_label = Some(label.clone());
+        self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt.spawn_blocking(move || engine.revert_commit(&oid_owned)).await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
-                app.refresh_active_repo_inner(true, None, false, cx);
+                app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Reverted {short}"), cx),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Revert failed: {e}"), cx),
@@ -2598,10 +2770,8 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::En => format!("Resetting ({mode:?}) to {short}..."),
             crate::i18n::AppLanguage::Ko => format!("{short}로 리셋({mode:?}) 중..."),
         };
-        self.is_busy = true;
-        self.busy_label = label.clone();
-        self.loading_repo_label = Some(label);
-        cx.notify();
+        self.loading_repo_label = Some(label.clone());
+        self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
         let oid_run = oid_owned.clone();
@@ -2613,8 +2783,7 @@ impl GitHedgehogApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.loading_repo_label = None;
                 match res {
                     Ok(Ok((prev_oid, branch))) => {
@@ -2642,7 +2811,7 @@ impl GitHedgehogApp {
                                 },
                             );
                         }
-                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.refresh_repo_by_path(&repo_path, cx);
                         app.notify_toast(ToastKind::Success, format!("Reset ({mode:?}) completed"), cx);
                     }
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Reset failed: {e}"), cx),
@@ -2658,13 +2827,12 @@ impl GitHedgehogApp {
             return;
         };
         let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
         let name_owned = name.to_string();
         let oid_owned = oid.to_string();
         let msg_owned = msg.map(str::to_string);
         self.modal = ModalKind::None;
-        self.is_busy = true;
-        self.busy_label = format!("Creating tag '{name_owned}'...");
-        cx.notify();
+        self.begin_busy(format!("Creating tag '{name_owned}'..."), cx);
 
         let rt = Arc::clone(&self.runtime);
         let n_run = name_owned.clone();
@@ -2673,11 +2841,10 @@ impl GitHedgehogApp {
                 .spawn_blocking(move || engine.create_tag(&n_run, &oid_owned, msg_owned.as_deref()))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 match res {
                     Ok(Ok(_)) => {
-                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(ToastKind::Success, format!("Created tag '{name_owned}'"), cx);
                     }
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Tag failed: {e}"), cx),
@@ -2693,21 +2860,19 @@ impl GitHedgehogApp {
             return;
         };
         let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
         let name_owned = name.to_string();
-        self.is_busy = true;
-        self.busy_label = format!("Deleting tag '{name_owned}'...");
-        cx.notify();
+        self.begin_busy(format!("Deleting tag '{name_owned}'..."), cx);
 
         let rt = Arc::clone(&self.runtime);
         let n_run = name_owned.clone();
         cx.spawn(async move |this, cx| {
             let res = rt.spawn_blocking(move || engine.delete_tag(&n_run)).await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 match res {
                     Ok(Ok(_)) => {
-                        app.refresh_active_repo_inner(true, None, false, cx);
+                        app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(ToastKind::Info, format!("Deleted tag '{name_owned}'"), cx);
                     }
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Delete tag failed: {e}"), cx),
@@ -2725,19 +2890,17 @@ impl GitHedgehogApp {
             return;
         };
         let engine = repo.engine.clone();
-        self.is_busy = true;
-        self.busy_label = "Fetching all remotes...".into();
-        cx.notify();
+        let root = repo.engine.repo_path.clone();
+        self.begin_busy("Fetching all remotes...", cx);
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt.spawn_blocking(move || engine.fetch_all()).await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 match res {
                     Ok(Ok(_)) => {
-                        app.refresh_active_repo(cx);
+                        app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(ToastKind::Success, "Fetched all remotes", cx);
                     }
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Fetch failed: {e}"), cx),
@@ -2753,17 +2916,15 @@ impl GitHedgehogApp {
             return;
         };
         let engine = repo.engine.clone();
-        self.is_busy = true;
-        self.busy_label = format!("Pulling ({mode:?})...");
-        cx.notify();
+        let root = repo.engine.repo_path.clone();
+        self.begin_busy(format!("Pulling ({mode:?})..."), cx);
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt.spawn_blocking(move || engine.pull(mode)).await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
-                app.refresh_active_repo(cx);
+                app.end_busy();
+                app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => app.notify_toast(ToastKind::Success, "Pull completed", cx),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Pull failed: {e}"), cx),
@@ -2785,20 +2946,18 @@ impl GitHedgehogApp {
             return;
         };
         let engine = repo.engine.clone();
-        self.is_busy = true;
-        self.busy_label = self
-            .language
-            .t("Updating repository settings...", "저장소 설정 변경 중...")
-            .into();
+        let root_owned = root.to_path_buf();
         self.modal = ModalKind::None;
-        cx.notify();
+        let label = self
+            .language
+            .t("Updating repository settings...", "저장소 설정 변경 중...");
+        self.begin_busy(label, cx);
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt.spawn_blocking(move || operation(&engine)).await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
-                app.refresh_active_repo(cx);
+                app.end_busy();
+                app.refresh_repo_by_path(&root_owned, cx);
                 match res {
                     Ok(Ok(())) => app.notify_toast(ToastKind::Success, success, cx),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, e.to_string(), cx),
@@ -2887,9 +3046,7 @@ impl GitHedgehogApp {
             return;
         }
         self.modal = ModalKind::None;
-        self.is_busy = true;
-        self.busy_label = format!("Pushing to {remote}...");
-        cx.notify();
+        self.begin_busy(format!("Pushing to {remote}..."), cx);
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -2897,9 +3054,8 @@ impl GitHedgehogApp {
                 .spawn_blocking(move || engine.push_branch(&remote, &branch, &target, track))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
-                app.refresh_active_repo(cx);
+                app.end_busy();
+                app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => app.notify_toast(ToastKind::Success, "Push succeeded", cx),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Push failed: {e}"), cx),
@@ -3043,9 +3199,9 @@ impl GitHedgehogApp {
         let Some(repo) = self.active_repo() else { return };
         let engine = repo.engine.clone();
         let path = engine.repo_path.clone();
-        self.loading_repo_label = Some(self.language.t("Rebasing...", "리베이스 중...").into());
-        self.is_busy = true;
-        cx.notify();
+        let label = self.language.t("Rebasing...", "리베이스 중...").to_string();
+        self.loading_repo_label = Some(label.clone());
+        self.begin_busy(label, cx);
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let result = rt
@@ -3056,7 +3212,7 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.loading_repo_label = None;
-                app.is_busy = false;
+                app.end_busy();
                 let l = app.language;
                 if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == path)
                     && let Ok((res, state)) = &result
@@ -3070,9 +3226,7 @@ impl GitHedgehogApp {
                         repo.rebase_onto.clear();
                     }
                 }
-                if app.active_repo().is_some_and(|r| r.engine.repo_path == path) {
-                    app.refresh_active_repo(cx);
-                }
+                app.refresh_repo_by_path(&path, cx);
                 match result {
                     Ok((Ok(_), hedgehog_core::RepoState::Rebasing)) => app.notify_toast(
                         ToastKind::Info,
@@ -3098,71 +3252,189 @@ impl GitHedgehogApp {
     // --- Stashes, GitFlow, Worktrees, Submodules, LFS ---
 
     pub fn stash_push(&mut self, message: Option<&str>, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.stash_push(message, true) {
-                Ok(_) => {
-                    self.modal = ModalKind::None;
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, "Stashed working changes", cx);
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let msg = message.map(str::to_string);
+        self.modal = ModalKind::None;
+        self.begin_busy(
+            self.language.t("Stashing changes...", "변경 사항 스태시 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.stash_push(msg.as_deref(), true))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(_)) => {
+                        if let Some(r) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                            r.drafts.clear();
+                            r.clear_file_selection();
+                        }
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            app.language
+                                .t("Stashed working changes", "작업 중인 변경 사항을 스태시했습니다"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Stash failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Stash task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Stash failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn stash_action(&mut self, index: usize, action: &str, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            let res = match action {
-                "pop" => repo.engine.stash_pop(index),
-                "apply" => repo.engine.stash_apply(index),
-                _ => repo.engine.stash_drop(index),
-            };
-            match res {
-                Ok(_) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, format!("Stash {action} succeeded"), cx);
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let action_owned = action.to_string();
+        self.begin_busy(format!("Stash {action_owned}..."), cx);
+        let rt = Arc::clone(&self.runtime);
+        let act = action_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || match act.as_str() {
+                    "pop" => engine.stash_pop(index),
+                    "apply" => engine.stash_apply(index),
+                    "drop" => engine.stash_drop(index),
+                    other => Err(hedgehog_core::HedgehogError::InvalidOperation(format!(
+                        "Unknown stash action: {other}"
+                    ))),
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_repo_by_path(&root, cx);
+                        app.refresh_open_working_diff(cx);
+                        app.notify_toast(ToastKind::Success, format!("Stash {action_owned} succeeded"), cx);
+                    }
+                    Ok(Err(e)) => {
+                        app.notify_toast(ToastKind::Error, format!("Stash {action_owned} failed: {e}"), cx)
+                    }
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Stash task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Stash {action} failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn gitflow_init(&mut self, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match GitFlow::init(&repo.engine, &GitFlowConfig::default()) {
-                Ok(_) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, "GitFlow initialized (main / develop)", cx);
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        self.begin_busy(
+            self.language.t("Initializing GitFlow...", "GitFlow 초기화 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || GitFlow::init(&engine, &GitFlowConfig::default()))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            app.language.t(
+                                "GitFlow initialized (main / develop)",
+                                "GitFlow 초기화 완료 (main / develop)",
+                            ),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("GitFlow init failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("GitFlow task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("GitFlow init failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn gitflow_start(&mut self, kind: &str, name: &str, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            let res = match kind {
-                "feature" => GitFlow::start_feature(&repo.engine, name),
-                "release" => GitFlow::start_release(&repo.engine, name),
-                _ => GitFlow::start_hotfix(&repo.engine, name),
-            };
-            match res {
-                Ok(branch) => {
-                    self.modal = ModalKind::None;
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(
-                        ToastKind::Success,
-                        format!("Started GitFlow branch '{branch}'"),
-                        cx,
-                    );
-                }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("GitFlow start failed: {e}"), cx),
-            }
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter a branch or version name",
+                    "브랜치 또는 버전 이름을 입력해 주세요",
+                ),
+                cx,
+            );
+            return;
         }
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let kind_owned = kind.to_string();
+        self.modal = ModalKind::None;
+        self.begin_busy(format!("Starting GitFlow {kind_owned}..."), cx);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || match kind_owned.as_str() {
+                    "feature" => GitFlow::start_feature(&engine, &trimmed),
+                    "release" => GitFlow::start_release(&engine, &trimmed),
+                    _ => GitFlow::start_hotfix(&engine, &trimmed),
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(branch)) => {
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            format!("Started GitFlow branch '{branch}'"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        app.notify_toast(ToastKind::Error, format!("GitFlow start failed: {e}"), cx)
+                    }
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("GitFlow task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn add_worktree(&mut self, branch: &str, cx: &mut Context<Self>) {
-        let branch = branch.to_string();
+        let branch = branch.trim().to_string();
+        if branch.is_empty() || branch.contains("..") {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter a valid branch name",
+                    "올바른 브랜치 이름을 입력해 주세요",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(origin_root) = self.active_repo().map(|r| r.engine.repo_path.clone()) else {
+            return;
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -3176,21 +3448,51 @@ impl GitHedgehogApp {
             let Some(folder) = paths.pop() else {
                 return;
             };
+            let safe_dir_name: String = branch
+                .chars()
+                .map(|c| match c {
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+                    _ => c,
+                })
+                .collect();
+            let wt_dir = folder.join(safe_dir_name.trim_matches('.'));
+            let setup = this
+                .update(cx, |app, cx| {
+                    let engine = app
+                        .open_repos
+                        .iter()
+                        .find(|r| r.engine.repo_path == origin_root)
+                        .map(|r| r.engine.clone())?;
+                    app.modal = ModalKind::None;
+                    app.begin_busy(
+                        app.language
+                            .t("Creating worktree...", "작업 트리를 생성하는 중..."),
+                        cx,
+                    );
+                    Some((engine, Arc::clone(&app.runtime)))
+                })
+                .ok()
+                .flatten();
+            let Some((engine, rt)) = setup else {
+                return;
+            };
+            let wt_for_git = wt_dir.clone();
+            let res = rt
+                .spawn_blocking(move || engine.add_worktree(&wt_for_git, &branch, true))
+                .await;
             let _ = this.update(cx, |app, cx| {
-                if let Some(repo) = app.active_repo_mut() {
-                    let wt_dir = folder.join(branch.replace('/', "-"));
-                    match repo.engine.add_worktree(&wt_dir, &branch, true) {
-                        Ok(_) => {
-                            app.modal = ModalKind::None;
-                            app.refresh_active_repo(cx);
-                            app.notify_toast(
-                                ToastKind::Success,
-                                format!("Created worktree at {}", wt_dir.display()),
-                                cx,
-                            );
-                        }
-                        Err(e) => app.notify_toast(ToastKind::Error, format!("Worktree failed: {e}"), cx),
+                app.end_busy();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_repo_by_path(&origin_root, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            format!("Created worktree at {}", wt_dir.display()),
+                            cx,
+                        );
                     }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Worktree failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Worktree task error: {e}"), cx),
                 }
             });
         })
@@ -3233,9 +3535,7 @@ impl GitHedgehogApp {
             .language
             .t("Removing worktree...", "작업 트리를 삭제하는 중...")
             .to_string();
-        self.is_busy = true;
-        self.busy_label = label;
-        cx.notify();
+        self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
         let path_for_git = path.clone();
@@ -3244,11 +3544,10 @@ impl GitHedgehogApp {
                 .spawn_blocking(move || engine.remove_worktree(&path_for_git, force))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 match res {
                     Ok(Ok(_)) => {
-                        app.refresh_active_repo(cx);
+                        app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(
                             ToastKind::Info,
                             app.language.t("Removed worktree", "작업 트리를 삭제했습니다"),
@@ -3286,27 +3585,74 @@ impl GitHedgehogApp {
     }
 
     pub fn submodule_update(&mut self, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.submodule_update_init() {
-                Ok(_) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, "Updated submodules recursively", cx);
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        self.begin_busy(
+            self.language
+                .t("Updating submodules...", "서브모듈 업데이트 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.submodule_update_init()).await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            app.language.t(
+                                "Updated submodules recursively",
+                                "서브모듈을 재귀적으로 업데이트했습니다",
+                            ),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        app.notify_toast(ToastKind::Error, format!("Submodule update failed: {e}"), cx)
+                    }
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Submodule task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Submodule update failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn lfs_pull(&mut self, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.lfs_pull() {
-                Ok(_) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, "Git LFS pull completed", cx);
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        self.begin_busy(
+            self.language
+                .t("Pulling Git LFS objects...", "Git LFS 객체 받는 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.lfs_pull()).await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            app.language.t("Git LFS pull completed", "Git LFS pull 완료"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Git LFS pull failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("LFS task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Git LFS pull failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     // --- Embedded Terminal ---
@@ -3436,8 +3782,9 @@ impl GitHedgehogApp {
     pub fn cancel_github_sign_in(&mut self, cx: &mut Context<Self>) {
         self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
         self.is_signing_in = false;
-        self.is_busy = false;
-        self.busy_label.clear();
+        if !self.is_busy {
+            self.busy_label.clear();
+        }
         let rt_cancel = Arc::clone(&self.runtime);
         rt_cancel.spawn(async {
             CloudClient::cancel_active_oauth().await;
@@ -3746,9 +4093,7 @@ impl GitHedgehogApp {
         };
 
         self.modal = ModalKind::None;
-        self.is_busy = true;
-        self.busy_label = "Creating GitHub Pull Request...".into();
-        cx.notify();
+        self.begin_busy("Creating GitHub Pull Request...", cx);
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -3760,8 +4105,7 @@ impl GitHedgehogApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 match res {
                     Ok(Ok(pr)) => {
                         app.refresh_repo_github_prs(cx);
@@ -3848,9 +4192,7 @@ impl GitHedgehogApp {
         let paths = ws.repo_paths.clone();
         let gh_u = self.github_username.clone();
         let gh_t = self.github_token.clone();
-        self.is_busy = true;
-        self.busy_label = format!("Batch fetching {} repos...", paths.len());
-        cx.notify();
+        self.begin_busy(format!("Batch fetching {} repos...", paths.len()), cx);
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -3870,8 +4212,7 @@ impl GitHedgehogApp {
                 .await
                 .unwrap_or(0);
             let _ = this.update(cx, |app, cx| {
-                app.is_busy = false;
-                app.busy_label.clear();
+                app.end_busy();
                 app.refresh_active_repo(cx);
                 app.notify_toast(
                     ToastKind::Success,

@@ -21,14 +21,6 @@ use hedgehog_core::{PullMode, ResetMode};
 
 impl Render for GitHedgehogApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(repo) = self.active_repo()
-            && self.displayed_search != repo.history_query
-        {
-            self.displayed_search = repo.history_query.clone();
-            self.search_input.update(cx, |input, cx| {
-                input.set_value(self.displayed_search.clone(), window, cx)
-            });
-        }
         let p = self.palette;
 
         let accent_blue = p.accent_blue;
@@ -174,12 +166,8 @@ impl GitHedgehogApp {
                             .border_x_1()
                             .border_color(if is_active { p.accent_blue } else { p.border })
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.show_new_tab = false;
-                                this.active_repo_idx = i;
-                                this.active_main_tab = MainTab::Repository;
-                                this.save_open_repos();
-                                cx.notify();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_repo_tab(i, window, cx);
                             }))
                             .child(
                                 div()
@@ -683,12 +671,6 @@ impl GitHedgehogApp {
 
     fn render_startup_splash(&self) -> impl IntoElement {
         let p = self.palette;
-        let epoch = self.anim_epoch;
-        let track_col: Hsla = if p.is_dark {
-            rgba(0xFFFFFF18).into()
-        } else {
-            rgba(0x1D6FE822).into()
-        };
 
         v_flex()
             .id("startup-splash")
@@ -722,24 +704,13 @@ impl GitHedgehogApp {
                     .text_color(p.text_muted)
                     .child(self.startup_status.clone()),
             )
-            .child(render_splash_progress_bar(
-                188.0,
-                64.0,
-                p.accent_blue,
-                track_col,
-                epoch,
-            ))
+            .child(self.splash_progress.clone())
     }
 
     fn render_loading_overlay(&self) -> Option<AnyElement> {
         let label = self.loading_repo_label.clone()?;
         let p = self.palette;
         let l = self.language;
-        let track_col: Hsla = if p.is_dark {
-            rgba(0xFFFFFF18).into()
-        } else {
-            rgba(0x1D6FE822).into()
-        };
 
         Some(
             div()
@@ -770,13 +741,7 @@ impl GitHedgehogApp {
                                 .gap_3()
                                 .items_center()
                                 .child(img(HEDGEHOG_LOGO_PNG).size(px(36.)).rounded(px(9.)))
-                                .child(render_arc_spinner(
-                                    26.0,
-                                    3.0,
-                                    p.accent_blue,
-                                    track_col,
-                                    self.anim_epoch,
-                                )),
+                                .child(self.overlay_spinner.clone()),
                         )
                         .child(
                             div()
@@ -801,11 +766,6 @@ impl GitHedgehogApp {
         }
         let p = self.palette;
         let l = self.language;
-        let track_col: Hsla = if p.is_dark {
-            rgba(0xFFFFFF18).into()
-        } else {
-            rgba(0x1D6FE822).into()
-        };
 
         Some(
             div()
@@ -837,13 +797,7 @@ impl GitHedgehogApp {
                                 .gap_3()
                                 .items_center()
                                 .child(img(HEDGEHOG_LOGO_PNG).size(px(40.)).rounded(px(10.)))
-                                .child(render_arc_spinner(
-                                    28.0,
-                                    3.0,
-                                    p.accent_blue,
-                                    track_col,
-                                    self.anim_epoch,
-                                )),
+                                .child(self.auth_spinner.clone()),
                         )
                         .child(
                             div()
@@ -939,26 +893,24 @@ impl GitHedgehogApp {
                                     .child("GitHedgehog"),
                             ),
                     )
-                    .when(self.is_busy, |row| {
-                        let track_col: Hsla = if p.is_dark {
-                            rgba(0xFFFFFF18).into()
-                        } else {
-                            rgba(0x1D6FE822).into()
-                        };
-                        row.child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(render_arc_spinner(
-                                    13.0,
-                                    2.0,
-                                    p.accent_blue,
-                                    track_col,
-                                    self.anim_epoch,
-                                ))
-                                .child(div().text_color(p.accent_blue).child(self.busy_label.clone())),
-                        )
-                    })
+                    .when(
+                        self.is_busy && !self.is_signing_in && self.loading_repo_label.is_none(),
+                        |row| {
+                            row.child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(self.status_spinner.clone())
+                                    .child(div().text_color(p.accent_blue).child(
+                                        if self.busy_label.is_empty() {
+                                            l.t("Working...", "작업 중...").to_string()
+                                        } else {
+                                            self.busy_label.clone()
+                                        },
+                                    )),
+                            )
+                        },
+                    )
                     .children(toast_el),
             )
             .child(
@@ -1362,94 +1314,146 @@ fn st_toolbar_btn(
         )
 }
 
-/// VSync-driven GPU rotating arc spinner. Computes angle directly from `epoch` inside `paint`
-/// and schedules the next VSync frame via `window.request_animation_frame()` with zero view-level
-/// re-renders and zero dependency on OS reduced-motion settings.
-pub(crate) fn render_arc_spinner(
+/// Isolated GPUI view for a VSync-driven rotating arc spinner.
+/// Because `window.request_animation_frame()` notifies only `current_view()`,
+/// isolating the spinner in its own `Entity` prevents 60-144 Hz full-app re-renders.
+pub(crate) struct ArcSpinnerView {
     size_px: f32,
     stroke_px: f32,
-    accent: Hsla,
-    track: Hsla,
     epoch: std::time::Instant,
-) -> impl IntoElement {
-    canvas(
-        move |_, _, _| {},
-        move |bounds, _, window, _cx| {
-            let elapsed = epoch.elapsed().as_secs_f32();
-            let angle = (elapsed * std::f32::consts::TAU / 0.85) % std::f32::consts::TAU;
-            let center = bounds.center();
-            let radius =
-                ((bounds.size.width.min(bounds.size.height)) * 0.5 - px(stroke_px * 0.6)).max(px(2.0));
-
-            // Full subtle circular track ring
-            let ring_steps = 36usize;
-            let mut ring_pb = PathBuilder::stroke(px(stroke_px));
-            for i in 0..=ring_steps {
-                let theta = (i as f32 / ring_steps as f32) * std::f32::consts::TAU;
-                let pt = point(center.x + radius * theta.cos(), center.y + radius * theta.sin());
-                if i == 0 {
-                    ring_pb.move_to(pt);
-                } else {
-                    ring_pb.line_to(pt);
-                }
-            }
-            if let Ok(path) = ring_pb.build() {
-                window.paint_path(path, track);
-            }
-
-            // Rotating active 255-degree arc
-            let arc_steps = 28usize;
-            let arc_sweep = std::f32::consts::PI * 1.42;
-            let mut arc_pb = PathBuilder::stroke(px(stroke_px));
-            for i in 0..=arc_steps {
-                let theta = angle + (i as f32 / arc_steps as f32) * arc_sweep;
-                let pt = point(center.x + radius * theta.cos(), center.y + radius * theta.sin());
-                if i == 0 {
-                    arc_pb.move_to(pt);
-                } else {
-                    arc_pb.line_to(pt);
-                }
-            }
-            if let Ok(path) = arc_pb.build() {
-                window.paint_path(path, accent);
-            }
-
-            window.request_animation_frame();
-        },
-    )
-    .size(px(size_px))
-    .flex_shrink_0()
 }
 
-/// VSync-driven indeterminate horizontal progress bar for the startup splash screen.
-fn render_splash_progress_bar(
+impl ArcSpinnerView {
+    pub fn new(size_px: f32, stroke_px: f32, epoch: std::time::Instant) -> Self {
+        Self {
+            size_px,
+            stroke_px,
+            epoch,
+        }
+    }
+}
+
+impl Render for ArcSpinnerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.global::<gpui_kit::component::theme::Theme>().mode.is_dark();
+        let accent = if is_dark {
+            crate::theme::HedgehogPalette::dark().accent_blue
+        } else {
+            crate::theme::HedgehogPalette::light().accent_blue
+        };
+        let track: Hsla = if is_dark {
+            rgba(0xFFFFFF18).into()
+        } else {
+            rgba(0x1D6FE822).into()
+        };
+        let size_px = self.size_px;
+        let stroke_px = self.stroke_px;
+        let epoch = self.epoch;
+
+        canvas(
+            move |_, _, _| {},
+            move |bounds, _, window, _cx| {
+                let elapsed = epoch.elapsed().as_secs_f32();
+                let angle = (elapsed * std::f32::consts::TAU / 0.85) % std::f32::consts::TAU;
+                let center = bounds.center();
+                let radius =
+                    ((bounds.size.width.min(bounds.size.height)) * 0.5 - px(stroke_px * 0.6)).max(px(2.0));
+
+                let ring_steps = 36usize;
+                let mut ring_pb = PathBuilder::stroke(px(stroke_px));
+                for i in 0..=ring_steps {
+                    let theta = (i as f32 / ring_steps as f32) * std::f32::consts::TAU;
+                    let pt = point(center.x + radius * theta.cos(), center.y + radius * theta.sin());
+                    if i == 0 {
+                        ring_pb.move_to(pt);
+                    } else {
+                        ring_pb.line_to(pt);
+                    }
+                }
+                if let Ok(path) = ring_pb.build() {
+                    window.paint_path(path, track);
+                }
+
+                let arc_steps = 28usize;
+                let arc_sweep = std::f32::consts::PI * 1.42;
+                let mut arc_pb = PathBuilder::stroke(px(stroke_px));
+                for i in 0..=arc_steps {
+                    let theta = angle + (i as f32 / arc_steps as f32) * arc_sweep;
+                    let pt = point(center.x + radius * theta.cos(), center.y + radius * theta.sin());
+                    if i == 0 {
+                        arc_pb.move_to(pt);
+                    } else {
+                        arc_pb.line_to(pt);
+                    }
+                }
+                if let Ok(path) = arc_pb.build() {
+                    window.paint_path(path, accent);
+                }
+
+                window.request_animation_frame();
+            },
+        )
+        .size(px(size_px))
+        .flex_shrink_0()
+    }
+}
+
+/// Isolated GPUI view for the startup splash indeterminate horizontal progress bar.
+pub(crate) struct SplashProgressView {
     bar_w: f32,
     thumb_w: f32,
-    accent: Hsla,
-    track: Hsla,
     epoch: std::time::Instant,
-) -> impl IntoElement {
-    canvas(
-        move |_, _, _| {},
-        move |bounds, _, window, _cx| {
-            let radius = bounds.size.height * 0.5;
-            window.paint_quad(fill(bounds, track).corner_radii(radius));
+}
 
-            let elapsed = epoch.elapsed().as_secs_f32();
-            let sweep = 0.5 - 0.5 * (elapsed * 3.6).cos();
-            let travel = (bounds.size.width - px(thumb_w)).max(px(0.0));
-            let thumb_bounds = Bounds::new(
-                point(bounds.origin.x + travel * sweep, bounds.origin.y),
-                size(px(thumb_w).min(bounds.size.width), bounds.size.height),
-            );
-            window.paint_quad(fill(thumb_bounds, accent).corner_radii(radius));
+impl SplashProgressView {
+    pub fn new(bar_w: f32, thumb_w: f32, epoch: std::time::Instant) -> Self {
+        Self {
+            bar_w,
+            thumb_w,
+            epoch,
+        }
+    }
+}
 
-            window.request_animation_frame();
-        },
-    )
-    .w(px(bar_w))
-    .h(px(4.))
-    .flex_shrink_0()
+impl Render for SplashProgressView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.global::<gpui_kit::component::theme::Theme>().mode.is_dark();
+        let accent = if is_dark {
+            crate::theme::HedgehogPalette::dark().accent_blue
+        } else {
+            crate::theme::HedgehogPalette::light().accent_blue
+        };
+        let track: Hsla = if is_dark {
+            rgba(0xFFFFFF18).into()
+        } else {
+            rgba(0x1D6FE822).into()
+        };
+        let bar_w = self.bar_w;
+        let thumb_w = self.thumb_w;
+        let epoch = self.epoch;
+
+        canvas(
+            move |_, _, _| {},
+            move |bounds, _, window, _cx| {
+                let radius = bounds.size.height * 0.5;
+                window.paint_quad(fill(bounds, track).corner_radii(radius));
+
+                let elapsed = epoch.elapsed().as_secs_f32();
+                let sweep = 0.5 - 0.5 * (elapsed * 3.6).cos();
+                let travel = (bounds.size.width - px(thumb_w)).max(px(0.0));
+                let thumb_bounds = Bounds::new(
+                    point(bounds.origin.x + travel * sweep, bounds.origin.y),
+                    size(px(thumb_w).min(bounds.size.width), bounds.size.height),
+                );
+                window.paint_quad(fill(thumb_bounds, accent).corner_radii(radius));
+
+                window.request_animation_frame();
+            },
+        )
+        .w(px(bar_w))
+        .h(px(4.))
+        .flex_shrink_0()
+    }
 }
 
 /// Converts a Git remote fetch URL into a validated `https://` or `http://` web URL

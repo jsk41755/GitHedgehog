@@ -1,24 +1,53 @@
 use crate::state::{GitHedgehogApp, WorkspaceView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hedgehog_core::{ConflictChoice, ConflictSegment};
+use std::sync::Arc;
 
 /// 3-Way Merge Conflict Editor:
-/// Side-by-side Current (HEAD) vs Incoming panels with per-hunk toggle buttons
-/// and live bottom Output preview + Save & Mark Resolved (`git add`).
+/// Side-by-side Current (HEAD), optional Base (diff3), and Incoming panels with
+/// per-hunk choice buttons and a virtualized live Output preview + Save & Mark Resolved (`git add`).
 pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
+    let l = app.language;
     let Some(repo) = app.active_repo() else {
         return div().into_any_element();
     };
     let Some(cf) = repo.active_conflict.clone() else {
-        return div().into_any_element();
+        return v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .bg(p.bg_base)
+            .child(div().text_sm().text_color(p.text_muted).child(l.t(
+                "No conflicted file selected.",
+                "선택된 병합 충돌 파일이 없습니다.",
+            )))
+            .child(
+                Button::new("merge-empty-back")
+                    .secondary()
+                    .small()
+                    .label(l.t("← Back to File Status", "← 파일 상태로 돌아가기"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(r) = this.active_repo_mut() {
+                            r.workspace_view = WorkspaceView::FileStatus;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
     };
 
     let unresolved = cf.unresolved_count();
     let total = cf.total_conflicts();
-    let output_preview = cf.render_output();
+    let output_lines: Arc<Vec<String>> = Arc::new(cf.render_output().lines().map(str::to_string).collect());
+    let output_count = output_lines.len();
+    let mono_font = cx.global::<Theme>().mono_font_family.clone();
+    let mono_preview = mono_font.clone();
 
     v_flex()
         .size_full()
@@ -36,13 +65,15 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .border_color(p.border)
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .gap_2()
                         .items_center()
                         .child(
                             Button::new("merge-back")
                                 .secondary()
                                 .xsmall()
-                                .label("← File Status")
+                                .label(l.t("← File Status", "← 파일 상태"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(r) = this.active_repo_mut() {
                                         r.workspace_view = WorkspaceView::FileStatus;
@@ -52,13 +83,21 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text_primary)
-                                .child(format!("3-Way Merge Editor: {}", cf.path)),
+                                .child(format!(
+                                    "{}: {}",
+                                    l.t("3-Way Merge Editor", "3-Way 병합 편집기"),
+                                    cf.path
+                                )),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px_2()
                                 .py(px(2.))
                                 .rounded_full()
@@ -70,17 +109,23 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(0x0D111A))
-                                .child(format!("{} / {} resolved", total - unresolved, total)),
+                                .child(format!(
+                                    "{} / {} {}",
+                                    total - unresolved,
+                                    total,
+                                    l.t("resolved", "해결됨")
+                                )),
                         ),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_1p5()
                         .child(
                             Button::new("merge-all-ours")
                                 .secondary()
                                 .xsmall()
-                                .label("All Current")
+                                .label(l.t("All Current", "모두 현재(HEAD)"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.resolve_all_conflicts(ConflictChoice::Current, cx);
                                 })),
@@ -89,7 +134,7 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             Button::new("merge-all-theirs")
                                 .secondary()
                                 .xsmall()
-                                .label("All Incoming")
+                                .label(l.t("All Incoming", "모두 수신(Incoming)"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.resolve_all_conflicts(ConflictChoice::Incoming, cx);
                                 })),
@@ -99,14 +144,14 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                 .primary()
                                 .xsmall()
                                 .disabled(unresolved > 0)
-                                .label("Save & Mark Resolved")
+                                .label(l.t("Save & Mark Resolved", "저장 및 해결 완료"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_and_mark_resolved(cx);
                                 })),
                         ),
                 ),
         )
-        // Upper 2-Column Current vs Incoming Conflict Hunks
+        // Upper Current / Optional Base / Incoming Conflict Hunks
         .child(
             div()
                 .id("merge-hunks-scroll")
@@ -130,11 +175,21 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     .bg(p.bg_surface)
                                     .text_xs()
                                     .text_color(p.text_muted)
-                                    .child(format!("… {} unchanged context line(s) …", lines.len()))
+                                    .child(match l {
+                                        crate::i18n::AppLanguage::En => {
+                                            format!("… {} unchanged context line(s) …", lines.len())
+                                        }
+                                        crate::i18n::AppLanguage::Ko => {
+                                            format!("… 변경 없는 컨텍스트 {}줄 …", lines.len())
+                                        }
+                                    })
                                     .into_any_element(),
                                 ConflictSegment::Conflict(hunk) => {
                                     let hid = hunk.id;
                                     let choice = hunk.choice;
+                                    let font = mono_font.clone();
+                                    let font_base = mono_font.clone();
+                                    let font_inc = mono_font.clone();
                                     v_flex()
                                         .id(("conflict-hunk", seg_idx))
                                         .w_full()
@@ -160,14 +215,18 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                                         .text_xs()
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(p.text_primary)
-                                                        .child(format!("Conflict #{}", hid + 1)),
+                                                        .child(format!(
+                                                            "{} #{}",
+                                                            l.t("Conflict", "충돌"),
+                                                            hid + 1
+                                                        )),
                                                 )
                                                 .child(
                                                     h_flex()
                                                         .gap_1()
                                                         .child(choice_btn(
                                                             ("c-ours", hid),
-                                                            "☑ Current",
+                                                            l.t("Current", "현재"),
                                                             choice == ConflictChoice::Current,
                                                             hid,
                                                             ConflictChoice::Current,
@@ -175,75 +234,138 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                                         ))
                                                         .child(choice_btn(
                                                             ("c-theirs", hid),
-                                                            "☑ Incoming",
+                                                            l.t("Incoming", "수신"),
                                                             choice == ConflictChoice::Incoming,
                                                             hid,
                                                             ConflictChoice::Incoming,
                                                             cx,
                                                         ))
                                                         .child(choice_btn(
-                                                            ("c-both", hid),
-                                                            "☑ Both",
+                                                            ("c-both-cur", hid),
+                                                            l.t("Both (Cur→Inc)", "둘 다 (현재→수신)"),
                                                             choice == ConflictChoice::BothCurrentFirst,
                                                             hid,
                                                             ConflictChoice::BothCurrentFirst,
                                                             cx,
+                                                        ))
+                                                        .child(choice_btn(
+                                                            ("c-both-inc", hid),
+                                                            l.t("Both (Inc→Cur)", "둘 다 (수신→현재)"),
+                                                            choice == ConflictChoice::BothIncomingFirst,
+                                                            hid,
+                                                            ConflictChoice::BothIncomingFirst,
+                                                            cx,
                                                         )),
                                                 ),
                                         )
-                                        // Side-by-side Current vs Incoming code panes
+                                        // Side-by-side Current / Base (diff3) / Incoming code panes
                                         .child(
                                             h_flex()
                                                 .w_full()
                                                 .child(
-                                                    v_flex()
+                                                    div()
+                                                        .id(("c-ours-scroll", hid))
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .p_2()
+                                                        .overflow_x_scroll()
                                                         .bg(p.conflict_ours_bg)
                                                         .border_r_1()
                                                         .border_color(p.border)
                                                         .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(p.accent_teal)
-                                                                .mb_1()
-                                                                .child(format!(
-                                                                    "CURRENT ({})",
-                                                                    hunk.current_label
+                                                            v_flex()
+                                                                .p_2()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::BOLD)
+                                                                        .text_color(p.accent_teal)
+                                                                        .mb_1()
+                                                                        .child(format!(
+                                                                            "{} ({})",
+                                                                            l.t("CURRENT", "현재"),
+                                                                            hunk.current_label
+                                                                        )),
+                                                                )
+                                                                .children(hunk.current_lines.iter().map(
+                                                                    |line| {
+                                                                        div()
+                                                                            .font_family(font.clone())
+                                                                            .text_xs()
+                                                                            .whitespace_nowrap()
+                                                                            .text_color(p.text_primary)
+                                                                            .child(line.clone())
+                                                                    },
                                                                 )),
-                                                        )
-                                                        .children(hunk.current_lines.iter().map(|l| {
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(p.text_primary)
-                                                                .child(l.clone())
-                                                        })),
+                                                        ),
                                                 )
+                                                .when_some(hunk.base_lines.as_ref(), |row, base| {
+                                                    row.child(
+                                                        div()
+                                                            .id(("c-base-scroll", hid))
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_x_scroll()
+                                                            .bg(p.bg_surface)
+                                                            .border_r_1()
+                                                            .border_color(p.border)
+                                                            .child(
+                                                                v_flex()
+                                                                    .p_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(FontWeight::BOLD)
+                                                                            .text_color(p.text_muted)
+                                                                            .mb_1()
+                                                                            .child(l.t(
+                                                                                "BASE (COMMON ANCESTOR)",
+                                                                                "공통 조상 (BASE)",
+                                                                            )),
+                                                                    )
+                                                                    .children(base.iter().map(|line| {
+                                                                        div()
+                                                                            .font_family(font_base.clone())
+                                                                            .text_xs()
+                                                                            .whitespace_nowrap()
+                                                                            .text_color(p.text_secondary)
+                                                                            .child(line.clone())
+                                                                    })),
+                                                            ),
+                                                    )
+                                                })
                                                 .child(
-                                                    v_flex()
+                                                    div()
+                                                        .id(("c-inc-scroll", hid))
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .p_2()
+                                                        .overflow_x_scroll()
                                                         .bg(p.conflict_theirs_bg)
                                                         .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(p.accent_amber)
-                                                                .mb_1()
-                                                                .child(format!(
-                                                                    "INCOMING ({})",
-                                                                    hunk.incoming_label
+                                                            v_flex()
+                                                                .p_2()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::BOLD)
+                                                                        .text_color(p.accent_amber)
+                                                                        .mb_1()
+                                                                        .child(format!(
+                                                                            "{} ({})",
+                                                                            l.t("INCOMING", "수신"),
+                                                                            hunk.incoming_label
+                                                                        )),
+                                                                )
+                                                                .children(hunk.incoming_lines.iter().map(
+                                                                    |line| {
+                                                                        div()
+                                                                            .font_family(font_inc.clone())
+                                                                            .text_xs()
+                                                                            .whitespace_nowrap()
+                                                                            .text_color(p.text_primary)
+                                                                            .child(line.clone())
+                                                                    },
                                                                 )),
-                                                        )
-                                                        .children(hunk.incoming_lines.iter().map(|l| {
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(p.text_primary)
-                                                                .child(l.clone())
-                                                        })),
+                                                        ),
                                                 ),
                                         )
                                         .into_any_element()
@@ -252,7 +374,7 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         })),
                 ),
         )
-        // Lower 3rd Pane: Live Output Preview
+        // Lower Pane: Virtualized Live Output Preview (O(visible rows) even on 100k-line files)
         .child(
             v_flex()
                 .flex_shrink_0()
@@ -273,7 +395,10 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.accent_green)
-                                .child("OUTPUT PREVIEW (LIVE MERGE RESULT)"),
+                                .child(l.t(
+                                    "OUTPUT PREVIEW (LIVE MERGE RESULT)",
+                                    "출력 미리보기 (실시간 병합 결과)",
+                                )),
                         ),
                 )
                 .child(
@@ -282,27 +407,45 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_y_scroll()
+                        .px_2()
+                        .py_1()
                         .child(
-                            v_flex()
-                                .w_full()
-                                .p_2()
-                                .children(output_preview.lines().enumerate().map(|(i, l)| {
-                                    h_flex()
-                                        .w_full()
-                                        .flex_shrink_0()
-                                        .gap_2()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .w(px(32.))
-                                                .flex_shrink_0()
-                                                .text_right()
-                                                .text_color(p.text_muted)
-                                                .child((i + 1).to_string()),
-                                        )
-                                        .child(div().text_color(p.text_primary).child(l.to_string()))
-                                })),
+                            uniform_list("merge-output-list", output_count, move |range, _, _| {
+                                let lines = Arc::clone(&output_lines);
+                                let font = mono_preview.clone();
+                                range
+                                    .map(|i| {
+                                        let text = lines
+                                            .get(i)
+                                            .filter(|s| !s.is_empty())
+                                            .cloned()
+                                            .unwrap_or_else(|| " ".to_string());
+                                        h_flex()
+                                            .w_full()
+                                            .h(px(18.))
+                                            .gap_2()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .w(px(36.))
+                                                    .flex_shrink_0()
+                                                    .text_right()
+                                                    .text_color(p.text_muted)
+                                                    .child((i + 1).to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(font.clone())
+                                                    .whitespace_nowrap()
+                                                    .text_color(p.text_primary)
+                                                    .child(text),
+                                            )
+                                    })
+                                    .collect()
+                            })
+                            .size_full(),
                         ),
                 ),
         )
@@ -317,9 +460,9 @@ fn choice_btn(
     choice: ConflictChoice,
     cx: &mut Context<GitHedgehogApp>,
 ) -> impl IntoElement {
-    let b = Button::new(id).xsmall().label(label);
-    let b = if selected { b.primary() } else { b.ghost() };
-    b.on_click(cx.listener(move |this, _, _, cx| {
+    let btn = Button::new(id).xsmall().label(label);
+    let btn = if selected { btn.primary() } else { btn.secondary() };
+    btn.on_click(cx.listener(move |this, _, _, cx| {
         this.set_conflict_choice(hunk_id, choice, cx);
     }))
 }

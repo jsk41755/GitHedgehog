@@ -759,6 +759,7 @@ fn render_commit_row(
             )
             .w(px(graph_col_width))
             .h_full()
+            .overflow_hidden()
             .flex_shrink_0(),
         )
         // Compact Icon Branch/Tag Badges + Commit Description
@@ -939,12 +940,6 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
     let active_diff = diffs.get(sel_file_idx);
     let is_split = repo.diff_mode == DiffViewMode::Split;
     let mono_font = cx.global::<Theme>().mono_font_family.clone();
-    let anim_epoch = app.anim_epoch;
-    let track_col: Hsla = if p.is_dark {
-        rgba(0xFFFFFF18).into()
-    } else {
-        rgba(0x1D6FE822).into()
-    };
 
     let oid_co = commit.oid.clone();
     let oid_br = commit.oid.clone();
@@ -1251,13 +1246,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .items_center()
                                 .justify_center()
                                 .gap_2()
-                                .child(crate::app_shell::render_arc_spinner(
-                                    22.0,
-                                    2.5,
-                                    p.accent_blue,
-                                    track_col,
-                                    anim_epoch,
-                                ))
+                                .child(app.diff_spinner.clone())
                                 .child(
                                     div()
                                         .text_xs()
