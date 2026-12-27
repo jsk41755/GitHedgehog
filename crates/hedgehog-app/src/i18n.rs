@@ -138,18 +138,18 @@ impl AppLanguage {
                 if let Ok(out) = std::process::Command::new("defaults")
                     .args(["read", "-g", "AppleLanguages"])
                     .output()
-                    && let Some(first_lang) = String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .map(|line| {
-                            line.trim()
-                                .trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')')
-                        })
-                        .find(|s| !s.is_empty())
                 {
-                    if first_lang.to_ascii_lowercase().starts_with("ko") {
-                        return Self::Ko;
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(first_lang) = stdout
+                        .lines()
+                        .map(|line| line.trim().trim_matches(['"', ',', '(', ')']))
+                        .find(|s| !s.is_empty())
+                    {
+                        if first_lang.to_ascii_lowercase().starts_with("ko") {
+                            return Self::Ko;
+                        }
+                        return Self::En;
                     }
-                    return Self::En;
                 }
                 if let Ok(out) = std::process::Command::new("defaults")
                     .args(["read", "-g", "AppleLocale"])

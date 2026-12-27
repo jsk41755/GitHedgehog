@@ -40,11 +40,12 @@ impl Drop for TerminalSession {
         }
         #[cfg(unix)]
         if let Some(pid) = self.child_pid
-            && pid > 1
+            && let Ok(pgid) = i32::try_from(pid)
+            && pgid > 1
         {
             // SAFETY: POSIX `kill(-pgid, SIGKILL)` terminates the child's own PTY session process group.
             unsafe {
-                unix_kill(-(pid as i32), 9);
+                unix_kill(-pgid, 9);
             }
         }
 
