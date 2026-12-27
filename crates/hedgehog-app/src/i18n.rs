@@ -122,15 +122,14 @@ impl AppLanguage {
                 return Self::Ko;
             }
             #[cfg(target_os = "macos")]
-            if env_loc.is_empty() {
-                if let Ok(out) = std::process::Command::new("defaults")
+            if env_loc.is_empty()
+                && let Ok(out) = std::process::Command::new("defaults")
                     .args(["read", "-g", "AppleLocale"])
                     .output()
-                {
-                    let mac_loc = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
-                    if mac_loc.starts_with("ko") {
-                        return Self::Ko;
-                    }
+            {
+                let mac_loc = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+                if mac_loc.starts_with("ko") {
+                    return Self::Ko;
                 }
             }
             Self::En

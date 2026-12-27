@@ -104,14 +104,15 @@ impl RepoWatcher {
 
 #[cfg(target_os = "linux")]
 fn watch_linux_filtered(watcher: &mut RecommendedWatcher, root: &Path) -> notify::Result<()> {
+    watcher.watch(root, RecursiveMode::NonRecursive)?;
     let mut stack = vec![root.to_path_buf()];
-    let mut watched = 0usize;
+    let mut watched = 1usize;
 
     while let Some(dir) = stack.pop() {
         if watched >= MAX_LINUX_WATCHED_DIRS {
             break;
         }
-        if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+        if dir != root && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
             watched += 1;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
