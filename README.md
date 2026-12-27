@@ -27,7 +27,7 @@
 
 **GitHedgehog** is an ultra-lightweight, cross-platform native Git desktop client engineered from the ground up in **pure Rust** using the GPU-accelerated **GPUI** framework. It pairs an intuitive, information-dense classic desktop Git layout with complete power-user workflows (commit graph, interactive staging, 3-way merge editor, visual interactive rebase, Git Flow, worktrees, and integrated terminal) — with zero Electron overhead.
 
-Instead of bundling Chromium/Node.js, GitHedgehog renders directly on Direct3D 11 (Windows), Vulkan (Linux), and Metal (macOS) with a native `git` engine, keeping memory usage around **~85–100 MB**.
+GitHedgehog renders with Direct3D 11 on Windows, Vulkan on Linux, and Metal on macOS. Memory use varies with the number of open repositories and the size of their changes.
 
 ### Highlights
 
@@ -46,7 +46,7 @@ Instead of bundling Chromium/Node.js, GitHedgehog renders directly on Direct3D 1
 <img src="assets/screenshots/history-dark.png" alt="GitHedgehog Dark Theme Commit Graph" width="100%" />
 
 ### File Status, Interactive Hunk & Line Staging
-<p>Stage or discard individual hunks and single lines, switch between Inline Diff, Split Diff, built-in File Editor, and Git Blame, and commit with Amend or GPG/SSH signing.</p>
+<p>Stage individual lines, stage or discard hunks, switch between Inline Diff, Split Diff, built-in File Editor, and Git Blame, and commit with Amend or GPG/SSH signing.</p>
 <img src="assets/screenshots/file-status.png" alt="GitHedgehog File Status and Interactive Staging" width="100%" />
 
 ### Drag & Drop Project Welcome Screen
@@ -64,7 +64,7 @@ Instead of bundling Chromium/Node.js, GitHedgehog renders directly on Direct3D 1
 | Category | Capabilities |
 | :--- | :--- |
 | **Visual Commit Graph** | GPU-rendered multi-lane DAG, branch/tag pills, commit search (message, SHA, author), commit details, changed file list, live Inline & Split diff |
-| **Staging & Editing** | Staged/Unstaged file status, Hunk-level & single-line interactive staging/discarding, built-in text editor, Git Blame view, Amend, GPG/SSH commit signing |
+| **Staging & Editing** | Staged/Unstaged file status, Hunk and line staging, hunk discard, built-in text editor, Git Blame view, Amend, GPG/SSH commit signing |
 | **Branching & History** | Branch create/checkout/merge/delete, Tags, Stash push/pop/apply/drop, **3-Way Merge Conflict Editor**, **Interactive Rebase GUI** (`pick`/`reword`/`squash`/`fixup`/`edit`/`drop`), 50-step Undo/Redo |
 | **Advanced Git** | **Git Flow** (`init`, `feature`, `release`, `hotfix`), **Worktrees** (add/remove/terminal), **Submodules**, **Git LFS** & **Git Hooks** inspection |
 | **Integrated Terminal** | Cross-platform `portable-pty` worktree-aware multi-session dockable terminal with bounded 2,000-line scrollback |
@@ -73,11 +73,21 @@ Instead of bundling Chromium/Node.js, GitHedgehog renders directly on Direct3D 1
 
 ---
 
+## Repository settings and recovery
+
+- **Settings** lets you set the author name and email for future commits in the current repository. Existing commits and global Git settings stay unchanged.
+- **REMOTES** lets you add or remove a remote. Removing a remote clears local tracking refs and associated settings. Use Push to choose the destination remote and branch.
+- **History search** accepts a literal message fragment, a commit ID of at least seven characters, or `author:Alex`. Queries run 300 ms after typing stops.
+- **Previews and the editor** reject inputs above 16 MiB or 250,000 lines. Blame output includes Git metadata. Diff and blame previews display up to 8 KiB per line at a UTF-8 boundary. Staging still uses the complete line. Use the terminal for larger changes.
+- **Discarded untracked files** can be restored with Undo while the tab is open. Move any new file at the same path aside first. If you closed the tab or the filesystem lacks hard link support, run `git rev-parse --absolute-git-dir` in the repository and copy the file from `hedgehog-trash/<operation ID>/<original path>` under that directory. These files do not expire automatically. Hard reset and discarded changes to tracked files are outside this recovery mechanism.
+
+---
+
 ## Installation
 
 Pre-built binaries are published automatically on the **GitHub Releases** page for every tagged version (`v*`).
 
-Install Git and run `git --version` to check that it is on your `PATH`. The Ubuntu `.deb` package installs Git automatically.
+We recommend Git 2.34 or newer. Install Git and run `git --version` to check that it is on your `PATH`. The Ubuntu `.deb` package installs Git automatically.
 
 ### Windows (10 / 11, `x86_64`)
 1. Download `GitHedgehog-vX.Y.Z-windows-x86_64.zip` from Releases.
@@ -179,6 +189,8 @@ git-hedgehog/
 ## Automated Releases & Code Signing (GitHub Actions)
 
 GitHedgehog ships with a complete tag-driven release pipeline in [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+If your deployment uses Supabase, follow the [private patch migration guide](supabase/README.md) before release. Existing GitHub-backed projects require section 3 of [schema.sql](supabase/schema.sql) on PostgreSQL 15 or newer. Updating the client alone leaves existing server policies in effect.
 
 Update the workspace version in `Cargo.toml`, run `cargo check --workspace` to refresh `Cargo.lock`, and commit both files. Push a matching tag such as `v0.1.0` to publish. The workflow rejects mismatched versions.
 ```bash
