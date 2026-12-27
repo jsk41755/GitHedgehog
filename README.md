@@ -90,8 +90,12 @@ Pre-built binaries are published automatically on the **GitHub Releases** page f
 We recommend Git 2.34 or newer. Install Git and run `git --version` to check that it is on your `PATH`. The Ubuntu `.deb` package installs Git automatically.
 
 ### Windows (10 / 11, `x86_64`)
-1. Download `GitHedgehog-vX.Y.Z-windows-x86_64.zip` from Releases.
-2. Extract the archive and run `git-hedgehog.exe`.
+**Option A — Windows Installer (`-setup.exe`, Recommended):**
+1. Download and run `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` from Releases.
+2. Registers GitHedgehog in **Windows Settings → Apps → Installed Apps**, Start Menu, and the `githedgehog://` OAuth URL scheme (no Administrator rights required for per-user install).
+
+**Option B — Portable Archive (`.zip`):**
+1. Download `GitHedgehog-vX.Y.Z-windows-x86_64.zip`, extract, and run `git-hedgehog.exe`.
 
 ### Linux (Ubuntu 22.04 LTS & 24.04 LTS, `x86_64`)
 **Option A — Debian Package (`.deb`, Recommended):**
@@ -110,7 +114,10 @@ tar -xzf GitHedgehog-vX.Y.Z-ubuntu-24.04-x86_64.tar.gz
 ### macOS (Apple Silicon `arm64` & Intel `x86_64`)
 1. Download `GitHedgehog-vX.Y.Z-macos-arm64.zip` (Apple Silicon) or `GitHedgehog-vX.Y.Z-macos-x86_64.zip` (Intel).
 2. Unzip and drag `GitHedgehog.app` into `/Applications`.
-3. For ad-hoc signed builds before Apple Notarization is configured, right-click `GitHedgehog.app` → **Open** (or run `xattr -dr com.apple.quarantine /Applications/GitHedgehog.app`).
+3. For ad-hoc signed builds before Apple Notarization is configured: open `GitHedgehog.app` once, click **Done**, then open **System Settings → Privacy & Security → Open Anyway** — or clear the quarantine attribute in Terminal:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/GitHedgehog.app
+   ```
 
 ### Verifying Downloads
 Every release includes `SHA256SUMS.txt` and cryptographic **GitHub Build Provenance Attestations**:
@@ -175,12 +182,13 @@ git-hedgehog/
 │   └── hedgehog-app/       # GPUI desktop UI, themes, i18n (EN/KO), commit graph, diff/merge/rebase views, drag & drop
 ├── assets/
 │   ├── icons/              # Flat Hedgehog PNG/ICO app icons
-│   ├── packaging/          # Linux .desktop entry & macOS Info.plist
+│   ├── packaging/          # Windows Inno Setup (.iss), Linux .desktop entry & macOS Info.plist
 │   └── screenshots/        # Documentation screenshots
 ├── supabase/
 │   └── schema.sql          # Optional PostgreSQL schema & RLS policies for Workspaces and Cloud Patches
 └── .github/workflows/
-    ├── ci.yml              # Cross-platform CI tests & compilation checks (push/PR)
+    ├── ci.yml              # Cross-platform CI tests, formatting & Clippy checks (push/PR)
+    ├── pr-checks.yml       # PR commit signature verification & Conventional Commits title checks
     └── release.yml         # Automated multi-OS build, signing, provenance attestation & GitHub Release on v* tags
 ```
 
@@ -200,10 +208,10 @@ git push origin v0.1.0
 
 GitHub Actions automatically:
 1. Runs the full workspace test suite using `Cargo.lock`.
-2. Builds and packages release archives for **Windows (`x86_64`)**, **Ubuntu 22.04 & 24.04 LTS (`.deb` + `.tar.gz`)**, and **macOS (`arm64` + `x86_64` `.app.zip`)**.
+2. Builds and packages release artifacts for **Windows (`x86_64` Inno Setup installer + portable `.zip`)**, **Ubuntu 22.04 & 24.04 LTS (`.deb` + `.tar.gz`)**, and **macOS (`arm64` + `x86_64` `.app.zip`)**.
 3. Checks each archive, tests `.deb` installation in clean Ubuntu containers, and runs packaged binaries with `--version` on the host architecture. Both macOS bundles are checked for architecture and code signatures.
 4. Attaches cryptographic **GitHub Artifact Build Provenance Attestations** to every release binary.
-5. Generates `SHA256SUMS.txt` and publishes a **GitHub Release** with auto-generated release notes (`v*-beta*` / `v*-rc*` tags are automatically marked as Pre-releases).
+5. Generates `SHA256SUMS.txt` and publishes a **GitHub Release** with auto-generated release notes (any tag containing `-`, such as `v0.2.0-beta.1` or `v0.2.0-rc.1`, is automatically marked as a Pre-release).
 
 ### Optional Code Signing Secrets
 The release workflow automatically activates full OS code signing and notarization whenever the following repository Secrets are configured (otherwise falling back cleanly without failing):

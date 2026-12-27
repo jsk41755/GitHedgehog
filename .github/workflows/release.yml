@@ -80,36 +80,82 @@ jobs:
           $code = $LASTEXITCODE
           Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
           if ($code -ne 0) { exit $code }
-      - name: Package Windows portable ZIP
+      - name: Package Windows portable ZIP & Inno Setup installer
         shell: pwsh
+        env:
+          WIN_CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WIN_CERT_PWD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
+          $ErrorActionPreference = "Stop"
           $ver = "${{ needs.prepare.outputs.version }}"
+          $cleanVer = "${{ needs.prepare.outputs.clean_version }}"
           $stage = "dist\GitHedgehog-$ver-windows-x86_64"
+          $zipPath = "dist\GitHedgehog-$ver-windows-x86_64.zip"
+          $setupPath = "dist\GitHedgehog-$ver-windows-x86_64-setup.exe"
+          Remove-Item -Recurse -Force $stage, $zipPath, $setupPath -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item target\release\git-hedgehog.exe $stage\
           Copy-Item LICENSE, NOTICE, README.md $stage\
-          Compress-Archive -Path "$stage\*" -DestinationPath "dist\GitHedgehog-$ver-windows-x86_64.zip" -Force
-      - name: Verify the packaged Windows executable
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+
+          # Build Windows Inno Setup installer (registers in Installed Apps, Start Menu, and githedgehog:// scheme)
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $isccPath)) { throw "Inno Setup ISCC.exe not found on runner" }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          & $isccPath "/DMyAppVersion=$cleanVer" "/DMyAppTag=$ver" "assets\packaging\windows\git-hedgehog.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path $setupPath)) { throw "Expected installer not found at $setupPath" }
+
+          # Sign the installer executable as well when Authenticode secrets are configured
+          if ($env:WIN_CERT_B64) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign-setup.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERT_B64))
+            try {
+              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+              if (-not $signtool) { throw "signtool.exe not found on runner" }
+              & $signtool.FullName sign /f $pfxPath /p $env:WIN_CERT_PWD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $setupPath
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
+            }
+          }
+      - name: Verify the packaged Windows executable & installer
         shell: pwsh
         timeout-minutes: 2
         run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.prepare.outputs.version }}"
           $dest = Join-Path $env:RUNNER_TEMP "verify-windows"
-          Expand-Archive -Path "dist\GitHedgehog-*-windows-x86_64.zip" -DestinationPath $dest
+          Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
+          Expand-Archive -Path "dist\GitHedgehog-$ver-windows-x86_64.zip" -DestinationPath $dest -Force
           $exe = Join-Path $dest "git-hedgehog.exe"
           $out = Join-Path $dest "version.txt"
           $proc = Start-Process -FilePath $exe -ArgumentList "--version" -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $out
-          if ($proc.ExitCode -ne 0 -or (Get-Content -Raw $out).Trim() -ne "git-hedgehog ${{ needs.prepare.outputs.clean_version }}") {
-            throw "Packaged executable failed the version check"
+          $raw = if (Test-Path $out) { [string](Get-Content -Raw $out) } else { "" }
+          if ($proc.ExitCode -ne 0 -or $raw.Trim() -ne "git-hedgehog ${{ needs.prepare.outputs.clean_version }}") {
+            throw "Packaged executable failed the version check (exit=$($proc.ExitCode), out='$($raw.Trim())')"
+          }
+          $setup = Get-Item "dist\GitHedgehog-$ver-windows-x86_64-setup.exe"
+          if ($setup.Length -lt 100KB) {
+            throw "Windows installer looks unexpectedly small ($($setup.Length) bytes)"
           }
       - name: Attest Windows build provenance
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: dist/GitHedgehog-*-windows-x86_64.zip
+          subject-path: |
+            dist/GitHedgehog-*-windows-x86_64.zip
+            dist/GitHedgehog-*-windows-x86_64-setup.exe
       - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
-          path: dist/GitHedgehog-*-windows-x86_64.zip
+          path: |
+            dist/GitHedgehog-*-windows-x86_64.zip
+            dist/GitHedgehog-*-windows-x86_64-setup.exe
 
   build-linux:
     needs: prepare
@@ -151,6 +197,7 @@ jobs:
 
           # 1. Portable .tar.gz
           STAGE="dist/git-hedgehog-${VER}-${OS_SLUG}-x86_64"
+          rm -rf "${STAGE}" "dist/GitHedgehog-${VER}-${OS_SLUG}-x86_64.tar.gz"
           mkdir -p "${STAGE}/bin" "${STAGE}/share/applications" "${STAGE}/share/icons/hicolor/512x512/apps"
           cp target/release/git-hedgehog "${STAGE}/bin/"
           cp assets/packaging/linux/git-hedgehog.desktop "${STAGE}/share/applications/"
@@ -160,6 +207,7 @@ jobs:
 
           # 2. Native .deb installer
           DEB_ROOT="dist/deb-root"
+          rm -rf "${DEB_ROOT}" "dist/git-hedgehog_${CLEAN_VER}_${OS_SLUG}_amd64.deb"
           mkdir -p "${DEB_ROOT}/DEBIAN" \
                    "${DEB_ROOT}/usr/bin" \
                    "${DEB_ROOT}/usr/share/applications" \
@@ -176,7 +224,7 @@ jobs:
           Section: devel
           Priority: optional
           Architecture: amd64
-          Depends: git, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, libsecret-1-0, libwayland-client0, libstdc++6, libasound2t64 | libasound2
+          Depends: git, libdbus-1-3, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, libsecret-1-0, libwayland-client0, libstdc++6, libasound2t64 | libasound2
           Maintainer: GitHedgehog Contributors
           Description: Ultra-lightweight native Rust & GPUI Git GUI client
            GitHedgehog is a fast, cross-platform native desktop Git client
@@ -228,6 +276,8 @@ jobs:
   build-macos:
     needs: prepare
     runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -269,6 +319,16 @@ jobs:
           sips -z 1024 1024 assets/icons/app-icon.png --out "$ICONSET/icon_512x512@2x.png"
           iconutil -c icns "$ICONSET" -o "dist/AppIcon.icns"
 
+          KEYCHAIN=""
+          CERT_P12=""
+          cleanup_keychain() {
+            rm -f "$CERT_P12"
+            if [[ -n "$KEYCHAIN" && -f "$KEYCHAIN" ]]; then
+              security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_keychain EXIT
+
           if [[ -n "$MACOS_CERT_P12_BASE64" && -n "$MACOS_SIGNING_IDENTITY" ]]; then
             KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
             CERT_P12="$RUNNER_TEMP/cert.p12"
@@ -276,18 +336,20 @@ jobs:
             security create-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
             security set-keychain-settings -lut 21600 "$KEYCHAIN"
             security unlock-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
-            security import "$CERT_P12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
-            security list-keychain -d user -s "$KEYCHAIN"
+            security import "$CERT_P12" -P "$MACOS_CERT_PASSWORD" -k "$KEYCHAIN" -T /usr/bin/codesign -T /usr/bin/security
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
+            security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
             rm -f "$CERT_P12"
           fi
 
           BUNDLE_VER="${CLEAN_VER%%-*}"
+          IS_NOTARIZED="false"
           for pair in "arm64:aarch64-apple-darwin" "x86_64:x86_64-apple-darwin"; do
             ARCH="${pair%%:*}"
             TARGET="${pair#*:}"
             APP="dist/stage-${ARCH}/GitHedgehog.app"
             ZIP_OUT="dist/GitHedgehog-${VER}-macos-${ARCH}.zip"
-            rm -rf "dist/stage-${ARCH}"
+            rm -rf "dist/stage-${ARCH}" "$ZIP_OUT"
             mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
             cp "target/${TARGET}/release/git-hedgehog" "$APP/Contents/MacOS/git-hedgehog"
             chmod +x "$APP/Contents/MacOS/git-hedgehog"
@@ -307,6 +369,7 @@ jobs:
                   --password "$APPLE_APP_SPECIFIC_PASSWORD" \
                   --wait
                 xcrun stapler staple "$APP"
+                IS_NOTARIZED="true"
                 rm -f "$ZIP_OUT"
                 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
               fi
@@ -315,12 +378,18 @@ jobs:
               ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
             fi
             VERIFY_DIR="$RUNNER_TEMP/verify-$ARCH"
+            rm -rf "$VERIFY_DIR"
+            mkdir -p "$VERIFY_DIR"
             ditto -x -k "$ZIP_OUT" "$VERIFY_DIR"
             UNPACKED="$VERIFY_DIR/GitHedgehog.app"
             plutil -lint "$UNPACKED/Contents/Info.plist"
-            codesign --verify --strict "$UNPACKED"
+            codesign --verify --deep --strict "$UNPACKED"
+            if [[ "$IS_NOTARIZED" == "true" ]]; then
+              xcrun stapler validate "$UNPACKED"
+              spctl --assess --type execute --verbose "$UNPACKED"
+            fi
             BIN="$UNPACKED/Contents/MacOS/git-hedgehog"
-            lipo -verify_arch "$ARCH" "$BIN"
+            lipo "$BIN" -verify_arch "$ARCH"
             if [[ "$ARCH" == "$(uname -m)" ]]; then
               test "$("$BIN" --version)" = "git-hedgehog $CLEAN_VER"
             fi
@@ -389,11 +458,14 @@ jobs:
             ### Downloads
             | Platform | Architecture | Package |
             | :--- | :--- | :--- |
-            | **Windows 10 / 11** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-windows-x86_64.zip` |
+            | **Windows 10 / 11 (Installer)** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-windows-x86_64-setup.exe` |
+            | **Windows 10 / 11 (Portable)** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-windows-x86_64.zip` |
             | **Ubuntu 24.04 LTS** | `x86_64` | `git-hedgehog_${{ needs.prepare.outputs.clean_version }}_ubuntu-24.04_amd64.deb` / `.tar.gz` |
             | **Ubuntu 22.04 LTS** | `x86_64` | `git-hedgehog_${{ needs.prepare.outputs.clean_version }}_ubuntu-22.04_amd64.deb` / `.tar.gz` |
             | **macOS (Apple Silicon)** | `arm64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-macos-arm64.zip` |
             | **macOS (Intel)** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-macos-x86_64.zip` |
+
+            > **macOS (ad-hoc signed builds)**: Move `GitHedgehog.app` to `/Applications`, then open **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/GitHedgehog.app`.
 
             ### Verification
             ```bash

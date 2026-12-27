@@ -14,10 +14,49 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
+use std::io::Write as _;
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_available() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    // Attach to parent console when invoked from cmd/PowerShell without failing under pipes/GUI.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn handle_cli_flags() -> bool {
+    let Some(arg) = std::env::args_os().nth(1) else {
+        return false;
+    };
+    let arg_str = arg.to_string_lossy();
+    let output = match arg_str.as_ref() {
+        "--version" | "-V" => Some(format!("git-hedgehog {}", env!("CARGO_PKG_VERSION"))),
+        "--help" | "-h" => Some(format!(
+            "GitHedgehog {}\n\nUsage:\n  git-hedgehog [OPTIONS] [REPO_PATH]\n\nOptions:\n  -V, --version    Print version information\n  -h, --help       Print help information",
+            env!("CARGO_PKG_VERSION")
+        )),
+        _ => None,
+    };
+    let Some(text) = output else {
+        return false;
+    };
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_available();
+    // Avoid panicking on broken pipes when invoked from Windows GUI subsystem shells.
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{text}");
+    let _ = stdout.flush();
+    true
+}
+
 fn main() {
-    // Package verification should not register a URL scheme or initialize the window system.
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
-        println!("git-hedgehog {}", env!("CARGO_PKG_VERSION"));
+    // Package verification and CLI metadata flags should not register a URL scheme or initialize GPUI.
+    if handle_cli_flags() {
         return;
     }
 

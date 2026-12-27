@@ -71,12 +71,22 @@ Windows에서는 Direct3D 11, Linux에서는 Vulkan, macOS에서는 Metal로 화
 
 Git 2.34 이상을 권장합니다. Git을 설치하고 `git --version`으로 실행 경로(`PATH`)를 확인하세요. Ubuntu `.deb` 패키지를 설치하면 Git도 함께 설치됩니다.
 
-- **Windows 10 / 11 (`x86_64`)**: `GitHedgehog-vX.Y.Z-windows-x86_64.zip` 압축 해제 후 `git-hedgehog.exe` 실행
+- **Windows 10 / 11 (`x86_64`)**:
+  - **설치 파일(권장)**: `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` 실행 (Windows **설치된 앱** 목록·시작 메뉴·`githedgehog://` 프로토콜 자동 등록)
+  - **포터블**: `GitHedgehog-vX.Y.Z-windows-x86_64.zip` 압축 해제 후 `git-hedgehog.exe` 실행
 - **Ubuntu 22.04 LTS / 24.04 LTS (`x86_64`)**:
   ```bash
   sudo apt install ./git-hedgehog_X.Y.Z_ubuntu-24.04_amd64.deb
+  # Ubuntu 22.04 LTS:
+  # sudo apt install ./git-hedgehog_X.Y.Z_ubuntu-22.04_amd64.deb
+  # 또는 포터블 압축 파일(.tar.gz) 사용 가능
   ```
-- **macOS (Apple Silicon `arm64` / Intel `x86_64`)**: `GitHedgehog-vX.Y.Z-macos-*.zip` 압축 해제 후 `GitHedgehog.app`을 `/Applications`로 이동
+- **macOS (Apple Silicon `arm64` / Intel `x86_64`)**:
+  1. `GitHedgehog-vX.Y.Z-macos-*.zip` 압축 해제 후 `GitHedgehog.app`을 `/Applications`로 이동
+  2. Apple 공증 미적용 자가 서명 빌드 실행 시 **시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기**를 누르거나 터미널에서 아래 명령을 실행하세요:
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/GitHedgehog.app
+     ```
 
 ```bash
 # SHA-256 체크섬 검증
@@ -89,6 +99,11 @@ gh attestation verify <다운로드한_파일> --repo jsk41755/GitHedgehog
 ---
 
 ## 소스에서 빌드하기
+
+### 사전 요구 사항
+- **Rust** (stable 툴체인, Edition 2024)
+- **Git** CLI (2.34 이상 권장)
+- **CMake** (`rustls` TLS의 `aws-lc-sys` 빌드에 필수)
 
 ### Windows
 ```powershell
@@ -114,6 +129,11 @@ cargo build --locked --release --bin git-hedgehog
 xcode-select --install
 cargo build --locked --release --bin git-hedgehog
 ./target/release/git-hedgehog
+```
+
+### 테스트 실행
+```bash
+cargo test --locked --workspace
 ```
 
 ---

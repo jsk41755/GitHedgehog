@@ -23,12 +23,12 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          COMMITS_JSON=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/commits")
-          TOTAL=$(printf '%s' "$COMMITS_JSON" | jq 'length')
+          COMMITS_JSON=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/commits")
+          TOTAL=$(printf '%s' "$COMMITS_JSON" | jq 'add | length')
           echo "Inspecting ${TOTAL} commit(s) in PR #${PR_NUMBER}..."
 
           UNVERIFIED=$(printf '%s' "$COMMITS_JSON" | jq -r '
-            .[]
+            add | .[]
             | select(.commit.verification.verified != true)
             | "  - \(.sha[0:8]) | author=\(.author.login // .commit.author.name) | reason=\(.commit.verification.reason) | \(.commit.message | split("\n")[0])"
           ')
