@@ -1,5 +1,5 @@
 use crate::models::{CommitNode, EdgeKind, GraphEdge};
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 /// Number of distinct lane accent colors in the GitHedgehog palette.
 pub const LANE_COLOR_COUNT: usize = 8;
@@ -12,12 +12,11 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
     let mut active_lanes: Vec<Option<(String, usize)>> = Vec::with_capacity(16);
     let mut next_color: usize = 0;
 
-    // Fast lookup of commit index if needed
-    let mut _oid_seen: HashMap<String, usize> = HashMap::with_capacity(commits.len());
-
-    for (idx, commit) in commits.iter_mut().enumerate() {
-        _oid_seen.insert(commit.oid.clone(), idx);
-
+    // A filtered or paged history can omit parents. Never leave a lane waiting
+    // for a row we won't render. Keep original parents for commit details.
+    let visible: HashSet<_> = commits.iter().map(|commit| commit.oid.clone()).collect();
+    for commit in commits {
+        let mut parents = commit.parents.iter().filter(|oid| visible.contains(*oid));
         // 1. Find all lanes currently pointing to this commit's OID
         let matching_lanes: Vec<usize> = active_lanes
             .iter()
@@ -96,15 +95,11 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
             }
         }
 
-        if commit.parents.is_empty() {
-            // Root commit: terminate this lane
-            active_lanes[commit_lane] = None;
-        } else {
+        if let Some(first_parent) = parents.next() {
             // First parent continues straight down on `commit_lane` (keeps main/leftmost line straight!).
             // If an existing *left* lane (< commit_lane) already tracks first_parent, converge leftward into it.
             // If an existing *right* lane (> commit_lane) tracks first_parent, keep first_parent on `commit_lane`
             // so the mainline stays straight and the right lane converges when the parent row renders.
-            let first_parent = &commit.parents[0];
             if let Some(existing_lane) = active_lanes.iter().enumerate().find_map(|(i, s)| {
                 if i < commit_lane {
                     s.as_ref().filter(|(oid, _)| oid == first_parent).map(|_| i)
@@ -131,7 +126,7 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
             }
 
             // Additional parents (merge commits) fork out to existing or newly allocated lanes
-            for extra_parent in commit.parents.iter().skip(1) {
+            for extra_parent in parents {
                 if let Some((existing_lane, existing_color)) =
                     active_lanes.iter().enumerate().find_map(|(i, s)| {
                         s.as_ref()
@@ -164,6 +159,8 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
                     });
                 }
             }
+        } else {
+            active_lanes[commit_lane] = None;
         }
 
         // Trim trailing empty slots to keep width compact
@@ -209,6 +206,31 @@ mod tests {
             outgoing_edges: Vec::new(),
             max_lanes: 1,
         }
+    }
+
+    #[test]
+    fn sparse_search_does_not_accumulate_dangling_edges() {
+        let mut commits: Vec<_> = (0..5000)
+            .map(|i| stub_commit(&format!("hit{i}"), &[&format!("missing{i}")]))
+            .collect();
+        compute_commit_graph_layout(&mut commits);
+        assert!(
+            commits
+                .iter()
+                .all(|c| c.max_lanes == 1 && c.incoming_edges.is_empty() && c.outgoing_edges.is_empty())
+        );
+        assert_eq!(commits[0].parents, ["missing0"]);
+    }
+
+    #[test]
+    fn hidden_first_parent_does_not_hide_a_visible_merge_parent() {
+        let mut commits = [
+            stub_commit("merge", &["missing", "present"]),
+            stub_commit("present", &[]),
+        ];
+        compute_commit_graph_layout(&mut commits);
+        assert_eq!(commits[0].outgoing_edges.len(), 1);
+        assert_eq!(commits[1].incoming_edges.len(), 1);
     }
 
     #[test]
