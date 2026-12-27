@@ -17,32 +17,14 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
         return div().size_full().bg(p.bg_base).into_any_element();
     };
 
-    let conflicted = repo.status.conflicted.clone();
-    let staged = repo.status.staged.clone();
-    let unstaged = repo.status.unstaged.clone();
+    let conflicted = repo.status.conflicted.len();
+    let staged = repo.status.staged.len();
+    let unstaged = repo.status.unstaged.len();
     let amend = repo.amend_commit;
     let sign = repo.sign_commit;
-    let can_commit = !staged.is_empty() || amend;
-    let selected_path = repo.active_file_diff.as_ref().map(|d| d.path.clone());
-    let selected_is_staged = repo.active_diff_staged;
-
-    let staged_rows: Vec<AnyElement> = staged
-        .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            let active = selected_is_staged && selected_path.as_deref() == Some(f.path.as_str());
-            render_file_row("st-staged", i, f.clone(), true, active, p, cx)
-        })
-        .collect();
-
-    let unstaged_rows: Vec<AnyElement> = unstaged
-        .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            let active = !selected_is_staged && selected_path.as_deref() == Some(f.path.as_str());
-            render_file_row("st-unstaged", i, f.clone(), false, active, p, cx)
-        })
-        .collect();
+    let can_commit = staged > 0 || amend;
+    let view = cx.entity().clone();
+    let conflicts_view = view.clone();
 
     v_flex()
         .size_full()
@@ -63,7 +45,7 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                         .border_r_1()
                         .border_color(p.border)
                         // Conflicted files alert banner
-                        .when(!conflicted.is_empty(), |col| {
+                        .when(conflicted > 0, |col| {
                             col.child(
                                 v_flex()
                                     .p_2()
@@ -76,33 +58,52 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(p.accent_red)
-                                            .child(format!("MERGE CONFLICTS ({})", conflicted.len())),
+                                            .child(format!("MERGE CONFLICTS ({})", conflicted)),
                                     )
-                                    .children(conflicted.into_iter().enumerate().map(|(i, f)| {
-                                        let path = f.path.clone();
-                                        h_flex()
-                                            .id(("fs-conflict", i))
-                                            .h(px(24.))
-                                            .px_1p5()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(p.text_primary)
-                                                    .child(f.path),
-                                            )
-                                            .child(
-                                                Button::new(("fs-res", i))
-                                                    .danger()
-                                                    .xsmall()
-                                                    .label("3-Way Merge")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.open_merge_conflict(&path, cx);
-                                                    })),
-                                            )
-                                    })),
+                                    .child(
+                                        uniform_list("fs-conflict-list", conflicted, move |range, _, cx| {
+                                            let Some(repo) = conflicts_view.read(cx).active_repo() else {
+                                                return Vec::new();
+                                            };
+                                            range
+                                                .filter_map(|i| {
+                                                    let f = repo.status.conflicted.get(i)?;
+                                                    let path = f.path.clone();
+                                                    let view = conflicts_view.clone();
+                                                    Some(
+                                                        h_flex()
+                                                            .id(("fs-conflict", i))
+                                                            .h(px(24.))
+                                                            .px_1p5()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .text_color(p.text_primary)
+                                                                    .child(f.path.clone()),
+                                                            )
+                                                            .child(
+                                                                Button::new(("fs-res", i))
+                                                                    .danger()
+                                                                    .xsmall()
+                                                                    .label("3-Way Merge")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        view.update(cx, |this, cx| {
+                                                                            this.open_merge_conflict(
+                                                                                &path, cx,
+                                                                            );
+                                                                        })
+                                                                    }),
+                                                            ),
+                                                    )
+                                                })
+                                                .collect()
+                                        })
+                                        .w_full()
+                                        .h(px(24. * conflicted.min(3) as f32)),
+                                    ),
                             )
                         })
                         // TOP HALF: STAGED FILES
@@ -127,9 +128,9 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(p.accent_green)
-                                                .child(format!("Staged files ({})", staged.len())),
+                                                .child(format!("Staged files ({})", staged)),
                                         )
-                                        .when(!staged.is_empty(), |r| {
+                                        .when(staged > 0, |r| {
                                             r.child(
                                                 Button::new("fs-unstage-all")
                                                     .ghost()
@@ -141,15 +142,7 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                             )
                                         }),
                                 )
-                                .child(
-                                    div()
-                                        .id("fs-staged-scroll")
-                                        .flex_1()
-                                        .min_h_0()
-                                        .w_full()
-                                        .overflow_y_scroll()
-                                        .child(v_flex().w_full().p_1p5().gap_0p5().children(staged_rows)),
-                                ),
+                                .child(file_list(staged, true, &view)),
                         )
                         // BOTTOM HALF: UNSTAGED FILES
                         .child(
@@ -171,9 +164,9 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(p.text_secondary)
-                                                .child(format!("Unstaged files ({})", unstaged.len())),
+                                                .child(format!("Unstaged files ({})", unstaged)),
                                         )
-                                        .when(!unstaged.is_empty(), |r| {
+                                        .when(unstaged > 0, |r| {
                                             r.child(
                                                 Button::new("fs-stage-all")
                                                     .secondary()
@@ -185,15 +178,7 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                             )
                                         }),
                                 )
-                                .child(
-                                    div()
-                                        .id("fs-unstaged-scroll")
-                                        .flex_1()
-                                        .min_h_0()
-                                        .w_full()
-                                        .overflow_y_scroll()
-                                        .child(v_flex().w_full().p_1p5().gap_0p5().children(unstaged_rows)),
-                                ),
+                                .child(file_list(unstaged, false, &view)),
                         ),
                 )
                 // RIGHT COLUMN: LIVE DIFF / CODE EDITOR / BLAME
@@ -276,14 +261,48 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
         .into_any_element()
 }
 
+fn file_list(count: usize, staged: bool, view: &Entity<GitHedgehogApp>) -> impl IntoElement {
+    let id = if staged {
+        "fs-staged-scroll"
+    } else {
+        "fs-unstaged-scroll"
+    };
+    let view = view.clone();
+    uniform_list(id, count, move |range, _, cx| {
+        let app = view.read(cx);
+        let Some(repo) = app.active_repo() else {
+            return Vec::new();
+        };
+        let files = if staged {
+            &repo.status.staged
+        } else {
+            &repo.status.unstaged
+        };
+        range
+            .filter_map(|idx| {
+                let file = files.get(idx)?;
+                let active = repo.active_diff_staged == staged
+                    && repo
+                        .active_file_diff
+                        .as_ref()
+                        .is_some_and(|d| d.path == file.path);
+                Some(render_file_row(id, idx, file, staged, active, app.palette, &view))
+            })
+            .collect()
+    })
+    .flex_1()
+    .min_h_0()
+    .w_full()
+}
+
 fn render_file_row(
     prefix: &'static str,
     idx: usize,
-    file: FileChange,
+    file: &FileChange,
     staged: bool,
     active: bool,
     p: crate::theme::HedgehogPalette,
-    cx: &mut Context<GitHedgehogApp>,
+    view: &Entity<GitHedgehogApp>,
 ) -> AnyElement {
     let badge_color = match file.kind {
         FileChangeKind::Added | FileChangeKind::Untracked => p.accent_green,
@@ -292,6 +311,9 @@ fn render_file_row(
         _ => p.accent_amber,
     };
     let is_untracked = file.kind == FileChangeKind::Untracked;
+    let open_view = view.clone();
+    let action_view = view.clone();
+    let discard_view = view.clone();
     let p_open = file.path.clone();
     let p_act = file.path.clone();
     let p_disc = file.path.clone();
@@ -312,9 +334,11 @@ fn render_file_row(
         })
         .hover(|s| s.bg(p.bg_hover))
         .cursor_pointer()
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_working_file_diff(p_open.clone(), staged, is_untracked, cx);
-        }))
+        .on_click(move |_, _, cx| {
+            open_view.update(cx, |this, cx| {
+                this.open_working_file_diff(p_open.clone(), staged, is_untracked, cx);
+            })
+        })
         .child(
             h_flex()
                 .flex_1()
@@ -335,7 +359,7 @@ fn render_file_row(
                         .truncate()
                         .text_xs()
                         .text_color(p.text_primary)
-                        .child(file.path),
+                        .child(file.path.clone()),
                 ),
         )
         .child(
@@ -348,9 +372,11 @@ fn render_file_row(
                             .xsmall()
                             .label("↺")
                             .tooltip("Discard changes")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.discard_file(&p_disc, is_untracked, cx);
-                            })),
+                            .on_click(move |_, _, cx| {
+                                discard_view.update(cx, |this, cx| {
+                                    this.discard_file(&p_disc, is_untracked, cx);
+                                })
+                            }),
                     )
                 })
                 .child(
@@ -359,13 +385,15 @@ fn render_file_row(
                         .xsmall()
                         .label(if staged { "−" } else { "+" })
                         .tooltip(if staged { "Unstage file" } else { "Stage file" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if staged {
-                                this.unstage_file(&p_act, cx);
-                            } else {
-                                this.stage_file(&p_act, cx);
-                            }
-                        })),
+                        .on_click(move |_, _, cx| {
+                            action_view.update(cx, |this, cx| {
+                                if staged {
+                                    this.unstage_file(&p_act, cx);
+                                } else {
+                                    this.stage_file(&p_act, cx);
+                                }
+                            })
+                        }),
                 ),
         )
         .into_any_element()
