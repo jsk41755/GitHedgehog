@@ -32,19 +32,30 @@ impl GitEngine {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let git_binary = detect_git_binary()?;
         let raw = path.as_ref().to_path_buf();
-        let engine = Self {
-            repo_path: raw.clone(),
-            git_binary,
-            auth_token: None,
-            auth_username: None,
+        let mut cmd = base_command(&git_binary);
+        cmd.current_dir(&raw)
+            .env("LC_ALL", "C")
+            .args(["rev-parse", "--show-toplevel"]);
+        // Only ordinary non-repositories may offer Init. Propagate bare repos,
+        // dubious ownership, damaged metadata and I/O failures to the caller.
+        let toplevel = match exec_checked(cmd, "git rev-parse --show-toplevel") {
+            Err(HedgehogError::GitCommandFailed { stderr, .. })
+                if stderr.starts_with("fatal: not a git repository")
+                    && raw
+                        .join(".git")
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Err(HedgehogError::NotARepository(raw.display().to_string()));
+            }
+            result => result?,
         };
-        let toplevel = engine
-            .run_git(&["rev-parse", "--show-toplevel"])
-            .map_err(|_| HedgehogError::NotARepository(raw.display().to_string()))?;
         let root = PathBuf::from(toplevel.trim_end_matches(['\r', '\n']));
         Ok(Self {
             repo_path: root,
-            ..engine
+            git_binary,
+            auth_token: None,
+            auth_username: None,
         })
     }
 

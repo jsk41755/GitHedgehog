@@ -12,8 +12,8 @@ use hedgehog_core::rebase::{
 };
 use hedgehog_core::{
     BlameLine, CommitNode, ConflictChoice, ConflictFile, FileDiff, GitEngine, GitFlow, GitFlowConfig, GitRef,
-    HookInfo, LfsFileInfo, PullMode, RebaseTodoItem, RemoteInfo, RepoSummary, RepoWatcher, ResetMode,
-    StashEntry, SubmoduleInfo, UndoActionKind, UndoManager, WorkingTreeStatus, WorktreeInfo,
+    HedgehogError, HookInfo, LfsFileInfo, PullMode, RebaseTodoItem, RemoteInfo, RepoSummary, RepoWatcher,
+    ResetMode, StashEntry, SubmoduleInfo, UndoActionKind, UndoManager, WorkingTreeStatus, WorktreeInfo,
 };
 use hedgehog_terminal::TerminalSession;
 use std::path::PathBuf;
@@ -252,7 +252,7 @@ pub struct RefreshSnapshot {
     refs: Option<Vec<GitRef>>,
     remotes: Option<Vec<RemoteInfo>>,
     commits: Option<Vec<CommitNode>>,
-    status: Option<WorkingTreeStatus>,
+    status: WorkingTreeStatus,
     stashes: Option<Vec<StashEntry>>,
     submodules: Option<Vec<SubmoduleInfo>>,
     worktrees: Option<Vec<WorktreeInfo>>,
@@ -263,14 +263,7 @@ pub struct RefreshSnapshot {
 }
 
 impl OpenRepoTab {
-    pub fn load_data_blocking(
-        path: PathBuf,
-        gh_user: Option<String>,
-        gh_token: Option<String>,
-    ) -> anyhow::Result<LoadedRepoData> {
-        let mut engine = GitEngine::open(path)?;
-        engine.set_github_token(gh_user, gh_token);
-
+    pub fn load_data_blocking(engine: GitEngine) -> anyhow::Result<LoadedRepoData> {
         // Execute independent native git queries concurrently to slash repo open latency
         let (summary, refs, remotes, commits, status, stashes, submodules, worktrees, lfs_files, hooks) =
             std::thread::scope(|s| {
@@ -282,7 +275,7 @@ impl OpenRepoTab {
                     eng.load_commit_graph(COMMIT_PAGE_SIZE, 0, None)
                         .unwrap_or_default()
                 });
-                let t_status = s.spawn(|| eng.working_tree_status().unwrap_or_default());
+                let t_status = s.spawn(|| eng.working_tree_status());
                 let t_stashes = s.spawn(|| eng.list_stashes().unwrap_or_default());
                 let t_submodules = s.spawn(|| eng.list_submodules().unwrap_or_default());
                 let t_worktrees = s.spawn(|| eng.list_worktrees().unwrap_or_default());
@@ -303,6 +296,7 @@ impl OpenRepoTab {
                 )
             });
         let summary = summary?;
+        let status = status?;
         let watcher = RepoWatcher::watch(&engine.repo_path).ok();
         let sign_commit = summary.signing_enabled;
 
@@ -398,7 +392,7 @@ impl OpenRepoTab {
         commit_limit: usize,
         search_query: Option<String>,
         target_oid: Option<String>,
-    ) -> RefreshSnapshot {
+    ) -> hedgehog_core::Result<RefreshSnapshot> {
         let q = search_query.as_deref();
         let (summary, refs, remotes, commits, status, stashes, submodules, worktrees, lfs_files, hooks) =
             std::thread::scope(|s| {
@@ -407,7 +401,7 @@ impl OpenRepoTab {
                 let t_refs = s.spawn(|| eng.list_refs().ok());
                 let t_remotes = s.spawn(|| eng.list_remotes().ok());
                 let t_commits = s.spawn(|| eng.load_commit_graph(commit_limit, 0, q).ok());
-                let t_status = s.spawn(|| eng.working_tree_status().ok());
+                let t_status = s.spawn(|| eng.working_tree_status());
                 let t_stashes = s.spawn(|| eng.list_stashes().ok());
                 let t_submodules = s.spawn(|| eng.list_submodules().ok());
                 let t_worktrees = s.spawn(|| eng.list_worktrees().ok());
@@ -419,7 +413,7 @@ impl OpenRepoTab {
                     t_refs.join().ok().flatten(),
                     t_remotes.join().ok().flatten(),
                     t_commits.join().ok().flatten(),
-                    t_status.join().ok().flatten(),
+                    t_status.join().expect("status worker"),
                     t_stashes.join().ok().flatten(),
                     t_submodules.join().ok().flatten(),
                     t_worktrees.join().ok().flatten(),
@@ -442,13 +436,13 @@ impl OpenRepoTab {
             .and_then(|list| selected_idx.and_then(|i| list.get(i)))
             .map(|c| engine.commit_diff(&c.oid).unwrap_or_default());
 
-        RefreshSnapshot {
+        Ok(RefreshSnapshot {
             repo_path: engine.repo_path,
             summary,
             refs,
             remotes,
             commits,
-            status,
+            status: status?,
             stashes,
             submodules,
             worktrees,
@@ -456,7 +450,7 @@ impl OpenRepoTab {
             hooks,
             selected_idx,
             active_commit_diffs,
-        }
+        })
     }
 
     pub fn apply_refresh_snapshot(&mut self, snap: RefreshSnapshot) {
@@ -470,9 +464,7 @@ impl OpenRepoTab {
             self.remotes = rm;
         }
 
-        if let Some(st) = snap.status {
-            self.status = st;
-        }
+        self.status = snap.status;
         if let Some(sh) = snap.stashes {
             self.stashes = sh;
         }
@@ -722,77 +714,44 @@ impl GitHedgehogApp {
         // Restores the exact tabs open in the previous session (never force-reopening closed repos).
         let (saved_repo_paths, saved_active_idx) = crate::i18n::AppLanguage::load_open_repos();
         let rt_cwd = Arc::clone(&runtime);
-        let init_gh_user = github_username.clone();
-        let init_gh_token = github_token.clone();
         cx.spawn(async move |this, cx| {
-            let started = std::time::Instant::now();
             let had_saved_state = saved_repo_paths.is_some();
-            let saved_count = saved_repo_paths.as_ref().map_or(0, Vec::len);
-
-            let loaded_repos = rt_cwd
-                .spawn_blocking(move || -> Vec<LoadedRepoData> {
-                    let target_paths: Vec<PathBuf> = match saved_repo_paths {
-                        Some(paths) => paths,
-                        None => std::env::current_dir().into_iter().collect(),
-                    };
-                    if target_paths.is_empty() {
-                        return Vec::new();
-                    }
-
-                    // Load saved repositories concurrently while preserving exact tab order
-                    let loaded_slots: Vec<Option<LoadedRepoData>> = std::thread::scope(|s| {
-                        let handles: Vec<_> = target_paths
-                            .into_iter()
-                            .map(|path| {
-                                let u = init_gh_user.clone();
-                                let t = init_gh_token.clone();
-                                s.spawn(move || OpenRepoTab::load_data_blocking(path, u, t).ok())
-                            })
-                            .collect();
-                        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
-                    });
-
-                    let mut out = Vec::new();
-                    let mut seen_roots = Vec::new();
-                    for data in loaded_slots.into_iter().flatten() {
-                        if !seen_roots.contains(&data.engine.repo_path) {
-                            seen_roots.push(data.engine.repo_path.clone());
-                            out.push(data);
-                        }
-                    }
-                    out
-                })
-                .await
-                .unwrap_or_default();
-
-            // Keep the logo splash visible briefly (~450ms minimum) so transition is crisp, not a 1-frame flash.
-            let elapsed = started.elapsed();
-            let min_splash = Duration::from_millis(450);
-            if elapsed < min_splash {
-                cx.background_executor().timer(min_splash - elapsed).await;
-            }
+            let active_root = saved_repo_paths.as_ref().and_then(|paths| paths.get(saved_active_idx)).cloned();
+            let restored = rt_cwd.spawn_blocking(move || restore_tabs(saved_repo_paths)).await;
 
             let _ = this.update(cx, |app, cx| {
+                app.show_startup_splash = false;
+                let (loaded_repos, failure) = match restored {
+                    Ok(Ok(data)) => data,
+                    Ok(Err(HedgehogError::GitNotFound)) => {
+                        app.notify_toast(ToastKind::Error, app.language.t(
+                            "Git is unavailable. Install Git, add it to PATH, and restart GitHedgehog.",
+                            "Git을 실행할 수 없습니다. Git 설치와 PATH 설정을 확인한 뒤 앱을 다시 시작하세요.",
+                        ), cx);
+                        return;
+                    }
+                    Ok(Err(e)) => { app.notify_toast(ToastKind::Error, e.to_string(), cx); return; }
+                    Err(e) => { app.notify_toast(ToastKind::Error, e.to_string(), cx); return; }
+                };
                 for data in loaded_repos {
                     let root = data.engine.repo_path.clone();
                     if !app.open_repos.iter().any(|r| r.engine.repo_path == root) {
-                        let mut tab = OpenRepoTab::from_loaded(data);
-                        tab.engine
-                            .set_github_token(app.github_username.clone(), app.github_token.clone());
-                        app.open_repos.push(tab);
+                        app.add_loaded_tab(data);
                     }
                 }
                 if !app.open_repos.is_empty() {
-                    app.active_repo_idx = saved_active_idx.min(app.open_repos.len() - 1);
+                    app.active_repo_idx = app.open_repos.iter().position(|r| Some(&r.engine.repo_path) == active_root.as_ref())
+                        .unwrap_or_else(|| saved_active_idx.min(app.open_repos.len() - 1));
                     app.refresh_repo_github_prs(cx);
                 } else {
                     app.active_repo_idx = 0;
                 }
-                // Persist initial tab state on first launch, or prune deleted repos if any disappeared
-                if !had_saved_state || app.open_repos.len() != saved_count {
+                // A missing Git installation or temporary drive failure must not erase saved tabs.
+                if let Some(err) = failure {
+                    app.notify_toast(ToastKind::Error, format!("Repository restore failed: {err}"), cx);
+                } else if !had_saved_state {
                     app.save_open_repos();
                 }
-                app.show_startup_splash = false;
                 cx.notify();
             });
         })
@@ -1197,6 +1156,12 @@ impl GitHedgehogApp {
         crate::i18n::AppLanguage::save_open_repos(&paths, self.active_repo_idx);
     }
 
+    fn add_loaded_tab(&mut self, mut data: LoadedRepoData) {
+        data.engine
+            .set_github_token(self.github_username.clone(), self.github_token.clone());
+        self.open_repos.push(OpenRepoTab::from_loaded(data));
+    }
+
     pub fn open_repo_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         // Fast path if the exact path is already open in a tab
         if let Some(idx) = self.open_repos.iter().position(|r| r.engine.repo_path == path) {
@@ -1222,23 +1187,15 @@ impl GitHedgehogApp {
         self.loading_repo_label = Some(load_label);
         cx.notify();
 
-        let gh_user = self.github_username.clone();
-        let gh_token = self.github_token.clone();
         let rt = Arc::clone(&self.runtime);
         let original_path = path.clone();
 
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || -> anyhow::Result<Option<LoadedRepoData>> {
-                    let resolved_root = match GitEngine::open(&path) {
-                        Ok(engine) => Some(engine.repo_path),
-                        Err(_) => find_single_nested_git_repo(&path),
-                    };
-                    let Some(repo_root) = resolved_root else {
-                        return Ok(None);
-                    };
-                    let loaded = OpenRepoTab::load_data_blocking(repo_root, gh_user, gh_token)?;
-                    Ok(Some(loaded))
+                    resolve_repository(&path)?
+                        .map(OpenRepoTab::load_data_blocking)
+                        .transpose()
                 })
                 .await;
 
@@ -1259,7 +1216,7 @@ impl GitHedgehogApp {
                             return;
                         }
                         let name = loaded.summary.name.clone();
-                        app.open_repos.push(OpenRepoTab::from_loaded(loaded));
+                        app.add_loaded_tab(loaded);
                         app.active_repo_idx = app.open_repos.len() - 1;
                         app.show_new_tab = false;
                         app.active_main_tab = MainTab::Repository;
@@ -1388,13 +1345,12 @@ impl GitHedgehogApp {
         cx.notify();
 
         let owned_paths: Vec<PathBuf> = paths.to_vec();
-        let gh_user = self.github_username.clone();
-        let gh_token = self.github_token.clone();
         let rt = Arc::clone(&self.runtime);
 
         cx.spawn(async move |this, cx| {
             let result = rt
                 .spawn_blocking(move || {
+                    let mut failure = None;
                     let mut loaded_tabs: Vec<LoadedRepoData> = Vec::new();
                     let mut first_non_git_dir: Option<PathBuf> = None;
                     let mut seen_roots: Vec<PathBuf> = Vec::new();
@@ -1409,24 +1365,22 @@ impl GitHedgehogApp {
                         };
                         let Some(dir) = candidate else { continue };
 
-                        match GitEngine::open(&dir)
-                            .ok()
-                            .map(|e| e.repo_path)
-                            .or_else(|| find_single_nested_git_repo(&dir))
-                        {
-                            Some(root) => {
-                                if !seen_roots.contains(&root) {
-                                    seen_roots.push(root.clone());
-                                    if let Ok(data) = OpenRepoTab::load_data_blocking(
-                                        root,
-                                        gh_user.clone(),
-                                        gh_token.clone(),
-                                    ) {
-                                        loaded_tabs.push(data);
+                        match resolve_repository(&dir) {
+                            Ok(Some(engine)) => {
+                                if !seen_roots.contains(&engine.repo_path) {
+                                    seen_roots.push(engine.repo_path.clone());
+                                    match OpenRepoTab::load_data_blocking(engine) {
+                                        Ok(data) => loaded_tabs.push(data),
+                                        Err(e) => {
+                                            failure.get_or_insert_with(|| e.to_string());
+                                        }
                                     }
                                 }
                             }
-                            None => {
+                            Err(e) => {
+                                failure.get_or_insert_with(|| e.to_string());
+                            }
+                            Ok(None) => {
                                 if first_non_git_dir.is_none() {
                                     first_non_git_dir = Some(dir);
                                 }
@@ -1434,7 +1388,7 @@ impl GitHedgehogApp {
                         }
                     }
 
-                    (loaded_tabs, first_non_git_dir)
+                    (loaded_tabs, first_non_git_dir, failure)
                 })
                 .await;
 
@@ -1443,8 +1397,8 @@ impl GitHedgehogApp {
                 app.busy_label.clear();
                 app.loading_repo_label = None;
 
-                let Ok((loaded_tabs, first_non_git_dir)) = result else {
-                    cx.notify();
+                let Ok((loaded_tabs, first_non_git_dir, failure)) = result else {
+                    app.notify_toast(ToastKind::Error, "Could not load dropped folders", cx);
                     return;
                 };
 
@@ -1456,7 +1410,7 @@ impl GitHedgehogApp {
                     if let Some(idx) = app.open_repos.iter().position(|r| r.engine.repo_path == root) {
                         app.active_repo_idx = idx;
                     } else {
-                        app.open_repos.push(OpenRepoTab::from_loaded(data));
+                        app.add_loaded_tab(data);
                         app.active_repo_idx = app.open_repos.len() - 1;
                     }
                     opened_count += 1;
@@ -1483,12 +1437,16 @@ impl GitHedgehogApp {
                         }
                     };
                     app.notify_toast(ToastKind::Success, msg, cx);
-                } else if let Some(dir) = first_non_git_dir {
+                } else if failure.is_none()
+                    && let Some(dir) = first_non_git_dir
+                {
                     app.modal = ModalKind::DropNonGitFolder(dir);
                     cx.notify();
-                } else {
-                    cx.notify();
                 }
+                if let Some(e) = failure {
+                    app.notify_toast(ToastKind::Error, format!("Cannot open repo: {e}"), cx);
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1607,8 +1565,7 @@ impl GitHedgehogApp {
                         current_oid,
                     )
                 })
-                .await
-                .ok();
+                .await;
 
             let _ = this.update(cx, |app, cx| {
                 app.is_refreshing = false;
@@ -1619,7 +1576,11 @@ impl GitHedgehogApp {
                         app.loading_repo_label = None;
                     }
                 }
-                if let Some(mut snap) = snap {
+                let result = match snap {
+                    Ok(s) => s.map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Ok(mut snap) = result {
                     let scroll_to = if focus_oid.is_some() {
                         snap.selected_idx
                     } else {
@@ -1640,6 +1601,10 @@ impl GitHedgehogApp {
                                 .scroll_to_item_strict(idx, ScrollStrategy::Center);
                         }
                     }
+                } else if let Err(e) = result
+                    && app.active_repo().is_some_and(|r| r.refresh_request == request)
+                {
+                    app.notify_toast(ToastKind::Error, format!("Refresh failed: {e}"), cx);
                 }
                 cx.notify();
             });
@@ -3682,23 +3647,58 @@ impl GitHedgehogApp {
     }
 }
 
-/// If the user picked an archive-extraction wrapper directory (e.g. `repo-main/repo-main`)
-/// whose sole subdirectory is a valid Git repository, automatically locate that inner root.
-fn find_single_nested_git_repo(dir: &std::path::Path) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
+fn restore_tabs(
+    saved_repo_paths: Option<Vec<PathBuf>>,
+) -> hedgehog_core::Result<(Vec<LoadedRepoData>, Option<String>)> {
+    hedgehog_core::git_exec::detect_git_binary()?;
+    let had_saved_state = saved_repo_paths.is_some();
+    let paths = saved_repo_paths.unwrap_or_else(|| std::env::current_dir().into_iter().collect());
+    let mut out = Vec::new();
+    let mut failure = None;
+    // Each tab already fans out into concurrent Git queries.
+    for group in paths.chunks(2) {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = group
+                .iter()
+                .map(|path| s.spawn(move || OpenRepoTab::load_data_blocking(GitEngine::open(path)?)))
+                .collect();
+            for handle in handles {
+                match handle.join().expect("repo restore worker") {
+                    Ok(data) => out.push(data),
+                    Err(e) => {
+                        let plain = matches!(
+                            e.downcast_ref::<HedgehogError>(),
+                            Some(HedgehogError::NotARepository(_))
+                        );
+                        if had_saved_state || !plain {
+                            failure.get_or_insert_with(|| e.to_string());
+                        }
+                    }
+                }
+            }
+        });
     }
-    let mut subdirs = std::fs::read_dir(dir)
-        .ok()?
+    Ok((out, failure))
+}
+
+/// Also accept an archive wrapper directory with one nested repository.
+fn resolve_repository(dir: &std::path::Path) -> hedgehog_core::Result<Option<GitEngine>> {
+    let open = |path: &std::path::Path| match GitEngine::open(path) {
+        Ok(engine) => Ok(Some(engine)),
+        Err(HedgehogError::NotARepository(_)) => Ok(None),
+        Err(e) => Err(e),
+    };
+    if let Some(engine) = open(dir)? {
+        return Ok(Some(engine));
+    }
+    let mut subdirs = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.is_dir() && p.file_name().is_none_or(|n| n != "__MACOSX"));
-
-    let first = subdirs.next()?;
-    if subdirs.next().is_some() {
-        return None;
+    match (subdirs.next(), subdirs.next()) {
+        (Some(first), None) => open(&first),
+        _ => Ok(None),
     }
-    GitEngine::open(&first).ok().map(|e| e.repo_path)
 }
 
 #[cfg(test)]

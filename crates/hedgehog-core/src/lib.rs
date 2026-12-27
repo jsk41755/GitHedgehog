@@ -38,6 +38,23 @@ mod integration_tests {
     }
 
     #[test]
+    fn only_plain_directories_are_candidates_for_git_init() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_open_{}", uuid::Uuid::new_v4()));
+        assert!(matches!(GitEngine::open(&dir), Err(HedgehogError::Io(_))));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(matches!(
+            GitEngine::open(&dir),
+            Err(HedgehogError::NotARepository(_))
+        ));
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        assert!(matches!(
+            GitEngine::open(&dir),
+            Err(HedgehogError::GitCommandFailed { .. })
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn history_search_accepts_literal_text_author_and_commit_ids() {
         let engine = file_test_repo();
         engine
