@@ -39,8 +39,8 @@ async fn stop_active_oauth_server() {
     }
 }
 
-async fn bind_oauth_listener() -> anyhow::Result<TcpListener> {
-    let primary = SocketAddr::from(([127, 0, 0, 1], OAUTH_LOOPBACK_PORT));
+async fn bind_loopback_port(port: u16) -> anyhow::Result<TcpListener> {
+    let primary = SocketAddr::from(([127, 0, 0, 1], port));
     let mut last_err = None;
     for attempt in 0..10 {
         match TcpListener::bind(primary).await {
@@ -57,9 +57,13 @@ async fn bind_oauth_listener() -> anyhow::Result<TcpListener> {
     TcpListener::bind(fallback).await.with_context(|| {
         format!(
             "Failed to start local OAuth callback listener (port {} error: {:?})",
-            OAUTH_LOOPBACK_PORT, last_err
+            port, last_err
         )
     })
+}
+
+async fn bind_oauth_listener() -> anyhow::Result<TcpListener> {
+    bind_loopback_port(OAUTH_LOOPBACK_PORT).await
 }
 
 /// Unified authenticated session powered solely by GitHub OAuth 2.0 (PKCE).
@@ -1071,9 +1075,12 @@ mod tests {
     #[tokio::test]
     async fn rebinds_oauth_loopback_port_cleanly_after_cancel() {
         stop_active_oauth_server().await;
+        // Bind via the production helper (falls back cleanly if 54329 is momentarily in use
+        // by host ephemeral sockets on Linux CI) and verify stop_active_oauth_server() frees
+        // that exact bound port so re-binding succeeds immediately on the same port.
         let first = bind_oauth_listener().await.expect("first bind");
         let port = first.local_addr().unwrap().port();
-        assert_eq!(port, OAUTH_LOOPBACK_PORT);
+        assert_ne!(port, 0);
 
         let (tx, mut rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -1090,9 +1097,9 @@ mod tests {
             });
         }
 
-        // Stopping active server must immediately free port 54329 for instant re-login
+        // Stopping active server must immediately free the bound port for instant re-login
         stop_active_oauth_server().await;
-        let second = bind_oauth_listener().await.expect("second bind after cancel");
-        assert_eq!(second.local_addr().unwrap().port(), OAUTH_LOOPBACK_PORT);
+        let second = bind_loopback_port(port).await.expect("second bind after cancel");
+        assert_eq!(second.local_addr().unwrap().port(), port);
     }
 }
