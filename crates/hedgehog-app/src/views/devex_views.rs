@@ -11,7 +11,14 @@ use std::path::PathBuf;
 pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
-    let workspaces = app.workspaces.clone();
+    let session = app.auth_session.as_ref();
+    let local = session.is_some_and(|s| s.is_offline_local);
+    let workspaces: Vec<_> = app
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter(|(_, ws)| session.is_some_and(|s| ws.user_id == s.user_id))
+        .collect();
 
     div()
         .id("workspaces-scroll")
@@ -41,10 +48,14 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .child(l.t(
-                                    "Group repositories for batch Fetch/Open and sync across Windows, Ubuntu & macOS.",
-                                    "여러 저장소를 그룹화하여 일괄 Fetch/열기 및 멀티 OS 동기화를 지원합니다.",
-                                )),
+                                .child(if local {
+                                    l.t("Workspaces are saved on this device only.", "워크스페이스는 이 기기에만 저장됩니다.")
+                                } else {
+                                    l.t(
+                                        "Sync workspace names and repository paths to your account.",
+                                        "워크스페이스 이름과 저장소 경로를 내 계정에 동기화합니다.",
+                                    )
+                                }),
                         ),
                 )
                 .child(
@@ -82,13 +93,13 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                             .text_xs()
                             .text_color(p.text_muted)
                             .child(l.t(
-                                "Open repositories and click '+ Create Workspace' to group and sync them.",
+                                "Open repositories and click '+ Create Workspace' to group them.",
                                 "저장소를 연 뒤 '+ 열린 탭으로 워크스페이스 생성' 버튼을 눌러 그룹을 만들어 보세요.",
                             )),
                     ),
             )
         })
-        .children(workspaces.into_iter().enumerate().map(|(idx, ws)| {
+        .children(workspaces.into_iter().map(|(idx, ws)| {
             let paths = ws.repo_paths.clone();
             v_flex()
                 .id(("ws-card", idx))
@@ -109,7 +120,7 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                         .text_base()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.accent_blue)
-                                        .child(ws.name),
+                                        .child(ws.name.clone()),
                                 )
                                 .child(
                                     div()
@@ -148,7 +159,7 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 ),
                         ),
                 )
-                .children(ws.repo_paths.into_iter().map(|rp| {
+                .children(ws.repo_paths.iter().cloned().map(|rp| {
                     let rp_open = rp.clone();
                     h_flex()
                         .px_2()
@@ -395,11 +406,18 @@ fn provider_pill(
     }))
 }
 
-/// Cloud Patches View (Share & apply WIP patches securely via Supabase PostgreSQL).
+/// Patches for the current account or the separate offline store.
 pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
-    let patches = app.cloud_patches.clone();
+    let session = app.auth_session.as_ref();
+    let local = session.is_some_and(|s| s.is_offline_local);
+    let patches: Vec<_> = app
+        .cloud_patches
+        .iter()
+        .enumerate()
+        .filter(|(_, patch)| session.is_some_and(|s| patch.author_id == s.user_id))
+        .collect();
 
     div()
         .id("cloud-patches-scroll")
@@ -411,132 +429,134 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                 .w_full()
                 .p_6()
                 .gap_4()
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.text_primary)
-                                .child(l.t("Cloud Patches", "클라우드 패치")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child(l.t(
-                                    "Share WIP diffs securely without pushing temporary branches.",
-                                    "임시 브랜치를 푸시하지 않고 작업 중인 변경 사항(WIP Diff)을 안전하게 공유하세요.",
-                                )),
-                        ),
-                )
-                .child(
-                    Button::new("cp-create")
-                        .primary()
-                        .small()
-                        .label(l.t("+ Create Cloud Patch from WIP", "+ 현재 변경 사항으로 패치 생성"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.modal_secondary_input.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.modal = ModalKind::CreateCloudPatch;
-                            cx.notify();
-                        })),
-                ),
-        )
-        .when(patches.is_empty(), |el| {
-            el.child(
-                v_flex()
-                    .p_6()
-                    .rounded_lg()
-                    .bg(p.bg_panel)
-                    .border_1()
-                    .border_color(p.border)
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child(l.t("No Cloud Patches yet", "저장된 클라우드 패치가 없습니다")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(l.t(
-                                "Package uncommitted working-tree changes into a shareable Cloud Patch.",
-                                "커밋되지 않은 워킹 트리 변경 사항을 공유 가능한 클라우드 패치로 패키징할 수 있습니다.",
-                            )),
-                    ),
-            )
-        })
-        .children(patches.into_iter().enumerate().map(|(i, cp)| {
-            let line_count = cp.patch_content.lines().count();
-            v_flex()
-                .id(("cp-card", i))
-                .p_4()
-                .rounded_lg()
-                .bg(p.bg_panel)
-                .border_1()
-                .border_color(p.border)
-                .gap_2()
                 .child(
                     h_flex()
                         .justify_between()
                         .items_center()
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
+                            v_flex()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .px_2()
-                                        .py(px(2.))
-                                        .rounded_sm()
-                                        .bg(p.accent_blue)
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0xFFFFFF))
-                                        .child(cp.share_code.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
+                                        .text_xl()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.text_primary)
-                                        .child(cp.title),
-                                ),
+                                        .child(if local {
+                                            l.t("Local Patches", "로컬 패치")
+                                        } else {
+                                            l.t("Private Cloud Patches", "비공개 클라우드 패치")
+                                        }),
+                                )
+                                .child(div().text_xs().text_color(p.text_muted).child(if local {
+                                    l.t(
+                                        "Patches are saved on this device only.",
+                                        "패치는 이 기기에만 저장됩니다.",
+                                    )
+                                } else {
+                                    l.t(
+                                        "Only you can access patches saved to your account.",
+                                        "계정에 저장된 패치는 본인만 볼 수 있습니다.",
+                                    )
+                                })),
                         )
                         .child(
-                            Button::new(("cp-apply", i))
+                            Button::new("cp-create")
                                 .primary()
-                                .xsmall()
-                                .label("Apply to Active Repo")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.apply_cloud_patch(i, cx);
+                                .small()
+                                .label(l.t("+ Save Current Changes", "+ 현재 변경 사항 저장"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.modal_primary_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.modal_secondary_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.modal = ModalKind::CreateCloudPatch;
+                                    cx.notify();
                                 })),
                         ),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(format!(
-                            "Repo: {} ({}) · Author: {} · {} diff lines · {}",
+                .when(patches.is_empty(), |el| {
+                    el.child(
+                        v_flex()
+                            .p_6()
+                            .rounded_lg()
+                            .bg(p.bg_panel)
+                            .border_1()
+                            .border_color(p.border)
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(l.t("No patches yet", "저장된 패치가 없습니다")),
+                            )
+                            .child(div().text_xs().text_color(p.text_muted).child(l.t(
+                                "Save changes to tracked files as a patch without making a commit.",
+                                "커밋하지 않고 추적 중인 파일의 변경 사항을 패치로 저장할 수 있습니다.",
+                            ))),
+                    )
+                })
+                .children(patches.into_iter().map(|(i, cp)| {
+                    let line_count = cp.patch_content.lines().count();
+                    v_flex()
+                        .id(("cp-card", i))
+                        .p_4()
+                        .rounded_lg()
+                        .bg(p.bg_panel)
+                        .border_1()
+                        .border_color(p.border)
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.))
+                                                .rounded_sm()
+                                                .bg(p.accent_blue)
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .child(if local {
+                                                    l.t("Local", "로컬")
+                                                } else {
+                                                    l.t("Private", "비공개")
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.text_primary)
+                                                .child(cp.title.clone()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("cp-apply", i))
+                                        .primary()
+                                        .xsmall()
+                                        .label(l.t("Apply to Active Repo", "현재 저장소에 적용"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.apply_cloud_patch(i, cx);
+                                        })),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(format!(
+                            "{} ({}) · {} {} · {}",
                             cp.repo_name,
                             cp.base_branch,
-                            cp.author_email,
                             line_count,
+                            l.t("diff lines", "줄 변경"),
                             format_relative_time(cp.created_at)
-                        )),
-                )
-        })),
+                        )))
+                })),
         )
 }
 

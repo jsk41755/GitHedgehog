@@ -1,6 +1,6 @@
 use crate::keyring_store::KeyringStore;
 use crate::supabase_config::{AppBackendConfig, OAUTH_LOOPBACK_PORT};
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -84,10 +84,12 @@ pub struct AuthSession {
     pub is_offline_local: bool,
 }
 
+const OFFLINE_USER_ID: &str = "local-hedgehog-user";
+
 impl AuthSession {
     pub fn offline_local() -> Self {
         Self {
-            user_id: "local-hedgehog-user".into(),
+            user_id: OFFLINE_USER_ID.into(),
             github_username: String::new(),
             email: "local@git-hedgehog.app".into(),
             display_name: "Local Mode".into(),
@@ -148,7 +150,7 @@ struct PersistedSessionMeta {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct LocalFallbackDb {
+struct OfflineDb {
     workspaces: Vec<WorkspaceRecord>,
     cloud_patches: Vec<CloudPatchRecord>,
 }
@@ -454,38 +456,55 @@ impl CloudClient {
         Ok(())
     }
 
-    pub async fn list_workspaces(&self, session: &AuthSession) -> anyhow::Result<Vec<WorkspaceRecord>> {
-        if session.is_offline_local || !self.config.is_backend_configured() {
-            return Ok(load_local_db().workspaces);
+    // Never use a local cache in place of an authenticated cloud request.
+    fn is_local(&self, session: &AuthSession) -> anyhow::Result<bool> {
+        if session.is_offline_local {
+            ensure!(session.user_id == OFFLINE_USER_ID, "Invalid offline account");
+            return Ok(true);
         }
-        let url = format!(
-            "{}/rest/v1/workspaces?user_id=eq.{}&order=updated_at.desc",
-            self.config.supabase_url, session.user_id
+        ensure!(
+            self.config.is_backend_configured(),
+            "Cloud sync is not configured"
         );
-        let resp = self
+        ensure!(
+            session.provider == "github"
+                && !session.user_id.is_empty()
+                && session.user_id != OFFLINE_USER_ID
+                && !session.access_token.is_empty(),
+            "Missing GitHub cloud session"
+        );
+        Ok(false)
+    }
+
+    pub async fn list_workspaces(&self, session: &AuthSession) -> anyhow::Result<Vec<WorkspaceRecord>> {
+        if self.is_local(session)? {
+            return Ok(OfflineDb::load(&AppBackendConfig::data_dir())?.workspaces);
+        }
+        let mut url = Url::parse(&format!("{}/rest/v1/workspaces", self.config.supabase_url))?;
+        url.query_pairs_mut()
+            .append_pair("user_id", &format!("eq.{}", session.user_id))
+            .append_pair("order", "updated_at.desc");
+        let mut workspaces: Vec<WorkspaceRecord> = self
             .http
-            .get(&url)
+            .get(url)
             .header("apikey", &self.config.supabase_anon_key)
             .bearer_auth(&session.access_token)
             .send()
+            .await?
+            .error_for_status()?
+            .json()
             .await?;
-        if !resp.status().is_success() {
-            return Ok(load_local_db().workspaces);
-        }
-        Ok(resp.json().await.unwrap_or_else(|_| load_local_db().workspaces))
+        workspaces.retain(|ws| ws.user_id == session.user_id);
+        Ok(workspaces)
     }
 
     pub async fn save_workspace(&self, session: &AuthSession, ws: &WorkspaceRecord) -> anyhow::Result<()> {
-        let mut db = load_local_db();
-        if let Some(existing) = db.workspaces.iter_mut().find(|w| w.id == ws.id) {
-            *existing = ws.clone();
-        } else {
-            db.workspaces.insert(0, ws.clone());
-        }
-        save_local_db(&db)?;
-
-        if session.is_offline_local || !self.config.is_backend_configured() {
-            return Ok(());
+        ensure!(ws.user_id == session.user_id, "Workspace owner mismatch");
+        if self.is_local(session)? {
+            return OfflineDb::update(&AppBackendConfig::data_dir(), |db| {
+                db.workspaces.retain(|w| w.id != ws.id);
+                db.workspaces.insert(0, ws.clone());
+            });
         }
         let url = format!("{}/rest/v1/workspaces", self.config.supabase_url);
         let resp = self
@@ -497,35 +516,38 @@ impl CloudClient {
             .json(ws)
             .send()
             .await?;
-        if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("Failed to save workspace: {body}"));
-        }
+        ensure!(
+            resp.status().is_success(),
+            "Failed to save workspace ({})",
+            resp.status()
+        );
         Ok(())
     }
 
     pub async fn list_cloud_patches(&self, session: &AuthSession) -> anyhow::Result<Vec<CloudPatchRecord>> {
-        if session.is_offline_local || !self.config.is_backend_configured() {
-            return Ok(load_local_db().cloud_patches);
+        if self.is_local(session)? {
+            return Ok(OfflineDb::load(&AppBackendConfig::data_dir())?.cloud_patches);
         }
-        let url = format!(
-            "{}/rest/v1/cloud_patches?order=created_at.desc&limit=50",
+        let mut url = Url::parse(&format!(
+            "{}/rest/v1/private_cloud_patches",
             self.config.supabase_url
-        );
-        let resp = self
+        ))?;
+        url.query_pairs_mut()
+            .append_pair("author_id", &format!("eq.{}", session.user_id))
+            .append_pair("order", "created_at.desc")
+            .append_pair("limit", "50");
+        let mut patches: Vec<CloudPatchRecord> = self
             .http
-            .get(&url)
+            .get(url)
             .header("apikey", &self.config.supabase_anon_key)
             .bearer_auth(&session.access_token)
             .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Ok(load_local_db().cloud_patches);
-        }
-        Ok(resp
+            .await?
+            .error_for_status()?
             .json()
-            .await
-            .unwrap_or_else(|_| load_local_db().cloud_patches))
+            .await?;
+        patches.retain(|patch| patch.author_id == session.user_id);
+        Ok(patches)
     }
 
     pub async fn create_cloud_patch(
@@ -533,14 +555,13 @@ impl CloudClient {
         session: &AuthSession,
         patch: &CloudPatchRecord,
     ) -> anyhow::Result<()> {
-        let mut db = load_local_db();
-        db.cloud_patches.insert(0, patch.clone());
-        save_local_db(&db)?;
-
-        if session.is_offline_local || !self.config.is_backend_configured() {
-            return Ok(());
+        ensure!(patch.author_id == session.user_id, "Patch owner mismatch");
+        if self.is_local(session)? {
+            return OfflineDb::update(&AppBackendConfig::data_dir(), |db| {
+                db.cloud_patches.insert(0, patch.clone());
+            });
         }
-        let url = format!("{}/rest/v1/cloud_patches", self.config.supabase_url);
+        let url = format!("{}/rest/v1/private_cloud_patches", self.config.supabase_url);
         let resp = self
             .http
             .post(&url)
@@ -550,10 +571,11 @@ impl CloudClient {
             .json(patch)
             .send()
             .await?;
-        if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("Failed to publish cloud patch: {body}"));
-        }
+        ensure!(
+            resp.status().is_success(),
+            "Failed to save private patch ({})",
+            resp.status()
+        );
         Ok(())
     }
 }
@@ -1050,27 +1072,190 @@ fn parse_auth_response(val: Value) -> anyhow::Result<AuthSession> {
     })
 }
 
-fn local_db_path() -> PathBuf {
-    AppBackendConfig::data_dir().join("local_db.json")
-}
+impl OfflineDb {
+    fn load(dir: &Path) -> anyhow::Result<Self> {
+        // Legacy caches mixed offline data with copies of authenticated users' drafts.
+        // Import local rows only, leaving the original file intact for manual recovery.
+        for name in ["offline_db.json", "local_db.json"] {
+            match std::fs::read(dir.join(name)) {
+                Ok(bytes) => {
+                    let mut db: Self = serde_json::from_slice(&bytes)?;
+                    db.workspaces.retain(|ws| ws.user_id == OFFLINE_USER_ID);
+                    db.cloud_patches
+                        .retain(|patch| patch.author_id == OFFLINE_USER_ID);
+                    return Ok(db);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Self::default())
+    }
 
-fn load_local_db() -> LocalFallbackDb {
-    std::fs::read_to_string(local_db_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn save_local_db(db: &LocalFallbackDb) -> anyhow::Result<()> {
-    let dir = AppBackendConfig::data_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(local_db_path(), serde_json::to_string_pretty(db)?)?;
-    Ok(())
+    fn update(dir: &Path, change: impl FnOnce(&mut Self)) -> anyhow::Result<()> {
+        use std::fs::{self, OpenOptions};
+        use std::io::{BufWriter, Write as _};
+        fs::create_dir_all(dir)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("offline_db.lock"))?;
+        lock.lock()?;
+        let mut db = Self::load(dir)?;
+        change(&mut db);
+        let tmp = dir.join(format!(".offline_db-{}.tmp", rand::random::<u64>()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = BufWriter::new(options.open(&tmp)?);
+        let result = (|| {
+            serde_json::to_writer(&mut file, &db)?;
+            file.flush()?;
+            file.get_ref().sync_all()?;
+            drop(file);
+            fs::rename(&tmp, dir.join("offline_db.json"))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn patch(owner: &str) -> CloudPatchRecord {
+        CloudPatchRecord {
+            id: "id".into(),
+            share_code: "CODE".into(),
+            title: "WIP".into(),
+            description: String::new(),
+            repo_name: "repo".into(),
+            base_branch: "main".into(),
+            author_id: owner.into(),
+            author_email: "test@example.org".into(),
+            patch_content: format!("content for {owner}"),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn offline_mode_imports_only_local_rows_and_does_not_overwrite_corrupt_data() {
+        let dir = std::env::temp_dir().join(format!("hedgehog-db-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let legacy = OfflineDb {
+            workspaces: ["alice", OFFLINE_USER_ID]
+                .iter()
+                .map(|owner| WorkspaceRecord {
+                    id: owner.to_string(),
+                    user_id: owner.to_string(),
+                    name: owner.to_string(),
+                    description: String::new(),
+                    repo_paths: vec![],
+                    updated_at: 0,
+                })
+                .collect(),
+            cloud_patches: vec![patch("alice"), patch(OFFLINE_USER_ID)],
+        };
+        let original = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(dir.join("local_db.json"), &original).unwrap();
+        let db = OfflineDb::load(&dir).unwrap();
+        assert_eq!(db.cloud_patches.len(), 1);
+        assert_eq!(db.cloud_patches[0].author_id, OFFLINE_USER_ID);
+        assert_eq!(db.workspaces.len(), 1);
+        assert_eq!(db.workspaces[0].user_id, OFFLINE_USER_ID);
+
+        OfflineDb::update(&dir, |db| db.workspaces.clear()).unwrap();
+        OfflineDb::update(&dir, |_| {}).unwrap();
+        assert!(OfflineDb::load(&dir).unwrap().workspaces.is_empty());
+        let path = dir.join("offline_db.json");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("alice"));
+        assert_eq!(std::fs::read(dir.join("local_db.json")).unwrap(), original);
+        std::fs::write(&path, "{").unwrap();
+        assert!(OfflineDb::update(&dir, |_| {}).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloud_sync_requires_owner_and_a_migrated_backend() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = CloudClient {
+            config: AppBackendConfig {
+                supabase_url: format!("http://{}", listener.local_addr().unwrap()),
+                supabase_anon_key: "test".into(),
+                allow_offline_local: true,
+            },
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let session = AuthSession {
+            user_id: "alice".into(),
+            access_token: "test".into(),
+            provider: "github".into(),
+            is_offline_local: false,
+            ..AuthSession::offline_local()
+        };
+        let responder = tokio::spawn(async move {
+            let body = serde_json::to_string(&[patch("alice"), patch("bob")]).unwrap();
+            for (status, body, method) in [("200 OK", body.as_str(), "GET"), ("404 Not Found", "", "POST")] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut reader = BufReader::new(&mut socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).await.unwrap();
+                assert!(request.starts_with(&format!("{method} /rest/v1/private_cloud_patches")));
+                if method == "GET" {
+                    assert!(request.contains("author_id=eq.alice"));
+                }
+                let mut content_len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; content_len]).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        assert!(client.create_cloud_patch(&session, &patch("bob")).await.is_err());
+        let records = client.list_cloud_patches(&session).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].author_id, "alice");
+        assert!(
+            client
+                .create_cloud_patch(&session, &patch("alice"))
+                .await
+                .is_err()
+        );
+        responder.await.unwrap();
+        client.config.supabase_url.clear();
+        assert!(client.list_workspaces(&session).await.is_err());
+        assert!(client.list_cloud_patches(&session).await.is_err());
+        assert!(
+            client
+                .create_cloud_patch(&session, &patch("alice"))
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn rebinds_oauth_loopback_port_cleanly_after_cancel() {

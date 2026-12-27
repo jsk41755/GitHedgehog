@@ -802,6 +802,9 @@ impl GitHedgehogApp {
 
             if let Some((session, ws, patches, gh_repos)) = restored {
                 let _ = this.update(cx, |app, cx| {
+                    if app.auth_attempt_id != 0 {
+                        return;
+                    }
                     if let Some(s) = session {
                         let gh_tok = s.github_provider_token.clone();
                         let gh_user = if s.github_username.is_empty() {
@@ -826,9 +829,7 @@ impl GitHedgehogApp {
                         && app.auth_session.as_ref().is_some_and(|cur| !cur.is_offline_local)
                     {
                         // Persisted token expired and could not be refreshed; prompt sign-in.
-                        app.auth_session = None;
-                        app.github_token = None;
-                        app.github_username = None;
+                        app.clear_account();
                         app.modal = ModalKind::LoginGate;
                     }
                     cx.notify();
@@ -1110,6 +1111,7 @@ impl GitHedgehogApp {
         let Some(token) = self.github_token.clone() else {
             return;
         };
+        let attempt_id = self.auth_attempt_id;
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
@@ -1117,6 +1119,9 @@ impl GitHedgehogApp {
                 .await;
             if let Ok(Ok(repos)) = res {
                 let _ = this.update(cx, |app, cx| {
+                    if app.auth_attempt_id != attempt_id {
+                        return;
+                    }
                     app.github_repos = repos;
                     cx.notify();
                 });
@@ -2771,6 +2776,7 @@ impl GitHedgehogApp {
                             } else {
                                 Some(uname.clone())
                             };
+                            app.clear_account();
                             app.github_token = gh_tok.clone();
                             app.github_username = gh_user.clone();
                             for r in &mut app.open_repos {
@@ -2784,9 +2790,7 @@ impl GitHedgehogApp {
                             app.refresh_repo_github_prs(cx);
                             app.notify_toast(
                                 ToastKind::Success,
-                                format!(
-                                    "Signed in with GitHub (@{uname}) — Private Repos & Cloud Sync active!"
-                                ),
+                                format!("Signed in with GitHub (@{uname})"),
                                 cx,
                             );
                             true
@@ -2814,6 +2818,20 @@ impl GitHedgehogApp {
         .detach();
     }
 
+    fn clear_account(&mut self) {
+        self.workspaces.clear();
+        self.cloud_patches.clear();
+        self.auth_session = None;
+        self.github_token = None;
+        self.github_username = None;
+        self.github_repos.clear();
+        self.launchpad_items.clear();
+        for r in &mut self.open_repos {
+            r.engine.set_github_token(None, None);
+            r.repo_prs.clear();
+        }
+    }
+
     pub fn enter_offline_local_mode(&mut self, cx: &mut Context<Self>) {
         self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
         self.is_busy = false;
@@ -2823,6 +2841,8 @@ impl GitHedgehogApp {
             CloudClient::cancel_active_oauth().await;
         });
 
+        self.clear_account();
+        let attempt_id = self.auth_attempt_id;
         let session = AuthSession::offline_local();
         let cfg = self.backend_config.clone();
         let s_clone = session.clone();
@@ -2842,6 +2862,9 @@ impl GitHedgehogApp {
                 .ok();
             if let Some((ws, patches)) = loaded {
                 let _ = this.update(cx, |app, cx| {
+                    if app.auth_attempt_id != attempt_id {
+                        return;
+                    }
                     app.workspaces = ws;
                     app.cloud_patches = patches;
                     app.notify_toast(ToastKind::Info, "Local offline mode active", cx);
@@ -2862,15 +2885,7 @@ impl GitHedgehogApp {
         });
 
         CloudClient::new(self.backend_config.clone()).sign_out();
-        self.auth_session = None;
-        self.github_token = None;
-        self.github_username = None;
-        self.github_repos.clear();
-        self.launchpad_items.clear();
-        for r in &mut self.open_repos {
-            r.engine.set_github_token(None, None);
-            r.repo_prs.clear();
-        }
+        self.clear_account();
         self.modal = ModalKind::LoginGate;
         self.notify_toast(
             ToastKind::Info,
@@ -2888,6 +2903,7 @@ impl GitHedgehogApp {
             return;
         };
 
+        let attempt_id = self.auth_attempt_id;
         let rt = Arc::clone(&self.runtime);
         let full = format!("{owner}/{repo_name}");
         cx.spawn(async move |this, cx| {
@@ -2909,6 +2925,9 @@ impl GitHedgehogApp {
 
             if let Some((prs, issues)) = fetched {
                 let _ = this.update(cx, |app, cx| {
+                    if app.auth_attempt_id != attempt_id {
+                        return;
+                    }
                     let mut items = Vec::new();
                     let mut repo_prs = Vec::new();
                     for pr in prs {
@@ -2949,7 +2968,10 @@ impl GitHedgehogApp {
                             updated_at: iss.updated_at,
                         });
                     }
-                    if let Some(r) = app.active_repo_mut() {
+                    if let Some(r) = app.active_repo_mut()
+                        && r.github_owner_repo()
+                            .is_some_and(|(owner, name)| format!("{owner}/{name}") == full)
+                    {
                         r.repo_prs = repo_prs;
                     }
                     app.launchpad_items = items;
@@ -3037,19 +3059,39 @@ impl GitHedgehogApp {
             repo_paths,
             updated_at: chrono::Utc::now().timestamp(),
         };
-        self.workspaces.insert(0, ws.clone());
         self.modal = ModalKind::None;
-
+        let attempt_id = self.auth_attempt_id;
+        let local = session.is_offline_local;
         let cfg = self.backend_config.clone();
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { CloudClient::new(cfg).save_workspace(&session, &ws).await })
+                .spawn(async move {
+                    CloudClient::new(cfg).save_workspace(&session, &ws).await?;
+                    anyhow::Ok(ws)
+                })
                 .await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(Ok(())) => app.notify_toast(ToastKind::Success, format!("Workspace '{name}' saved"), cx),
-                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cloud sync error: {e}"), cx),
-                Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+            let _ = this.update(cx, |app, cx| {
+                if app.auth_attempt_id != attempt_id {
+                    return;
+                }
+                match res {
+                    Ok(Ok(saved)) => {
+                        app.workspaces.insert(0, saved);
+                        let msg = if local {
+                            app.language
+                                .t("Workspace saved locally", "이 기기에 워크스페이스를 저장했습니다")
+                        } else {
+                            app.language.t(
+                                "Workspace saved to your account",
+                                "계정에 워크스페이스를 저장했습니다",
+                            )
+                        };
+                        app.notify_toast(ToastKind::Success, msg, cx);
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cloud sync error: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                }
             });
         })
         .detach();
@@ -3123,7 +3165,7 @@ impl GitHedgehogApp {
 
         let record = CloudPatchRecord {
             id,
-            share_code: share_code.clone(),
+            share_code,
             title: if title.trim().is_empty() {
                 "WIP Cloud Patch".into()
             } else {
@@ -3138,30 +3180,57 @@ impl GitHedgehogApp {
             created_at: chrono::Utc::now().timestamp(),
         };
 
-        self.cloud_patches.insert(0, record.clone());
         self.modal = ModalKind::None;
-
+        let attempt_id = self.auth_attempt_id;
+        let local = session.is_offline_local;
         let cfg = self.backend_config.clone();
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { CloudClient::new(cfg).create_cloud_patch(&session, &record).await })
+                .spawn(async move {
+                    CloudClient::new(cfg)
+                        .create_cloud_patch(&session, &record)
+                        .await?;
+                    anyhow::Ok(record)
+                })
                 .await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(Ok(())) => app.notify_toast(
-                    ToastKind::Success,
-                    format!("Cloud Patch published! Code: {share_code}"),
-                    cx,
-                ),
-                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cloud sync error: {e}"), cx),
-                Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+            let _ = this.update(cx, |app, cx| {
+                if app.auth_attempt_id != attempt_id {
+                    return;
+                }
+                match res {
+                    Ok(Ok(saved)) => {
+                        app.cloud_patches.insert(0, saved);
+                        let msg = if local {
+                            app.language
+                                .t("Patch saved locally", "이 기기에 패치를 저장했습니다")
+                        } else {
+                            app.language.t(
+                                "Private patch saved to your account",
+                                "계정에 비공개 패치를 저장했습니다",
+                            )
+                        };
+                        app.notify_toast(ToastKind::Success, msg, cx);
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cloud sync error: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                }
             });
         })
         .detach();
     }
 
     pub fn apply_cloud_patch(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(patch) = self.cloud_patches.get(idx).cloned() else {
+        let Some(patch) = self
+            .cloud_patches
+            .get(idx)
+            .filter(|p| {
+                self.auth_session
+                    .as_ref()
+                    .is_some_and(|s| p.author_id == s.user_id)
+            })
+            .cloned()
+        else {
             return;
         };
         let Some(repo) = self.active_repo_mut() else {

@@ -74,10 +74,18 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
         )
         .into_any_element(),
         ModalKind::CreateCloudPatch => render_two_input_modal(
-            "Publish Cloud Patch",
-            "Patch title (e.g. Fix auth callback)",
-            "Short description for teammates",
-            "Publish Cloud Patch",
+            if app.auth_session.as_ref().is_some_and(|s| s.is_offline_local) {
+                app.language.t("Save Patch on This Device", "이 기기에 패치 저장")
+            } else {
+                app.language
+                    .t("Save Private Patch to Account", "계정에 비공개 패치 저장")
+            },
+            app.language.t(
+                "Title for all tracked changes",
+                "추적 중인 파일의 전체 변경 사항 제목",
+            ),
+            app.language.t("Description", "설명"),
+            app.language.t("Save Patch", "패치 저장"),
             app,
             cx,
             |this, title, desc, cx| this.publish_cloud_patch(title, desc, cx),

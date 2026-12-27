@@ -2,8 +2,8 @@
 -- GitHedgehog PostgreSQL Schema & Row Level Security (RLS)
 -- Strictly enforces GitHub OAuth2 (`provider = 'github'`) for all DB access.
 -- Idempotent: safely upgrades from earlier schema versions.
--- Run this SQL in:
---   https://supabase.com/dashboard/project/dvfdlxyocseaulcttani/sql/new
+-- Run this in the SQL editor for your Supabase project (PostgreSQL 15+).
+-- On an existing GitHub-backed deployment, apply section 3 before updating clients.
 -- =============================================================================
 
 -- Helper function: strictly verify GitHub OAuth2 provider in JWT app_metadata
@@ -108,7 +108,9 @@ create policy "workspaces_github_owner_delete"
   to authenticated
   using (public.is_github_oauth_user() and (select auth.uid()) = user_id);
 
--- 3. Team Cloud Patches
+-- 3. Private Cloud Patches (standalone upgrade for existing GitHub-backed projects)
+begin;
+
 create table if not exists public.cloud_patches (
   id uuid primary key,
   share_code text not null unique,
@@ -143,7 +145,7 @@ drop policy if exists "cloud_patches_github_delete" on public.cloud_patches;
 create policy "cloud_patches_github_read"
   on public.cloud_patches for select
   to authenticated
-  using (public.is_github_oauth_user());
+  using (public.is_github_oauth_user() and (select auth.uid()) = author_id);
 
 create policy "cloud_patches_github_insert"
   on public.cloud_patches for insert
@@ -160,6 +162,21 @@ create policy "cloud_patches_github_delete"
   on public.cloud_patches for delete
   to authenticated
   using (public.is_github_oauth_user() and (select auth.uid()) = author_id);
+
+-- New clients only use this endpoint. Unmigrated servers must reject writes
+-- instead of accepting a private patch under the old shared read policy.
+create or replace view public.private_cloud_patches
+  with (security_invoker = true) as
+  select id, share_code, title, description, repo_name, base_branch,
+         author_id, author_email, patch_content, created_at
+  from public.cloud_patches
+  where author_id = (select auth.uid())
+  with local check option;
+
+revoke all on public.private_cloud_patches from public, anon, authenticated;
+grant select, insert on public.private_cloud_patches to authenticated;
+notify pgrst, 'reload schema';
+commit;
 
 -- Remove old Google helper function after old policies are dropped
 drop function if exists public.is_google_oauth_user();
