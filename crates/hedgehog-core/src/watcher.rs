@@ -42,8 +42,6 @@ impl RepoWatcher {
                     || s.contains(".git\\objects")
                     || s.contains(".git/logs")
                     || s.contains(".git\\logs")
-                    || s.ends_with(".git/index")
-                    || s.ends_with(".git\\index")
                     || s.ends_with(".git/FETCH_HEAD")
                     || s.ends_with(".git\\FETCH_HEAD")
                     || s.ends_with(".git/ORIG_HEAD")
@@ -79,13 +77,5 @@ impl RepoWatcher {
             *last = Instant::now();
         }
         self.dirty.swap(false, Ordering::AcqRel)
-    }
-
-    /// Clears pending FS notifications triggered by our own internal Git commands/refreshes.
-    pub fn clear(&self) {
-        self.dirty.store(false, Ordering::Release);
-        if let Ok(mut last) = self.last_fired.lock() {
-            *last = Instant::now();
-        }
     }
 }

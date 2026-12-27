@@ -38,6 +38,22 @@ mod integration_tests {
     }
 
     #[test]
+    fn history_search_accepts_literal_text_author_and_commit_ids() {
+        let engine = file_test_repo();
+        engine
+            .run_git(&["commit", "--allow-empty", "-m", "[fix] one"])
+            .unwrap();
+        let first = engine.run_git(&["rev-parse", "HEAD"]).unwrap();
+        engine.run_git(&["commit", "--allow-empty", "-m", "two"]).unwrap();
+        let search = |q| engine.load_commit_graph(500, 0, Some(q)).unwrap();
+        assert_eq!(search("[fix")[0].oid, first.trim());
+        assert_eq!(search("author:hedgehog ci").len(), 2);
+        assert_eq!(search(&first[..9])[0].oid, first.trim());
+        assert_eq!(engine.load_commit_graph(1, 1, None).unwrap()[0].oid, first.trim());
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
     fn push_uses_selected_remote_and_preserves_tracking() {
         let engine = file_test_repo();
         engine

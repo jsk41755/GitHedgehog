@@ -376,11 +376,25 @@ impl GitEngine {
             &skip_str,
             format_arg,
         ];
-        let grep_flag;
-        if let Some(q) = search_query.filter(|s| !s.trim().is_empty()) {
-            grep_flag = format!("--grep={}", q.trim());
-            args.push("--regexp-ignore-case");
-            args.push(&grep_flag);
+        let filter;
+        let revision;
+        if let Some(q) = search_query.map(str::trim).filter(|s| !s.is_empty()) {
+            if (7..=64).contains(&q.len())
+                && q.bytes().all(|c| c.is_ascii_hexdigit())
+                && let Ok(oid) =
+                    self.run_git(&["rev-parse", "--verify", "--quiet", &format!("{q}^{{commit}}")])
+            {
+                revision = oid.trim().to_string();
+                args.retain(|a| *a != "--all");
+                args.extend(["--no-walk", &revision, "--"]);
+            } else {
+                filter = if let Some(name) = q.strip_prefix("author:") {
+                    format!("--author={}", name.trim())
+                } else {
+                    format!("--grep={q}")
+                };
+                args.extend(["--fixed-strings", "--regexp-ignore-case", &filter]);
+            }
         }
 
         let raw = match self.run_git(&args) {
@@ -457,7 +471,8 @@ impl GitEngine {
     }
 
     fn status_with_untracked(&self, untracked: &str) -> Result<WorkingTreeStatus> {
-        let bytes = self.file_command(&["status", "--porcelain=v1", "-z", untracked])?;
+        let bytes =
+            self.file_command(&["--no-optional-locks", "status", "--porcelain=v1", "-z", untracked])?;
         let out = std::str::from_utf8(&bytes)
             .map_err(|_| HedgehogError::Parse("Git status contains a non-UTF-8 path".into()))?;
         let mut status = WorkingTreeStatus::default();

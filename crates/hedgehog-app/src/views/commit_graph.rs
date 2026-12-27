@@ -89,7 +89,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                         .bg(p.bg_elevated)
                                         .text_xs()
                                         .text_color(p.text_muted)
-                                        .child(format!("{commits_len} commits")),
+                                        .child(if repo.loading_history {app.language.t("Searching...", "검색 중...").to_string()} else {format!("{commits_len} commits")}),
                                 )
                                 .when(repo.summary.state != hedgehog_core::RepoState::Clean, |el| {
                                     el.child(

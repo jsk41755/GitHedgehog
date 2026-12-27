@@ -175,6 +175,10 @@ pub struct OpenRepoTab {
     pub remotes: Vec<RemoteInfo>,
     pub commits: Vec<CommitNode>,
     pub commit_limit: usize,
+    pub history_query: String,
+    pub loading_history: bool,
+    history_request: uuid::Uuid,
+    refresh_request: uuid::Uuid,
     pub status: WorkingTreeStatus,
     pub stashes: Vec<StashEntry>,
     pub submodules: Vec<SubmoduleInfo>,
@@ -346,6 +350,10 @@ impl OpenRepoTab {
             remotes: data.remotes,
             commits: data.commits,
             commit_limit: COMMIT_PAGE_SIZE,
+            history_query: String::new(),
+            loading_history: false,
+            history_request: uuid::Uuid::nil(),
+            refresh_request: uuid::Uuid::nil(),
             status: data.status,
             stashes: data.stashes,
             submodules: data.submodules,
@@ -459,9 +467,7 @@ impl OpenRepoTab {
         if let Some(rm) = snap.remotes {
             self.remotes = rm;
         }
-        if let Some(c) = snap.commits {
-            self.commits = c;
-        }
+
         if let Some(st) = snap.status {
             self.status = st;
         }
@@ -480,20 +486,15 @@ impl OpenRepoTab {
         if let Some(hk) = snap.hooks {
             self.hooks = hk;
         }
-        if let Some(idx) = snap.selected_idx {
-            self.selected_commit_idx = Some(idx);
-        } else if self.commits.is_empty() {
-            self.selected_commit_idx = None;
-        }
-        if let Some(diffs) = snap.active_commit_diffs {
-            self.active_commit_diffs = diffs;
+        if let Some(c) = snap.commits {
+            self.commits = c;
+            self.diff_request = uuid::Uuid::new_v4();
+            self.selected_commit_idx = snap.selected_idx;
+            self.active_commit_diffs = snap.active_commit_diffs.unwrap_or_default();
             if self.selected_commit_file_idx >= self.active_commit_diffs.len() {
                 self.selected_commit_file_idx = 0;
             }
-        }
-        self.is_loading_diff = false;
-        if let Some(ref w) = self.watcher {
-            w.clear();
+            self.is_loading_diff = false;
         }
     }
 
@@ -563,6 +564,7 @@ pub struct GitHedgehogApp {
 
     // Shared GPUI Kit Input / Textarea states (NO credential input fields!)
     pub search_input: Entity<InputState>,
+    pub displayed_search: String,
     pub commit_summary_input: Entity<InputState>,
     pub commit_body_input: Entity<TextareaState>,
     pub terminal_input: Entity<InputState>,
@@ -605,7 +607,7 @@ impl GitHedgehogApp {
         };
 
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search commits, SHA, author..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Message, SHA or author:name"));
         let commit_summary_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Commit message summary..."));
         let commit_body_input = cx.new(|cx| {
@@ -647,9 +649,14 @@ impl GitHedgehogApp {
         subscriptions.push(cx.subscribe_in(
             &search_input,
             window,
-            |this, _state, event: &InputEvent, _window, cx| {
+            |this, state, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Change) {
-                    this.refresh_active_repo(cx);
+                    let query = state.read(cx).value().to_string();
+                    if matches!(event, InputEvent::Change) && query == this.displayed_search {
+                        return;
+                    }
+                    this.displayed_search.clone_from(&query);
+                    this.request_history(query, false, matches!(event, InputEvent::Change), cx);
                 }
             },
         ));
@@ -927,6 +934,7 @@ impl GitHedgehogApp {
             anim_epoch: std::time::Instant::now(),
             auth_attempt_id: 0,
             search_input,
+            displayed_search: String::new(),
             commit_summary_input,
             commit_body_input,
             terminal_input,
@@ -1078,9 +1086,13 @@ impl GitHedgehogApp {
                         .iter_mut()
                         .find(|r| r.engine.repo_path == repo_path)
                 {
-                    repo.commit_limit = expanded_limit;
-                    repo.commits = commits;
                     if let Some(idx) = found {
+                        repo.history_query.clear();
+                        repo.loading_history = false;
+                        repo.history_request = uuid::Uuid::new_v4();
+                        repo.diff_request = uuid::Uuid::new_v4();
+                        repo.commit_limit = expanded_limit;
+                        repo.commits = commits;
                         repo.selected_commit_idx = Some(idx);
                         repo.selected_commit_file_idx = 0;
                         repo.active_commit_diffs = diffs;
@@ -1553,16 +1565,20 @@ impl GitHedgehogApp {
         show_overlay: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(repo) = self.open_repos.get(self.active_repo_idx) else {
+        let Some(repo) = self.active_repo_mut() else {
             return;
         };
+        let request = uuid::Uuid::new_v4();
+        repo.refresh_request = request;
+        repo.history_request = request;
+        repo.loading_history = false;
+        let diff_request = repo.diff_request;
         let engine = repo.engine.clone();
         let commit_limit = repo.commit_limit;
         let current_oid = focus_oid
             .clone()
             .or_else(|| repo.selected_commit().map(|c| c.oid.clone()));
-        let q = self.search_input.read(cx).value().to_string();
-        let search_query = if q.trim().is_empty() { None } else { Some(q) };
+        let search_query = Some(repo.history_query.clone());
 
         self.is_refreshing = true;
         if show_status_spinner {
@@ -1601,7 +1617,7 @@ impl GitHedgehogApp {
                         app.loading_repo_label = None;
                     }
                 }
-                if let Some(snap) = snap {
+                if let Some(mut snap) = snap {
                     let scroll_to = if focus_oid.is_some() {
                         snap.selected_idx
                     } else {
@@ -1610,8 +1626,12 @@ impl GitHedgehogApp {
                     if let Some(repo) = app
                         .open_repos
                         .iter_mut()
-                        .find(|r| r.engine.repo_path == snap.repo_path)
+                        .find(|r| r.engine.repo_path == snap.repo_path && r.refresh_request == request)
                     {
+                        if repo.history_request != request || repo.diff_request != diff_request {
+                            // A newer selection owns the detail pane.
+                            snap.commits = None;
+                        }
                         repo.apply_refresh_snapshot(snap);
                         if let Some(idx) = scroll_to {
                             repo.scroll_handle
@@ -1626,10 +1646,82 @@ impl GitHedgehogApp {
     }
 
     pub fn load_more_commits(&mut self, cx: &mut Context<Self>) {
-        if let Some(repo) = self.open_repos.get_mut(self.active_repo_idx) {
-            repo.commit_limit += COMMIT_PAGE_SIZE;
+        if let Some(repo) = self.active_repo().filter(|r| !r.loading_history) {
+            self.request_history(repo.history_query.clone(), true, false, cx);
         }
-        self.refresh_active_repo_inner(true, None, true, cx);
+    }
+
+    // Search and pagination must not run status, submodule, LFS or config queries.
+    fn request_history(&mut self, query: String, append: bool, debounce: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
+        let request = uuid::Uuid::new_v4();
+        repo.history_request = request;
+        repo.history_query.clone_from(&query);
+        repo.loading_history = true;
+        let engine = repo.engine.clone();
+        let skip = if append { repo.commits.len() } else { 0 };
+        let mut previous = if append { repo.commits.clone() } else { Vec::new() };
+        let rt = Arc::clone(&self.runtime);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                if !this
+                    .update(cx, |app, _| {
+                        app.open_repos.iter().any(|r| r.history_request == request)
+                    })
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+            }
+            let result = rt
+                .spawn_blocking(move || {
+                    let page = engine.load_commit_graph(COMMIT_PAGE_SIZE, skip, Some(&query))?;
+                    if append {
+                        let known: std::collections::HashSet<_> =
+                            previous.iter().map(|c| c.oid.clone()).collect();
+                        previous.extend(page.into_iter().filter(|c| !known.contains(&c.oid)));
+                        hedgehog_core::graph::compute_commit_graph_layout(&mut previous);
+                        return anyhow::Ok((previous, Vec::new()));
+                    }
+                    let diffs = page
+                        .first()
+                        .map(|c| engine.commit_diff(&c.oid))
+                        .transpose()?
+                        .unwrap_or_default();
+                    Ok((page, diffs))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(repo) = app.open_repos.iter_mut().find(|r| r.history_request == request) else {
+                    return;
+                };
+                repo.loading_history = false;
+                match result {
+                    Ok(Ok((commits, diffs))) => {
+                        repo.commit_limit = skip + COMMIT_PAGE_SIZE;
+                        repo.commits = commits;
+                        if !append {
+                            repo.diff_request = uuid::Uuid::new_v4();
+                            repo.active_commit_diffs = diffs;
+                            repo.is_loading_diff = false;
+                            repo.selected_commit_idx = (!repo.commits.is_empty()).then_some(0);
+                            repo.selected_commit_file_idx = 0;
+                            if repo.selected_commit_idx.is_some() {
+                                repo.scroll_handle.scroll_to_item_strict(0, ScrollStrategy::Top);
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("History: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("History: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // --- Staging, Diff, Blame, Built-in File Editor ---

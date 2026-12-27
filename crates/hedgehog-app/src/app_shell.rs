@@ -21,6 +21,14 @@ use hedgehog_core::{PullMode, ResetMode};
 
 impl Render for GitHedgehogApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(repo) = self.active_repo()
+            && self.displayed_search != repo.history_query
+        {
+            self.displayed_search = repo.history_query.clone();
+            self.search_input.update(cx, |input, cx| {
+                input.set_value(self.displayed_search.clone(), window, cx)
+            });
+        }
         let p = self.palette;
 
         let accent_blue = p.accent_blue;
