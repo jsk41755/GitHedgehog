@@ -8,9 +8,10 @@
 /// Returns `true` if the current process was launched via a `githedgehog://` deep link
 /// and successfully handed focus off to an already-running GitHedgehog window.
 pub fn handle_deeplink_handoff() -> bool {
-    let has_deeplink = std::env::args()
-        .skip(1)
-        .any(|arg| arg.starts_with("githedgehog://"));
+    let has_deeplink = std::env::args().skip(1).any(|arg| {
+        arg.get(..14)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("githedgehog://"))
+    });
     if !has_deeplink {
         return false;
     }
@@ -18,9 +19,10 @@ pub fn handle_deeplink_handoff() -> bool {
 }
 
 /// Registers the `githedgehog://` custom URL scheme for the current user (Windows HKCU).
+/// Skipped in debug builds so local dev runs do not hijack an installed binary's handler.
 /// On macOS (`Info.plist`) and Linux (`.desktop`), scheme registration is handled by app packaging.
 pub fn register_url_scheme() {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
     windows_impl::register_hkcu_scheme();
 }
 
@@ -44,12 +46,16 @@ mod windows_impl {
     use std::ptr::{null, null_mut};
 
     type Hwnd = *mut core::ffi::c_void;
+    #[cfg(not(debug_assertions))]
     type Hkey = *mut core::ffi::c_void;
     type Dword = u32;
     type Bool = i32;
 
+    #[cfg(not(debug_assertions))]
     const HKEY_CURRENT_USER: Hkey = 0x8000_0001usize as Hkey;
+    #[cfg(not(debug_assertions))]
     const KEY_WRITE: Dword = 0x0002_0006;
+    #[cfg(not(debug_assertions))]
     const REG_SZ: Dword = 1;
     const SW_RESTORE: i32 = 9;
     const SW_SHOW: i32 = 5;
@@ -85,6 +91,7 @@ mod windows_impl {
         fn GetCurrentThreadId() -> Dword;
     }
 
+    #[cfg(not(debug_assertions))]
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn RegCreateKeyExW(
@@ -113,6 +120,7 @@ mod windows_impl {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
+    #[cfg(not(debug_assertions))]
     fn set_reg_sz(subkey: &str, value_name: Option<&str>, data: &str) {
         let subkey_w = to_wide(subkey);
         let mut hkey: Hkey = null_mut();
@@ -142,6 +150,7 @@ mod windows_impl {
         }
     }
 
+    #[cfg(not(debug_assertions))]
     pub fn register_hkcu_scheme() {
         let Ok(exe) = std::env::current_exe() else {
             return;
@@ -161,10 +170,49 @@ mod windows_impl {
         );
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(dw_desired_access: Dword, b_inherit_handle: Bool, dw_process_id: Dword) -> Hwnd;
+        fn QueryFullProcessImageNameW(
+            h_process: Hwnd,
+            dw_flags: Dword,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut Dword,
+        ) -> Bool;
+        fn CloseHandle(h_object: Hwnd) -> Bool;
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: Dword = 0x1000;
+
+    fn is_hedgehog_window(hwnd: Hwnd) -> bool {
+        let mut pid: Dword = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == 0 {
+            return false;
+        }
+        let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc_handle.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as Dword;
+        let ok = unsafe { QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len) };
+        unsafe {
+            CloseHandle(proc_handle);
+        }
+        if ok == 0 || len == 0 {
+            return false;
+        }
+        let exe_path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        exe_path.ends_with("\\git-hedgehog.exe") || exe_path.ends_with("/git-hedgehog.exe")
+    }
+
     pub fn focus_window() -> bool {
         let title_w = to_wide("GitHedgehog");
         let hwnd = unsafe { FindWindowW(null(), title_w.as_ptr()) };
-        if hwnd.is_null() {
+        if hwnd.is_null() || !is_hedgehog_window(hwnd) {
             return false;
         }
 
@@ -184,12 +232,11 @@ mod windows_impl {
             let cur_tid = GetCurrentThreadId();
             let target_tid = GetWindowThreadProcessId(hwnd, null_mut());
 
-            if fg_tid != 0 && fg_tid != cur_tid {
-                AttachThreadInput(cur_tid, fg_tid, 1);
-            }
-            if target_tid != 0 && target_tid != cur_tid {
-                AttachThreadInput(cur_tid, target_tid, 1);
-            }
+            let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
 
             // Momentarily toggle topmost so Windows reliably surfaces the window above the browser
             SetWindowPos(
@@ -213,10 +260,10 @@ mod windows_impl {
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
 
-            if target_tid != 0 && target_tid != cur_tid {
+            if attached_target {
                 AttachThreadInput(cur_tid, target_tid, 0);
             }
-            if fg_tid != 0 && fg_tid != cur_tid {
+            if attached_fg {
                 AttachThreadInput(cur_tid, fg_tid, 0);
             }
         }

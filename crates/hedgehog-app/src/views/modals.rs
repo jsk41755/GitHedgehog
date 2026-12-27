@@ -136,6 +136,29 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                     l.t("Hard reset to this commit?", "이 커밋으로 하드 리셋할까요?"), oid,
                     l.t("Staged and unstaged changes will be lost. This cannot be undone.",
                         "스테이징한 변경과 작업 중인 변경이 사라집니다. 실행 취소할 수 없습니다.")),
+                DestructiveAction::MixedReset {oid, ..} => (
+                    l.t("Mixed reset to this commit?", "이 커밋으로 Mixed 리셋할까요?"), oid,
+                    l.t("All currently staged hunks will be unstaged. Working directory files remain untouched.",
+                        "현재 스테이징된 모든 변경 구간이 언스테이징됩니다. 작업 디렉터리 파일 내용은 유지됩니다.")),
+                DestructiveAction::DeleteTag {name} => (
+                    l.t("Delete this tag?", "이 태그를 삭제할까요?"), name,
+                    l.t("This permanently deletes the local tag (including tag annotations) and cannot be undone.",
+                        "로컬 태그와 주석 메시지가 영구적으로 삭제되며 실행 취소할 수 없습니다.")),
+                DestructiveAction::DropStash {index, message} => (
+                    l.t("Drop this stash?", "이 스태시를 삭제할까요?"),
+                    format!("stash@{{{index}}}: {message}"),
+                    l.t("Stashed changes will be permanently discarded and cannot be undone.",
+                        "스태시에 보관된 변경 사항이 영구 삭제되며 실행 취소할 수 없습니다.")),
+                DestructiveAction::RemoveWorktree {path, force: false} => (
+                    l.t("Remove this worktree?", "이 작업 트리를 삭제할까요?"),
+                    path.display().to_string(),
+                    l.t("Safely removes the worktree only if it has no uncommitted or untracked changes.",
+                        "커밋되지 않은 변경 사항이나 추적되지 않는 파일이 없을 때만 안전하게 삭제합니다.")),
+                DestructiveAction::RemoveWorktree {path, force: true} => (
+                    l.t("Force remove dirty worktree?", "변경 사항이 있는 작업 트리를 강제 삭제할까요?"),
+                    path.display().to_string(),
+                    l.t("WARNING: This worktree contains uncommitted or untracked files. Force removing (--force) will permanently delete them and cannot be undone.",
+                        "경고: 이 작업 트리에 커밋되지 않은 변경 또는 추적되지 않는 파일이 있습니다. 강제 삭제(--force) 시 모든 파일이 영구 삭제되며 복구할 수 없습니다.")),
             };
             v_flex()
                 .w(px(510.))
@@ -429,7 +452,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
 fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
-    let is_signing_in = app.is_busy;
+    let is_signing_in = app.is_signing_in;
     let error_msg = app.toast.as_ref().and_then(|t| {
         if t.kind == crate::state::ToastKind::Error {
             Some(t.text.clone())
@@ -576,7 +599,7 @@ fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> 
                             l.t("Continue with GitHub", "GitHub로 계속하기")
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.is_busy {
+                            if !this.is_signing_in {
                                 this.sign_in_with_github(cx);
                             }
                         })),

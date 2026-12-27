@@ -44,6 +44,9 @@ impl Render for GitHedgehogApp {
                 style.border_2().border_color(accent_blue).bg(drop_tint)
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                if this.show_startup_splash || this.is_signing_in || this.modal == ModalKind::LoginGate {
+                    return;
+                }
                 this.handle_dropped_paths(paths.paths(), cx);
             }))
             // 1. Pure Non-Interactive Window TitleBar (Window Drag + OS Min/Max/Close ONLY!)
@@ -87,6 +90,8 @@ impl Render for GitHedgehogApp {
                     .children(self.render_loading_overlay())
                     // 8. Modal Layer
                     .children(render_modal_overlay(self, cx))
+                    // 9. Blocking GitHub OAuth Sign-In Overlay (prevents interactions during callback/exchange)
+                    .children(self.render_auth_loading_overlay(cx))
             })
     }
 }
@@ -417,7 +422,13 @@ impl GitHedgehogApp {
         let can_undo = active_repo.is_some_and(|r| r.undo.can_undo());
         let can_redo = active_repo.is_some_and(|r| r.undo.can_redo());
         let gitflow_init = active_repo.is_some_and(|r| r.summary.gitflow_initialized);
-        let remote_url = active_repo.and_then(|r| r.remotes.first().map(|rem| rem.fetch_url.clone()));
+        let remote_url = active_repo.and_then(|r| {
+            r.remotes
+                .iter()
+                .find(|rem| rem.name == "origin")
+                .or_else(|| r.remotes.first())
+                .and_then(|rem| safe_remote_web_url(&rem.fetch_url))
+        });
 
         h_flex()
             .h(px(56.))
@@ -617,12 +628,8 @@ impl GitHedgehogApp {
                         p.accent_blue,
                         p,
                         cx.listener(move |_, _, _, _| {
-                            if let Some(ref url) = remote_url {
-                                let web = url
-                                    .replace("git@github.com:", "https://github.com/")
-                                    .trim_end_matches(".git")
-                                    .to_string();
-                                let _ = open::that(&web);
+                            if let Some(ref web) = remote_url {
+                                let _ = open::that(web);
                             }
                         }),
                     ))
@@ -783,6 +790,93 @@ impl GitHedgehogApp {
                             "Loading repository graph, branches, and working tree...",
                             "커밋 그래프, 브랜치 및 파일 상태를 불러오는 중입니다...",
                         ))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_auth_loading_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_signing_in {
+            return None;
+        }
+        let p = self.palette;
+        let l = self.language;
+        let track_col: Hsla = if p.is_dark {
+            rgba(0xFFFFFF18).into()
+        } else {
+            rgba(0x1D6FE822).into()
+        };
+
+        Some(
+            div()
+                .id("auth-loading-overlay")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0A1222A6))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    v_flex()
+                        .w(px(380.))
+                        .px_6()
+                        .py_5()
+                        .gap_3()
+                        .items_center()
+                        .rounded_xl()
+                        .bg(p.bg_panel)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow_lg()
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(img(HEDGEHOG_LOGO_PNG).size(px(40.)).rounded(px(10.)))
+                                .child(render_arc_spinner(
+                                    28.0,
+                                    3.0,
+                                    p.accent_blue,
+                                    track_col,
+                                    self.anim_epoch,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .text_center()
+                                .child(l.t(
+                                    "Completing GitHub Sign-In...",
+                                    "GitHub 계정 연결 중...",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .text_center()
+                                .child(l.t(
+                                    "Finish authentication in your browser. GitHedgehog will sync your account and unlock automatically.",
+                                    "브라우저에서 로그인을 완료하면 계정과 저장소 정보를 동기화한 뒤 자동으로 활성화됩니다.",
+                                )),
+                        )
+                        .child(
+                            div().pt_1().child(
+                                Button::new("auth-overlay-cancel")
+                                    .secondary()
+                                    .xsmall()
+                                    .label(l.t("Cancel Sign-In", "로그인 취소"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_github_sign_in(cx);
+                                    })),
+                            ),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -1356,4 +1450,47 @@ fn render_splash_progress_bar(
     .w(px(bar_w))
     .h(px(4.))
     .flex_shrink_0()
+}
+
+/// Converts a Git remote fetch URL into a validated `https://` or `http://` web URL
+/// with any embedded credentials stripped, rejecting local paths or arbitrary OS URI schemes.
+fn safe_remote_web_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let normalized = if let Some((left, path)) = trimmed.split_once(':')
+        && !left.contains("://")
+        && let Some((_, host)) = left.split_once('@')
+        && !host.is_empty()
+        && !path.is_empty()
+    {
+        format!("https://{host}/{}", path.trim_start_matches('/'))
+    } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let after_user = rest.split_once('@').map(|(_, r)| r).unwrap_or(rest);
+        format!("https://{after_user}")
+    } else {
+        trimmed.to_string()
+    };
+
+    let (scheme, after_scheme) = if let Some(rest) = normalized.strip_prefix("https://") {
+        ("https://", rest)
+    } else {
+        ("http://", normalized.strip_prefix("http://")?)
+    };
+    let (authority, path_and_more) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    // Strip any embedded `user:pass@` from authority
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    if host_port.is_empty() || !host_port.contains('.') {
+        return None;
+    }
+    let path_only = path_and_more.split(['?', '#']).next().unwrap_or("");
+    let clean_path = path_only
+        .trim_end_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or(path_only.trim_end_matches('/'));
+    Some(format!("{scheme}{host_port}{clean_path}"))
 }

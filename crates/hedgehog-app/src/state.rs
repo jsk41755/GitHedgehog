@@ -69,6 +69,22 @@ pub enum DestructiveAction {
         prev_oid: String,
         branch: Option<String>,
     },
+    MixedReset {
+        oid: String,
+        prev_oid: String,
+        branch: Option<String>,
+    },
+    DeleteTag {
+        name: String,
+    },
+    DropStash {
+        index: usize,
+        message: String,
+    },
+    RemoveWorktree {
+        path: PathBuf,
+        force: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -584,6 +600,7 @@ pub struct GitHedgehogApp {
     pub commit_context_menu: Option<CommitContextMenu>,
     pub toast: Option<ToastMessage>,
     pub is_busy: bool,
+    pub is_signing_in: bool,
     pub busy_label: String,
     pub loading_repo_label: Option<String>,
     pub is_refreshing: bool,
@@ -923,6 +940,7 @@ impl GitHedgehogApp {
             commit_context_menu: None,
             toast: None,
             is_busy: false,
+            is_signing_in: false,
             busy_label: String::new(),
             loading_repo_label: None,
             is_refreshing: false,
@@ -1997,6 +2015,16 @@ impl GitHedgehogApp {
                 prev_oid,
                 branch,
             } => self.run_reset(&oid, ResetMode::Hard, prev_oid, branch, cx),
+            DestructiveAction::MixedReset {
+                oid,
+                prev_oid,
+                branch,
+            } => self.run_reset(&oid, ResetMode::Mixed, prev_oid, branch, cx),
+            DestructiveAction::DeleteTag { name } => self.delete_tag(&name, cx),
+            DestructiveAction::DropStash { index, .. } => self.stash_action(index, "drop", cx),
+            DestructiveAction::RemoveWorktree { path, force } => {
+                self.run_remove_worktree(root, path, force, cx)
+            }
             DestructiveAction::Discard { path, untracked } => self.run_discard(&path, untracked, cx),
             DestructiveAction::Hunk { path, index, request } => {
                 if request == repo.file_request
@@ -2508,17 +2536,24 @@ impl GitHedgehogApp {
             return;
         };
         let branch = repo.summary.head_branch.clone();
-        if mode == ResetMode::Hard {
-            self.ask_confirmation(
+        match mode {
+            ResetMode::Hard => self.ask_confirmation(
                 DestructiveAction::HardReset {
                     oid: oid.into(),
                     prev_oid,
                     branch,
                 },
                 cx,
-            );
-        } else {
-            self.run_reset(oid, mode, prev_oid, branch, cx);
+            ),
+            ResetMode::Mixed => self.ask_confirmation(
+                DestructiveAction::MixedReset {
+                    oid: oid.into(),
+                    prev_oid,
+                    branch,
+                },
+                cx,
+            ),
+            ResetMode::Soft => self.run_reset(oid, mode, prev_oid, branch, cx),
         }
     }
 
@@ -3140,16 +3175,92 @@ impl GitHedgehogApp {
         .detach();
     }
 
-    pub fn remove_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.remove_worktree(&path, true) {
-                Ok(_) => {
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Info, "Removed worktree", cx);
+    pub fn confirm_delete_tag(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.ask_confirmation(
+            DestructiveAction::DeleteTag {
+                name: name.to_string(),
+            },
+            cx,
+        );
+    }
+
+    pub fn confirm_stash_drop(&mut self, index: usize, message: &str, cx: &mut Context<Self>) {
+        self.ask_confirmation(
+            DestructiveAction::DropStash {
+                index,
+                message: message.to_string(),
+            },
+            cx,
+        );
+    }
+
+    pub fn confirm_remove_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.ask_confirmation(DestructiveAction::RemoveWorktree { path, force: false }, cx);
+    }
+
+    fn run_remove_worktree(&mut self, root: PathBuf, path: PathBuf, force: bool, cx: &mut Context<Self>) {
+        let Some(engine) = self
+            .open_repos
+            .iter()
+            .find(|r| r.engine.repo_path == root)
+            .map(|r| r.engine.clone())
+        else {
+            return;
+        };
+        let label = self
+            .language
+            .t("Removing worktree...", "작업 트리를 삭제하는 중...")
+            .to_string();
+        self.is_busy = true;
+        self.busy_label = label;
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let path_for_git = path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.remove_worktree(&path_for_git, force))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_active_repo(cx);
+                        app.notify_toast(
+                            ToastKind::Info,
+                            app.language.t("Removed worktree", "작업 트리를 삭제했습니다"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        let lower = msg.to_ascii_lowercase();
+                        // If safe removal failed due to dirty/untracked files, prompt an explicit 2nd confirmation for `--force`.
+                        if !force
+                            && (lower.contains("modified or untracked")
+                                || lower.contains("contains modified")
+                                || lower.contains("use --force"))
+                        {
+                            app.modal = ModalKind::Confirm {
+                                root: root.clone(),
+                                action: DestructiveAction::RemoveWorktree {
+                                    path: path.clone(),
+                                    force: true,
+                                },
+                            };
+                            cx.notify();
+                        } else {
+                            app.notify_toast(ToastKind::Error, format!("Remove worktree failed: {msg}"), cx);
+                        }
+                    }
+                    Err(e) => {
+                        app.notify_toast(ToastKind::Error, format!("Remove worktree task error: {e}"), cx);
+                    }
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Remove worktree failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn submodule_update(&mut self, cx: &mut Context<Self>) {
@@ -3219,11 +3330,31 @@ impl GitHedgehogApp {
 
     // --- Unified GitHub OAuth Sign-In (App Auth + Cloud Sync + Private Repos) ---
 
+    pub fn cancel_github_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
+        self.is_signing_in = false;
+        self.is_busy = false;
+        self.busy_label.clear();
+        let rt_cancel = Arc::clone(&self.runtime);
+        rt_cancel.spawn(async {
+            CloudClient::cancel_active_oauth().await;
+        });
+        self.notify_toast(
+            ToastKind::Info,
+            self.language
+                .t("GitHub sign-in cancelled", "GitHub 로그인이 취소되었습니다"),
+            cx,
+        );
+    }
+
     pub fn sign_in_with_github(&mut self, cx: &mut Context<Self>) {
+        if self.is_signing_in {
+            return;
+        }
         self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
         let attempt_id = self.auth_attempt_id;
         let cfg = self.backend_config.clone();
-        self.is_busy = true;
+        self.is_signing_in = true;
         self.toast = None;
         self.busy_label = self
             .language
@@ -3268,7 +3399,7 @@ impl GitHedgehogApp {
                     if app.auth_attempt_id != attempt_id {
                         return false;
                     }
-                    app.is_busy = false;
+                    app.is_signing_in = false;
                     app.busy_label.clear();
                     match res {
                         Ok(Ok((session, ws, patches, repos))) => {
@@ -3337,8 +3468,7 @@ impl GitHedgehogApp {
 
     pub fn enter_offline_local_mode(&mut self, cx: &mut Context<Self>) {
         self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
-        self.is_busy = false;
-        self.busy_label.clear();
+        self.is_signing_in = false;
         let rt_cancel = Arc::clone(&self.runtime);
         rt_cancel.spawn(async {
             CloudClient::cancel_active_oauth().await;
@@ -3357,6 +3487,8 @@ impl GitHedgehogApp {
             let loaded = rt
                 .spawn(async move {
                     let cloud = CloudClient::new(cfg);
+                    // Clear any leftover authenticated tokens from keyring when entering offline mode
+                    let _ = cloud.persist_session(&s_clone);
                     let ws = cloud.list_workspaces(&s_clone).await.unwrap_or_default();
                     let patches = cloud.list_cloud_patches(&s_clone).await.unwrap_or_default();
                     (ws, patches)
@@ -3380,14 +3512,20 @@ impl GitHedgehogApp {
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
-        self.is_busy = false;
-        self.busy_label.clear();
-        let rt_cancel = Arc::clone(&self.runtime);
-        rt_cancel.spawn(async {
-            CloudClient::cancel_active_oauth().await;
+        self.is_signing_in = false;
+        let token_to_revoke = self
+            .auth_session
+            .as_ref()
+            .filter(|s| !s.is_offline_local)
+            .map(|s| s.access_token.clone());
+        let cfg = self.backend_config.clone();
+        let rt_out = Arc::clone(&self.runtime);
+        rt_out.spawn(async move {
+            CloudClient::new(cfg)
+                .sign_out_with_revoke(token_to_revoke.as_deref())
+                .await;
         });
 
-        CloudClient::new(self.backend_config.clone()).sign_out();
         self.clear_account();
         self.modal = ModalKind::LoginGate;
         self.notify_toast(

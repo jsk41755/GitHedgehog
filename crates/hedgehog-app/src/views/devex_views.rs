@@ -1,7 +1,7 @@
 use crate::state::{GitHedgehogApp, ModalKind};
 use crate::theme::format_relative_time;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hedgehog_auth::ProviderKind;
@@ -254,12 +254,13 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
         .child(
             h_flex()
                 .gap_1p5()
+                .flex_wrap()
                 .child(provider_pill("lp-all", l.t("All", "전체"), filter.is_none(), None, cx))
                 .child(provider_pill("lp-gh", "GitHub", filter == Some(ProviderKind::GitHub), Some(ProviderKind::GitHub), cx))
-                .child(provider_pill("lp-gl", "GitLab", filter == Some(ProviderKind::GitLab), Some(ProviderKind::GitLab), cx))
-                .child(provider_pill("lp-bb", "Bitbucket", filter == Some(ProviderKind::Bitbucket), Some(ProviderKind::Bitbucket), cx))
-                .child(provider_pill("lp-jr", "Jira", filter == Some(ProviderKind::Jira), Some(ProviderKind::Jira), cx))
-                .child(provider_pill("lp-tr", "Trello", filter == Some(ProviderKind::Trello), Some(ProviderKind::Trello), cx)),
+                .child(coming_soon_provider_pill("lp-gl", "GitLab", l, p))
+                .child(coming_soon_provider_pill("lp-bb", "Bitbucket", l, p))
+                .child(coming_soon_provider_pill("lp-jr", "Jira", l, p))
+                .child(coming_soon_provider_pill("lp-tr", "Trello", l, p)),
         )
         .when(items.is_empty(), |el| {
             el.child(
@@ -389,6 +390,22 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                 )
         })),
         )
+}
+
+fn coming_soon_provider_pill(
+    id: &'static str,
+    name: &'static str,
+    l: crate::i18n::AppLanguage,
+    p: crate::theme::HedgehogPalette,
+) -> impl IntoElement {
+    let tip = format!("{} ({})", name, l.t("Coming soon", "지원 예정"));
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .disabled(true)
+        .tooltip(tip)
+        .label(format!("{} · {}", name, l.t("Soon", "지원 예정")))
+        .text_color(p.text_muted)
 }
 
 fn provider_pill(
@@ -843,9 +860,104 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         .text_xs()
                         .text_color(p.text_muted)
                         .child(format!(
-                            "Runtime: Pure Rust + GPUI 0.3 GPU Renderer ({}) · Native Git Binary · Virtualized Commit Graph · OS Keyring · Apache-2.0",
-                            std::env::consts::OS
+                            "Runtime: Pure Rust + GPUI 0.3 GPU Renderer ({} / {}) · Native Git Binary · OS Keyring",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
                         )),
+                ),
+        )
+        // Card 4: App Version & About Information
+        .child(
+            v_flex()
+                .p_4()
+                .rounded_lg()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.text_primary)
+                                                .child(l.t("About GitHedgehog", "앱 정보")),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(p.bg_elevated)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.accent_blue)
+                                                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(format!(
+                                            "{}: v{} · {} ({}) · Apache-2.0",
+                                            l.t("Version", "버전"),
+                                            env!("CARGO_PKG_VERSION"),
+                                            std::env::consts::OS,
+                                            std::env::consts::ARCH
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("set-copy-version")
+                                        .secondary()
+                                        .xsmall()
+                                        .label(l.t("Copy Version", "버전 복사"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let info = format!(
+                                                "GitHedgehog v{} ({}/{})",
+                                                env!("CARGO_PKG_VERSION"),
+                                                std::env::consts::OS,
+                                                std::env::consts::ARCH
+                                            );
+                                            cx.write_to_clipboard(ClipboardItem::new_string(info));
+                                            this.notify_toast(
+                                                crate::state::ToastKind::Info,
+                                                this.language.t(
+                                                    "Copied version info to clipboard",
+                                                    "버전 정보를 클립보드에 복사했습니다",
+                                                ),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("set-open-releases")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(l.t("Releases ↗", "릴리즈 페이지 ↗"))
+                                        .on_click(|_, _, _| {
+                                            let _ = open::that(
+                                                "https://github.com/jsk41755/GitHedgehog/releases",
+                                            );
+                                        }),
+                                ),
+                        ),
                 ),
         ),
         )

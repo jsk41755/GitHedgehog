@@ -369,7 +369,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     .tooltip(l.t("Delete tag", "태그 삭제"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.delete_tag(&tdel, cx);
+                                        this.confirm_delete_tag(&tdel, cx);
                                     })),
                             )
                     }))
@@ -588,6 +588,8 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 .when(sec.stashes, |el| {
                     el.children(stashes.into_iter().map(|st| {
                         let idx = st.index;
+                        let stash_msg = st.message.clone();
+                        let stash_msg_drop = st.message.clone();
                         h_flex()
                             .id(("st-stash", idx))
                             .h(px(26.))
@@ -604,16 +606,32 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     .truncate()
                                     .text_xs()
                                     .text_color(p.text_secondary)
-                                    .child(st.message),
+                                    .child(stash_msg),
                             )
                             .child(
                                 h_flex()
                                     .gap_0p5()
                                     .child(
+                                        Button::new(("st-sapply", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(l.t("Apply", "적용"))
+                                            .tooltip(
+                                                l.t("Apply stash (keep in list)", "스태시 적용 (목록 유지)"),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.stash_action(idx, "apply", cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new(("st-spop", idx))
                                             .ghost()
                                             .xsmall()
                                             .label("Pop")
+                                            .tooltip(l.t(
+                                                "Pop stash (apply and remove)",
+                                                "스태시 Pop (적용 후 제거)",
+                                            ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.stash_action(idx, "pop", cx);
                                             })),
@@ -623,8 +641,9 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             .ghost()
                                             .xsmall()
                                             .label("×")
+                                            .tooltip(l.t("Drop stash", "스태시 삭제"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.stash_action(idx, "drop", cx);
+                                                this.confirm_stash_drop(idx, &stash_msg_drop, cx);
                                             })),
                                     ),
                             )
@@ -703,8 +722,9 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                                 .ghost()
                                                 .xsmall()
                                                 .label("×")
+                                                .tooltip(l.t("Remove worktree", "작업 트리 삭제"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.remove_worktree(wt_path.clone(), cx);
+                                                    this.confirm_remove_worktree(wt_path.clone(), cx);
                                                 })),
                                         )
                                     }),

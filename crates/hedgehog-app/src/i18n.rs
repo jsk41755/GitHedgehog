@@ -112,12 +112,28 @@ impl AppLanguage {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let loc = std::env::var("LC_ALL")
-                .or_else(|_| std::env::var("LC_MESSAGES"))
-                .or_else(|_| std::env::var("LANG"))
+            let env_loc = ["LC_ALL", "LC_MESSAGES", "LANG"]
+                .iter()
+                .filter_map(|k| std::env::var(k).ok())
+                .find(|v| !v.trim().is_empty())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if loc.starts_with("ko") { Self::Ko } else { Self::En }
+            if env_loc.starts_with("ko") {
+                return Self::Ko;
+            }
+            #[cfg(target_os = "macos")]
+            if env_loc.is_empty() {
+                if let Ok(out) = std::process::Command::new("defaults")
+                    .args(["read", "-g", "AppleLocale"])
+                    .output()
+                {
+                    let mac_loc = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+                    if mac_loc.starts_with("ko") {
+                        return Self::Ko;
+                    }
+                }
+            }
+            Self::En
         }
     }
 }
@@ -135,15 +151,31 @@ fn load_prefs_from(path: &Path) -> UserPreferences {
 }
 
 fn save_prefs_to(path: &Path, prefs: &UserPreferences) {
-    if let Some(parent) = path.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
+    use std::io::Write as _;
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(parent) {
         tracing::warn!("Failed to create preferences dir {}: {e}", parent.display());
         return;
     }
-    if let Ok(json) = serde_json::to_string_pretty(prefs)
-        && let Err(e) = std::fs::write(path, json)
-    {
+    let Ok(json) = serde_json::to_string_pretty(prefs) else {
+        return;
+    };
+    let tmp = parent.join(format!(".preferences.tmp.{}", uuid::Uuid::new_v4()));
+    let res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
         tracing::warn!("Failed to save preferences {}: {e}", path.display());
     }
 }
