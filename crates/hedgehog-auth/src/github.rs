@@ -77,9 +77,113 @@ impl GitHubClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .user_agent("GitHedgehog/0.1 (Rust GPUI Desktop)")
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { http }
+    }
+
+    async fn format_github_error(label: &str, resp: reqwest::Response) -> anyhow::Error {
+        let status = resp.status();
+        let remaining = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let sso_header = resp
+            .headers()
+            .get("x-github-sso")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = resp.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| body.trim().chars().take(200).collect());
+
+        if let Some(sso) = sso_header {
+            return anyhow!("{label} ({status}): SAML SSO authorization required ({sso})");
+        }
+        if status.as_u16() == 429 || remaining.as_deref() == Some("0") {
+            let wait = retry_after
+                .map(|r| format!("; retry after {r}s"))
+                .unwrap_or_default();
+            return anyhow!("{label} ({status}): GitHub API rate limit exceeded{wait}");
+        }
+        if detail.is_empty() {
+            anyhow!("{label} failed ({status})")
+        } else {
+            anyhow!("{label} failed ({status}): {detail}")
+        }
+    }
+
+    async fn fetch_paginated<T: serde::de::DeserializeOwned>(
+        &self,
+        label: &str,
+        token: &str,
+        first_url: url::Url,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<T>> {
+        let mut all = Vec::new();
+        let mut next_url = Some(first_url);
+        for _ in 0..max_pages {
+            let Some(url) = next_url.take() else {
+                break;
+            };
+            let resp = self
+                .http
+                .get(url)
+                .bearer_auth(token)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Err(Self::format_github_error(label, resp).await);
+            }
+            next_url = parse_next_link(
+                resp.headers()
+                    .get(reqwest::header::LINK)
+                    .and_then(|v| v.to_str().ok()),
+            );
+            let mut page: Vec<T> = resp.json().await?;
+            if page.is_empty() {
+                break;
+            }
+            all.append(&mut page);
+        }
+        Ok(all)
+    }
+
+    fn repo_api_url(
+        owner: &str,
+        repo: &str,
+        segments: &[&str],
+        query: &[(&str, &str)],
+    ) -> anyhow::Result<url::Url> {
+        let mut url = url::Url::parse("https://api.github.com")?;
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| anyhow!("Invalid GitHub API base URL"))?;
+            path.push("repos").push(owner).push(repo);
+            for seg in segments {
+                path.push(seg);
+            }
+        }
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in query {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok(url)
     }
 
     pub async fn get_authenticated_user(&self, token: &str) -> anyhow::Result<GitHubUser> {
@@ -91,24 +195,18 @@ impl GitHubClient {
             .send()
             .await?;
         if !resp.status().is_success() {
-            return Err(anyhow!("GitHub /user failed: {}", resp.status()));
+            return Err(Self::format_github_error("GitHub /user", resp).await);
         }
         Ok(resp.json().await?)
     }
 
-    /// Lists all accessible repositories including **private** repositories.
+    /// Lists accessible repositories including **private** repositories across up to 5 pages (500 repos).
     pub async fn list_repositories(&self, token: &str) -> anyhow::Result<Vec<GitHubRepo>> {
-        let resp = self
-            .http
-            .get("https://api.github.com/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&sort=updated&per_page=100")
-            .bearer_auth(token)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("GitHub list_repositories failed: {}", resp.status()));
-        }
-        Ok(resp.json().await?)
+        let url = url::Url::parse(
+            "https://api.github.com/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&sort=updated&per_page=100",
+        )?;
+        self.fetch_paginated("GitHub list_repositories", token, url, 5)
+            .await
     }
 
     pub async fn list_pull_requests(
@@ -117,18 +215,9 @@ impl GitHubClient {
         owner: &str,
         repo: &str,
     ) -> anyhow::Result<Vec<GitHubPullRequest>> {
-        let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls?state=open&per_page=50");
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("GitHub list_pull_requests failed: {}", resp.status()));
-        }
-        Ok(resp.json().await?)
+        let url = Self::repo_api_url(owner, repo, &["pulls"], &[("state", "open"), ("per_page", "50")])?;
+        self.fetch_paginated("GitHub list_pull_requests", token, url, 4)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -142,10 +231,10 @@ impl GitHubClient {
         head: &str,
         base: &str,
     ) -> anyhow::Result<GitHubPullRequest> {
-        let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls");
+        let url = Self::repo_api_url(owner, repo, &["pulls"], &[])?;
         let resp = self
             .http
-            .post(&url)
+            .post(url)
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .json(&json!({
@@ -157,8 +246,7 @@ impl GitHubClient {
             .send()
             .await?;
         if !resp.status().is_success() {
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("Failed to create PR: {txt}"));
+            return Err(Self::format_github_error("Failed to create PR", resp).await);
         }
         Ok(resp.json().await?)
     }
@@ -171,61 +259,87 @@ impl GitHubClient {
         pr_number: u64,
         merge_method: &str,
     ) -> anyhow::Result<()> {
-        let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/merge");
+        let pr_str = pr_number.to_string();
+        let url = Self::repo_api_url(owner, repo, &["pulls", &pr_str, "merge"], &[])?;
         let resp = self
             .http
-            .put(&url)
+            .put(url)
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .json(&json!({ "merge_method": merge_method }))
             .send()
             .await?;
         if !resp.status().is_success() {
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("Failed to merge PR #{pr_number}: {txt}"));
+            return Err(Self::format_github_error(&format!("Failed to merge PR #{pr_number}"), resp).await);
         }
         Ok(())
     }
 
+    /// Lists open issues (excluding PRs) with pagination so PR-heavy repos still return real issues.
     pub async fn list_issues(
         &self,
         token: &str,
         owner: &str,
         repo: &str,
     ) -> anyhow::Result<Vec<GitHubIssue>> {
-        let url = format!("https://api.github.com/repos/{owner}/{repo}/issues?state=open&per_page=50");
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("GitHub list_issues failed: {}", resp.status()));
-        }
-        let all: Vec<GitHubIssue> = resp.json().await?;
+        let url = Self::repo_api_url(
+            owner,
+            repo,
+            &["issues"],
+            &[("state", "open"), ("per_page", "100")],
+        )?;
+        let all: Vec<GitHubIssue> = self.fetch_paginated("GitHub list_issues", token, url, 5).await?;
         Ok(all.into_iter().filter(|i| i.pull_request.is_none()).collect())
     }
 }
 
+fn parse_next_link(link_header: Option<&str>) -> Option<url::Url> {
+    let header = link_header?;
+    for part in header.split(',') {
+        let mut pieces = part.split(';');
+        let url_part = pieces.next()?.trim();
+        let is_next = pieces.any(|p| p.trim().eq_ignore_ascii_case("rel=\"next\""));
+        if is_next {
+            let inner = url_part.strip_prefix('<')?.strip_suffix('>')?;
+            let parsed = url::Url::parse(inner).ok()?;
+            if parsed
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("api.github.com"))
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
 /// Extracts `(owner, repo)` from HTTPS or SSH GitHub remote URLs.
 pub fn parse_github_owner_repo(remote_url: &str) -> Option<(String, String)> {
-    let trimmed = remote_url.trim().trim_end_matches(".git");
-    if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
-        let (o, r) = rest.split_once('/')?;
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    if let Some((prefix, rest)) = stripped.split_once(':')
+        && prefix.eq_ignore_ascii_case("git@github.com")
+    {
+        let mut parts = rest.trim_start_matches('/').split('/');
+        let o = parts.next()?.trim();
+        let r = parts.next()?.trim();
+        if parts.next().is_some() || o.is_empty() || r.is_empty() {
+            return None;
+        }
         return Some((o.to_string(), r.to_string()));
     }
-    if let Ok(url) = url::Url::parse(trimmed)
+    if let Ok(url) = url::Url::parse(stripped)
         && url
             .host_str()
             .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
     {
-        let mut segs = url.path_segments()?;
-        let o = segs.next()?.to_string();
-        let r = segs.next()?.to_string();
-        if !o.is_empty() && !r.is_empty() {
-            return Some((o, r));
+        let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+        if segs.len() == 2 {
+            let o = segs[0];
+            let r = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
+            if !o.is_empty() && !r.is_empty() {
+                return Some((o.to_string(), r.to_string()));
+            }
         }
     }
     None

@@ -28,15 +28,16 @@ create table if not exists public.profiles (
   last_login_at bigint not null
 );
 
--- Idempotent upgrade if table already existed with Google check constraint
+-- Idempotent upgrade if table already existed with legacy provider constraint
 alter table public.profiles add column if not exists github_username text not null default '';
 alter table public.profiles drop constraint if exists profiles_auth_provider_check;
 alter table public.profiles alter column auth_provider set default 'github';
-alter table public.profiles add constraint profiles_auth_provider_check check (auth_provider = 'github');
+alter table public.profiles add constraint profiles_auth_provider_check check (auth_provider = 'github') not valid;
 
 alter table public.profiles enable row level security;
 revoke all on table public.profiles from anon;
-grant select, insert, update, delete on table public.profiles to authenticated;
+revoke delete on table public.profiles from authenticated;
+grant select, insert, update on table public.profiles to authenticated;
 
 drop policy if exists "profiles_google_self_select" on public.profiles;
 drop policy if exists "profiles_google_self_insert" on public.profiles;
@@ -113,7 +114,7 @@ begin;
 
 create table if not exists public.cloud_patches (
   id uuid primary key,
-  share_code text not null unique,
+  share_code text not null,
   title text not null,
   description text not null default '',
   repo_name text not null,
@@ -123,6 +124,11 @@ create table if not exists public.cloud_patches (
   patch_content text not null,
   created_at bigint not null
 );
+
+-- Scope share_code uniqueness per author so private patches never collide or leak across users
+alter table public.cloud_patches drop constraint if exists cloud_patches_share_code_key;
+create unique index if not exists idx_cloud_patches_author_share_code
+  on public.cloud_patches (author_id, share_code);
 
 create index if not exists idx_cloud_patches_created
   on public.cloud_patches (created_at desc);
@@ -174,7 +180,7 @@ create or replace view public.private_cloud_patches
   with local check option;
 
 revoke all on public.private_cloud_patches from public, anon, authenticated;
-grant select, insert on public.private_cloud_patches to authenticated;
+grant select, insert, delete on public.private_cloud_patches to authenticated;
 notify pgrst, 'reload schema';
 commit;
 
