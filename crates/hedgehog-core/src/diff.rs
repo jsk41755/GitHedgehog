@@ -9,7 +9,8 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
     let mut old_ln: usize = 0;
     let mut new_ln: usize = 0;
 
-    for line in raw.lines() {
+    // Unlike str::lines(), keep CR bytes in CRLF file contents for git apply.
+    for line in raw.split_terminator('\n') {
         if line.starts_with("diff --git ") {
             if let Some(mut f) = current_file.take() {
                 if let Some(h) = current_hunk.take() {
@@ -68,6 +69,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
                     old_line: None,
                     new_line: Some(new_ln),
                     content: rest.to_string(),
+                    no_newline: false,
                 });
                 new_ln += 1;
             } else if let Some(rest) = line.strip_prefix('-') {
@@ -77,6 +79,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
                     old_line: Some(old_ln),
                     new_line: None,
                     content: rest.to_string(),
+                    no_newline: false,
                 });
                 old_ln += 1;
             } else if let Some(rest) = line.strip_prefix(' ') {
@@ -85,19 +88,23 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
                     old_line: Some(old_ln),
                     new_line: Some(new_ln),
                     content: rest.to_string(),
+                    no_newline: false,
                 });
                 old_ln += 1;
                 new_ln += 1;
-            } else if line.starts_with('\\') {
-                // "\ No newline at end of file" — keep metadata cleanly
+            } else if line.starts_with("\\ ")
+                && let Some(last) = hunk.lines.last_mut()
+            {
+                // The message after the backslash is localized by Git.
+                last.no_newline = true;
             }
         } else {
             if let Some(p) = line.strip_prefix("+++ b/") {
-                file.path = p.to_string();
+                file.path = p.trim_end_matches('\t').to_string();
             } else if let Some(p) = line.strip_prefix("--- a/")
-                && p != file.path
+                && p.trim_end_matches('\t') != file.path
             {
-                file.old_path = Some(p.to_string());
+                file.old_path = Some(p.trim_end_matches('\t').to_string());
             }
             file.header_lines.push(line.to_string());
         }
@@ -147,6 +154,15 @@ fn parse_range(s: &str) -> (usize, usize) {
     }
 }
 
+fn append_patch_line(patch: &mut String, prefix: char, line: &DiffLine) {
+    patch.push(prefix);
+    patch.push_str(&line.content);
+    patch.push('\n');
+    if line.no_newline {
+        patch.push_str("\\ No newline at end of file\n");
+    }
+}
+
 /// Builds a valid unified diff patch containing ONLY the specified hunk,
 /// suitable for `git apply --cached` (staging) or `git apply -R` (unstaging/discarding).
 pub fn build_hunk_patch(file: &FileDiff, hunk_index: usize) -> Result<String> {
@@ -168,9 +184,7 @@ pub fn build_hunk_patch(file: &FileDiff, hunk_index: usize) -> Result<String> {
             DiffLineKind::Added => '+',
             DiffLineKind::Removed => '-',
         };
-        patch.push(prefix);
-        patch.push_str(&line.content);
-        patch.push('\n');
+        append_patch_line(&mut patch, prefix, line);
     }
     Ok(patch)
 }
@@ -196,7 +210,7 @@ pub fn build_line_patch(
         .get(hunk_index)
         .ok_or_else(|| HedgehogError::InvalidOperation(format!("Hunk {hunk_index} out of range")))?;
 
-    let mut out_lines: Vec<(char, &str)> = Vec::with_capacity(hunk.lines.len());
+    let mut out_lines = Vec::with_capacity(hunk.lines.len());
     let mut old_count = 0usize;
     let mut new_count = 0usize;
 
@@ -204,28 +218,28 @@ pub fn build_line_patch(
         let is_selected = selected_line_indices.contains(&idx);
         match line.kind {
             DiffLineKind::Context => {
-                out_lines.push((' ', &line.content));
+                out_lines.push((' ', line));
                 old_count += 1;
                 new_count += 1;
             }
             DiffLineKind::Added => {
                 if is_selected {
-                    out_lines.push(('+', &line.content));
+                    out_lines.push(('+', line));
                     new_count += 1;
                 } else if reverse {
                     // Keep as context when unstaging other lines
-                    out_lines.push((' ', &line.content));
+                    out_lines.push((' ', line));
                     old_count += 1;
                     new_count += 1;
                 }
             }
             DiffLineKind::Removed => {
                 if is_selected {
-                    out_lines.push(('-', &line.content));
+                    out_lines.push(('-', line));
                     old_count += 1;
                 } else if !reverse {
                     // Keep as context when staging other lines
-                    out_lines.push((' ', &line.content));
+                    out_lines.push((' ', line));
                     old_count += 1;
                     new_count += 1;
                 }
@@ -242,10 +256,8 @@ pub fn build_line_patch(
         "@@ -{},{} +{},{} @@\n",
         hunk.old_start, old_count, hunk.new_start, new_count
     ));
-    for (prefix, content) in out_lines {
-        patch.push(prefix);
-        patch.push_str(content);
-        patch.push('\n');
+    for (prefix, line) in out_lines {
+        append_patch_line(&mut patch, prefix, line);
     }
 
     Ok(patch)

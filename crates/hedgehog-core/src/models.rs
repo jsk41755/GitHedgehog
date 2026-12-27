@@ -168,6 +168,9 @@ pub struct DiffLine {
     pub old_line: Option<usize>,
     pub new_line: Option<usize>,
     pub content: String,
+    /// Git's missing-final-newline marker belongs to the preceding line.
+    #[serde(default)]
+    pub no_newline: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

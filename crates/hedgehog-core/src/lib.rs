@@ -20,6 +20,103 @@ pub use watcher::RepoWatcher;
 mod integration_tests {
     use super::*;
 
+    fn file_test_repo() -> GitEngine {
+        let dir = std::env::temp_dir().join(format!("hedgehog_files_{}", uuid::Uuid::new_v4()));
+        let engine = GitEngine::init_repo(dir, "main").unwrap();
+        for (key, value) in [
+            ("user.name", "Hedgehog CI"),
+            ("user.email", "ci@git-hedgehog.app"),
+            ("core.autocrlf", "false"),
+            ("core.quotePath", "true"),
+            ("commit.gpgSign", "false"),
+            ("status.renames", "true"),
+        ] {
+            engine.run_git(&["config", key, value]).unwrap();
+        }
+        engine
+    }
+
+    #[test]
+    fn file_operations_preserve_unicode_whitespace_and_renames() {
+        let engine = file_test_repo();
+        let root = &engine.repo_path;
+        let src = " 한글 파일.txt";
+        let dest = "바꾼 이름.txt";
+        std::fs::write(root.join(src), "contents\n").unwrap();
+        let status = engine.working_tree_status().unwrap();
+        assert_eq!(status.unstaged[0].path, src);
+        engine.stage_file(&status.unstaged[0].path).unwrap();
+        let diff = engine.file_diff(src, true, false).unwrap();
+        assert_eq!(diff.path, src);
+        engine.unstage_file(src).unwrap();
+        assert!(engine.working_tree_status().unwrap().staged.is_empty());
+        engine.stage_file(src).unwrap();
+        engine.commit("add", false, false).unwrap();
+        std::fs::rename(root.join(src), root.join(dest)).unwrap();
+        engine.stage_all().unwrap();
+        std::fs::write(root.join(dest), "modified\n").unwrap();
+        let status = engine.working_tree_status().unwrap();
+        assert_eq!(status.staged[0].path, dest);
+        assert_eq!(status.staged[0].old_path.as_deref(), Some(src));
+        assert_eq!(status.unstaged[0].path, dest);
+        assert_eq!(engine.file_diff(dest, false, false).unwrap().path, dest);
+        engine.unstage_file(dest).unwrap();
+        assert!(engine.working_tree_status().unwrap().staged.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_operations_round_trip_hunk_and_lines_without_final_newline() {
+        let engine = file_test_repo();
+        let name = "한글 파일.txt";
+        let path = engine.repo_path.join(name);
+        let before = "line 1\r\nbefore";
+        let after = "line 1\r\nafter";
+        std::fs::write(&path, before).unwrap();
+        engine.stage_file(name).unwrap();
+        engine.commit("base", false, false).unwrap();
+        std::fs::write(&path, after).unwrap();
+        let diff = engine.file_diff(name, false, false).unwrap();
+        let index_content = || engine.run_git(&["show", &format!(":{name}")]).unwrap();
+        engine.stage_hunk(&diff, 0).unwrap();
+        assert_eq!(index_content(), after);
+        let staged = engine.file_diff(name, true, false).unwrap();
+        engine.unstage_lines(&staged, 0, &[1, 2]).unwrap();
+        assert_eq!(index_content(), before);
+        engine.stage_lines(&diff, 0, &[1, 2]).unwrap();
+        assert_eq!(index_content(), after);
+        engine.unstage_hunk(&staged, 0).unwrap();
+        engine.discard_hunk(&diff, 0).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+        // The marker must survive even when its line is only context.
+        std::fs::write(engine.repo_path.join(name), "added\r\nline 1\r\nbefore").unwrap();
+        let diff = engine.file_diff(name, false, false).unwrap();
+        engine.stage_lines(&diff, 0, &[0]).unwrap();
+        assert_eq!(index_content(), "added\r\nline 1\r\nbefore");
+        let staged = engine.file_diff(name, true, false).unwrap();
+        engine.unstage_lines(&staged, 0, &[0]).unwrap();
+        assert_eq!(index_content(), before);
+        std::fs::remove_dir_all(&engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn file_operations_reject_binary_edits_unsafe_paths_and_stale_discard() {
+        let engine = file_test_repo();
+        let root = &engine.repo_path;
+        std::fs::create_dir(root.join("folder")).unwrap();
+        std::fs::write(root.join("folder/binary"), [0x00, 0xff]).unwrap();
+        assert!(engine.file_diff("folder/binary", false, true).unwrap().is_binary);
+        assert!(engine.write_working_file("folder/binary", "").is_err());
+        for path in ["folder", ".git/config", "folder/../.git/config"] {
+            assert!(engine.working_file_path(path).is_err());
+            assert!(engine.discard_file(path, true).is_err());
+        }
+        engine.stage_file("folder/binary").unwrap();
+        assert!(engine.discard_file("folder/binary", true).is_err());
+        assert_eq!(std::fs::read(root.join("folder/binary")).unwrap(), [0, 255]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn end_to_end_git_workflow_init_commit_branch_stash_gitflow_undo() {
         let dir = std::env::temp_dir().join(format!("git_hedgehog_test_{}", uuid::Uuid::new_v4()));

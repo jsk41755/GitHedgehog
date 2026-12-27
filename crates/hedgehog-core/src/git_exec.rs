@@ -41,7 +41,7 @@ impl GitEngine {
         let toplevel = engine
             .run_git(&["rev-parse", "--show-toplevel"])
             .map_err(|_| HedgehogError::NotARepository(raw.display().to_string()))?;
-        let root = PathBuf::from(toplevel.trim());
+        let root = PathBuf::from(toplevel.trim_end_matches(['\r', '\n']));
         Ok(Self {
             repo_path: root,
             ..engine
@@ -450,24 +450,42 @@ impl GitEngine {
         Ok(commits)
     }
 
-    /// Reads working tree status using `git status --porcelain=v1 -uall`.
+    /// File paths from status must never be reconstructed from lossy UTF-8
+    /// or interpreted as wildcard pathspecs by a subsequent Git command.
+    fn file_command(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let mut cmd = base_command(&self.git_binary);
+        cmd.current_dir(&self.repo_path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("--literal-pathspecs")
+            .args(args);
+        exec_checked_bytes(cmd, &format!("git {}", args.join(" ")))
+    }
+
+    /// NUL-separated paths are unquoted and preserve whitespace. Git emits
+    /// the destination first and the source in a second field for renames.
     pub fn working_tree_status(&self) -> Result<WorkingTreeStatus> {
-        let out = self.run_git(&["status", "--porcelain=v1", "-uall"])?;
+        self.status_with_untracked("-uall")
+    }
+
+    fn status_with_untracked(&self, untracked: &str) -> Result<WorkingTreeStatus> {
+        let bytes = self.file_command(&["status", "--porcelain=v1", "-z", untracked])?;
+        let out = std::str::from_utf8(&bytes)
+            .map_err(|_| HedgehogError::Parse("Git status contains a non-UTF-8 path".into()))?;
         let mut status = WorkingTreeStatus::default();
-
-        for line in out.lines() {
-            if line.len() < 4 {
-                continue;
-            }
-            let bytes = line.as_bytes();
-            let x = bytes[0] as char;
-            let y = bytes[1] as char;
-            let raw_path = line[3..].trim();
-
-            let (old_path, path) = if let Some((a, b)) = raw_path.split_once(" -> ") {
-                (Some(unquote_git_path(a)), unquote_git_path(b))
+        let mut fields = out.split_terminator('\0');
+        while let Some(line) = fields.next() {
+            let [x, y, b' ', ..] = line.as_bytes() else {
+                return Err(HedgehogError::Parse("Invalid Git status entry".into()));
+            };
+            let (x, y) = (*x as char, *y as char);
+            let path = line[3..].to_owned();
+            let old_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+                let source = fields
+                    .next()
+                    .ok_or_else(|| HedgehogError::Parse("Missing rename source".into()))?;
+                Some(source.to_owned())
             } else {
-                (None, unquote_git_path(raw_path))
+                None
             };
 
             // Conflict combinations: DD, AU, UD, UA, DU, AA, UU
@@ -519,7 +537,7 @@ impl GitEngine {
     // --- Staging & Diff ---
 
     pub fn stage_file(&self, path: &str) -> Result<()> {
-        self.run_git(&["add", "--", path])?;
+        self.file_command(&["add", "--", path])?;
         Ok(())
     }
 
@@ -529,30 +547,42 @@ impl GitEngine {
     }
 
     pub fn unstage_file(&self, path: &str) -> Result<()> {
-        // Works even on initial unborn branch
-        if self.run_git(&["reset", "HEAD", "--", path]).is_err() {
-            self.run_git(&["rm", "--cached", "--", path])?;
+        // Reset both sides of a rename. Copies leave the source intact.
+        let status = self.status_with_untracked("-uno")?;
+        let source = status
+            .staged
+            .iter()
+            .find(|f| f.path == path && f.kind == FileChangeKind::Renamed)
+            .and_then(|f| f.old_path.as_deref());
+        let mut args = vec!["reset", "--", path];
+        if let Some(source) = source {
+            args.push(source);
         }
+        self.file_command(&args)?;
         Ok(())
     }
 
     pub fn unstage_all(&self) -> Result<()> {
-        if self.run_git(&["reset", "HEAD"]).is_err() {
-            self.run_git(&["rm", "-r", "--cached", "."])?;
-        }
+        // Omitting HEAD works on unborn branches too.
+        self.file_command(&["reset", "--", "."])?;
         Ok(())
     }
 
     pub fn discard_file(&self, path: &str, is_untracked: bool) -> Result<()> {
+        let mut args = vec!["ls-files", "-z"];
         if is_untracked {
-            let full = self.repo_path.join(path);
-            if full.is_dir() {
-                std::fs::remove_dir_all(full)?;
-            } else if full.exists() {
-                std::fs::remove_file(full)?;
-            }
+            args.extend(["--others", "--exclude-standard"]);
+        }
+        args.extend(["--", path]);
+        if self.repo_path.join(path).is_dir() || self.file_command(&args)? != format!("{path}\0").as_bytes() {
+            return Err(HedgehogError::InvalidOperation(format!(
+                "File status changed or path is not a single file: {path}"
+            )));
+        }
+        if is_untracked {
+            std::fs::remove_file(self.working_file_path(path)?)?;
         } else {
-            self.run_git(&["checkout", "--", path])?;
+            self.file_command(&["checkout", "--", path])?;
         }
         Ok(())
     }
@@ -560,18 +590,23 @@ impl GitEngine {
     /// Returns the diff of a single working tree file (staged or unstaged).
     pub fn file_diff(&self, path: &str, staged: bool, is_untracked: bool) -> Result<FileDiff> {
         if is_untracked {
-            let full = self.repo_path.join(path);
-            let content = std::fs::read_to_string(&full).unwrap_or_default();
-            let lines: Vec<_> = content
-                .lines()
+            let bytes = std::fs::read(self.working_file_path(path)?)?;
+            let content = std::str::from_utf8(&bytes).ok().filter(|s| !s.contains('\0'));
+            let mut lines: Vec<_> = content
+                .unwrap_or_default()
+                .split_terminator('\n')
                 .enumerate()
                 .map(|(i, l)| crate::models::DiffLine {
                     kind: crate::models::DiffLineKind::Added,
                     old_line: None,
                     new_line: Some(i + 1),
                     content: l.to_string(),
+                    no_newline: false,
                 })
                 .collect();
+            if let Some(last) = lines.last_mut() {
+                last.no_newline = !bytes.ends_with(b"\n");
+            }
             let additions = lines.len();
             return Ok(FileDiff {
                 path: path.to_string(),
@@ -582,7 +617,7 @@ impl GitEngine {
                     "--- /dev/null".to_string(),
                     format!("+++ b/{path}"),
                 ],
-                is_binary: false,
+                is_binary: content.is_none(),
                 hunks: vec![crate::models::DiffHunk {
                     index: 0,
                     header: format!("@@ -0,0 +1,{additions} @@"),
@@ -597,22 +632,34 @@ impl GitEngine {
             });
         }
 
-        let raw = if staged {
-            self.run_git(&["diff", "--cached", "--no-color", "-U3", "--", path])?
-        } else {
-            self.run_git(&["diff", "--no-color", "-U3", "--", path])?
-        };
-
-        let mut parsed = parse_unified_diff(&raw);
-        Ok(parsed.pop().unwrap_or(FileDiff {
-            path: path.to_string(),
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3"];
+        if staged {
+            args.push("--cached");
+        }
+        args.extend(["--", path]);
+        let bytes = self.file_command(&args)?;
+        // A lossy conversion could stage replacement characters into an
+        // otherwise valid patch. Treat non-UTF-8 as binary instead.
+        let raw = std::str::from_utf8(&bytes).ok().filter(|s| !s.contains('\0'));
+        let mut parsed = raw.map(parse_unified_diff).unwrap_or_default();
+        if parsed.len() > 1 {
+            return Err(HedgehogError::InvalidOperation(format!(
+                "Expected one file: {path}"
+            )));
+        }
+        let mut diff = parsed.pop().unwrap_or(FileDiff {
+            path: String::new(),
             old_path: None,
             header_lines: Vec::new(),
-            is_binary: false,
+            is_binary: raw.is_none(),
             hunks: Vec::new(),
             additions: 0,
             deletions: 0,
-        }))
+        });
+        // The machine-readable status path is authoritative, even if Git
+        // quoted the patch header or appended a tab to a path with spaces.
+        diff.path = path.to_owned();
+        Ok(diff)
     }
 
     pub fn stage_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
@@ -647,7 +694,15 @@ impl GitEngine {
 
     /// Loads diff files for a specific commit (lazy-loaded only when selected).
     pub fn commit_diff(&self, oid: &str) -> Result<Vec<FileDiff>> {
-        let raw = self.run_git(&["show", "--format=", "--no-color", "-U3", oid])?;
+        let raw = self.run_git(&[
+            "-c",
+            "core.quotePath=false",
+            "show",
+            "--format=",
+            "--no-color",
+            "-U3",
+            oid,
+        ])?;
         Ok(parse_unified_diff(&raw))
     }
 
@@ -1009,12 +1064,40 @@ impl GitEngine {
         Ok(result)
     }
 
+    /// Accept only existing, regular files within this worktree. Never follow
+    /// a symlink (even an intermediate directory) into another location.
+    pub fn working_file_path(&self, rel_path: &str) -> Result<PathBuf> {
+        let mut path = self.repo_path.clone();
+        let invalid = || HedgehogError::InvalidOperation(format!("Unsafe worktree file: {rel_path}"));
+        for component in Path::new(rel_path).components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(invalid());
+            };
+            if name.eq_ignore_ascii_case(".git") {
+                return Err(invalid());
+            }
+            path.push(name);
+            if path.symlink_metadata()?.is_symlink() {
+                return Err(invalid());
+            }
+        }
+        if !path.is_file() || !path.canonicalize()?.starts_with(self.repo_path.canonicalize()?) {
+            return Err(invalid());
+        }
+        Ok(path)
+    }
+
     pub fn read_working_file(&self, rel_path: &str) -> Result<String> {
-        Ok(std::fs::read_to_string(self.repo_path.join(rel_path))?)
+        let content = std::fs::read_to_string(self.working_file_path(rel_path)?)?;
+        if content.contains('\0') {
+            return Err(HedgehogError::InvalidOperation("Binary file".into()));
+        }
+        Ok(content)
     }
 
     pub fn write_working_file(&self, rel_path: &str, content: &str) -> Result<()> {
-        std::fs::write(self.repo_path.join(rel_path), content)?;
+        self.read_working_file(rel_path)?;
+        std::fs::write(self.working_file_path(rel_path)?, content)?;
         Ok(())
     }
 
@@ -1095,7 +1178,11 @@ fn base_command(git_binary: &Path) -> Command {
     }
 }
 
-fn exec_checked(mut cmd: Command, label: &str) -> Result<String> {
+fn exec_checked(cmd: Command, label: &str) -> Result<String> {
+    Ok(String::from_utf8_lossy(&exec_checked_bytes(cmd, label)?).into_owned())
+}
+
+fn exec_checked_bytes(mut cmd: Command, label: &str) -> Result<Vec<u8>> {
     let output = cmd.output()?;
     if !output.status.success() {
         return Err(HedgehogError::GitCommandFailed {
@@ -1103,7 +1190,7 @@ fn exec_checked(mut cmd: Command, label: &str) -> Result<String> {
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 pub fn detect_git_binary() -> Result<PathBuf> {
@@ -1142,8 +1229,4 @@ fn char_to_change_kind(c: char) -> FileChangeKind {
         'U' => FileChangeKind::Unmerged,
         _ => FileChangeKind::Modified,
     }
-}
-
-fn unquote_git_path(s: &str) -> String {
-    s.trim_matches('"').to_string()
 }
