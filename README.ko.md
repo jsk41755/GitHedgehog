@@ -72,8 +72,7 @@ Windows에서는 Direct3D 11, Linux에서는 Vulkan, macOS에서는 Metal로 화
 Git 2.34 이상을 권장합니다. Git을 설치하고 `git --version`으로 실행 경로(`PATH`)를 확인하세요. Ubuntu `.deb` 패키지를 설치하면 Git도 함께 설치됩니다.
 
 - **Windows 10 / 11 (`x86_64`)**:
-  - **설치 파일(권장)**: `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` 실행 (Windows **설치된 앱** 목록·시작 메뉴·`githedgehog://` 프로토콜 자동 등록)
-  - **포터블**: `GitHedgehog-vX.Y.Z-windows-x86_64.zip` 압축 해제 후 `git-hedgehog.exe` 실행
+  - `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` 실행 (`git-hedgehog.exe`, `LICENSE`, `NOTICE`, `README.md` 설치 및 Windows **설치된 앱** 목록·시작 메뉴·`githedgehog://` 프로토콜 자동 등록)
 - **Ubuntu 22.04 LTS / 24.04 LTS (`x86_64`)**:
   ```bash
   sudo apt install ./git-hedgehog_X.Y.Z_ubuntu-24.04_amd64.deb

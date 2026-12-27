@@ -90,12 +90,8 @@ Pre-built binaries are published automatically on the **GitHub Releases** page f
 We recommend Git 2.34 or newer. Install Git and run `git --version` to check that it is on your `PATH`. The Ubuntu `.deb` package installs Git automatically.
 
 ### Windows (10 / 11, `x86_64`)
-**Option A — Windows Installer (`-setup.exe`, Recommended):**
 1. Download and run `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` from Releases.
-2. Registers GitHedgehog in **Windows Settings → Apps → Installed Apps**, Start Menu, and the `githedgehog://` OAuth URL scheme (no Administrator rights required for per-user install).
-
-**Option B — Portable Archive (`.zip`):**
-1. Download `GitHedgehog-vX.Y.Z-windows-x86_64.zip`, extract, and run `git-hedgehog.exe`.
+2. Installs `git-hedgehog.exe`, `LICENSE`, `NOTICE`, and `README.md`, and registers GitHedgehog in **Windows Settings → Apps → Installed Apps**, Start Menu, and the `githedgehog://` OAuth URL scheme (no Administrator rights required for per-user install).
 
 ### Linux (Ubuntu 22.04 LTS & 24.04 LTS, `x86_64`)
 **Option A — Debian Package (`.deb`, Recommended):**

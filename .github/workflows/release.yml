@@ -80,7 +80,7 @@ jobs:
           $code = $LASTEXITCODE
           Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
           if ($code -ne 0) { exit $code }
-      - name: Package Windows portable ZIP & Inno Setup installer
+      - name: Package Windows Inno Setup installer
         shell: pwsh
         env:
           WIN_CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
@@ -89,16 +89,11 @@ jobs:
           $ErrorActionPreference = "Stop"
           $ver = "${{ needs.prepare.outputs.version }}"
           $cleanVer = "${{ needs.prepare.outputs.clean_version }}"
-          $stage = "dist\GitHedgehog-$ver-windows-x86_64"
-          $zipPath = "dist\GitHedgehog-$ver-windows-x86_64.zip"
           $setupPath = "dist\GitHedgehog-$ver-windows-x86_64-setup.exe"
-          Remove-Item -Recurse -Force $stage, $zipPath, $setupPath -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item target\release\git-hedgehog.exe $stage\
-          Copy-Item LICENSE, NOTICE, README.md $stage\
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Remove-Item -Force $setupPath -ErrorAction SilentlyContinue
 
-          # Build Windows Inno Setup installer (registers in Installed Apps, Start Menu, and githedgehog:// scheme)
+          # Build Windows Inno Setup installer (bundles git-hedgehog.exe, LICENSE, NOTICE, README.md;
+          # registers in Windows Installed Apps, Start Menu, and githedgehog:// URL scheme)
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue
           if (-not $iscc) {
             $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -123,39 +118,52 @@ jobs:
               Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
             }
           }
-      - name: Verify the packaged Windows executable & installer
+      - name: Verify the packaged Windows installer
         shell: pwsh
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ needs.prepare.outputs.version }}"
-          $dest = Join-Path $env:RUNNER_TEMP "verify-windows"
-          Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
-          Expand-Archive -Path "dist\GitHedgehog-$ver-windows-x86_64.zip" -DestinationPath $dest -Force
-          $exe = Join-Path $dest "git-hedgehog.exe"
-          $out = Join-Path $dest "version.txt"
-          $proc = Start-Process -FilePath $exe -ArgumentList "--version" -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $out
-          $raw = if (Test-Path $out) { [string](Get-Content -Raw $out) } else { "" }
-          if ($proc.ExitCode -ne 0 -or $raw.Trim() -ne "git-hedgehog ${{ needs.prepare.outputs.clean_version }}") {
-            throw "Packaged executable failed the version check (exit=$($proc.ExitCode), out='$($raw.Trim())')"
+          $setup = (Resolve-Path "dist\GitHedgehog-$ver-windows-x86_64-setup.exe").Path
+          if ((Get-Item $setup).Length -lt 100KB) {
+            throw "Windows installer looks unexpectedly small"
           }
-          $setup = Get-Item "dist\GitHedgehog-$ver-windows-x86_64-setup.exe"
-          if ($setup.Length -lt 100KB) {
-            throw "Windows installer looks unexpectedly small ($($setup.Length) bytes)"
+          $dest = Join-Path $env:RUNNER_TEMP "verify-windows-install"
+          Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
+          $installProc = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/CURRENTUSER", "/DIR=$dest" -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) {
+            throw "Silent installer verification failed (exit=$($installProc.ExitCode))"
+          }
+          try {
+            foreach ($expected in @("git-hedgehog.exe", "LICENSE", "NOTICE", "README.md")) {
+              if (-not (Test-Path (Join-Path $dest $expected))) {
+                throw "Installed directory is missing $expected"
+              }
+            }
+            $exe = Join-Path $dest "git-hedgehog.exe"
+            $out = Join-Path $env:RUNNER_TEMP "verify-windows-version.txt"
+            Remove-Item -Force $out -ErrorAction SilentlyContinue
+            $proc = Start-Process -FilePath $exe -ArgumentList "--version" -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $out
+            $raw = if (Test-Path $out) { [string](Get-Content -Raw $out) } else { "" }
+            if ($proc.ExitCode -ne 0 -or $raw.Trim() -ne "git-hedgehog ${{ needs.prepare.outputs.clean_version }}") {
+              throw "Installed executable failed the version check (exit=$($proc.ExitCode), out='$($raw.Trim())')"
+            }
+          } finally {
+            $unins = Join-Path $dest "unins000.exe"
+            if (Test-Path $unins) {
+              Start-Process -FilePath $unins -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait | Out-Null
+            }
+            Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
           }
       - name: Attest Windows build provenance
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: |
-            dist/GitHedgehog-*-windows-x86_64.zip
-            dist/GitHedgehog-*-windows-x86_64-setup.exe
+          subject-path: dist/GitHedgehog-*-windows-x86_64-setup.exe
       - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
-          path: |
-            dist/GitHedgehog-*-windows-x86_64.zip
-            dist/GitHedgehog-*-windows-x86_64-setup.exe
+          path: dist/GitHedgehog-*-windows-x86_64-setup.exe
 
   build-linux:
     needs: prepare
@@ -458,8 +466,7 @@ jobs:
             ### Downloads
             | Platform | Architecture | Package |
             | :--- | :--- | :--- |
-            | **Windows 10 / 11 (Installer)** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-windows-x86_64-setup.exe` |
-            | **Windows 10 / 11 (Portable)** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-windows-x86_64.zip` |
+            | **Windows 10 / 11** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-windows-x86_64-setup.exe` |
             | **Ubuntu 24.04 LTS** | `x86_64` | `git-hedgehog_${{ needs.prepare.outputs.clean_version }}_ubuntu-24.04_amd64.deb` / `.tar.gz` |
             | **Ubuntu 22.04 LTS** | `x86_64` | `git-hedgehog_${{ needs.prepare.outputs.clean_version }}_ubuntu-22.04_amd64.deb` / `.tar.gz` |
             | **macOS (Apple Silicon)** | `arm64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-macos-arm64.zip` |
