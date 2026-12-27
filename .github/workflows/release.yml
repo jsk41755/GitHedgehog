@@ -118,6 +118,8 @@ jobs:
             libsecret-1-dev libdbus-1-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-rust-${{ matrix.os }}"
       - name: Run workspace unit tests
         run: cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
       - name: Build Linux release binary
