@@ -18,11 +18,13 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
     };
 
     let conflicted = repo.status.conflicted.len();
+    let repo_state = repo.summary.state;
     let staged = repo.status.staged.len();
     let unstaged = repo.status.unstaged.len();
     let amend = repo.amend_commit;
     let sign = repo.sign_commit;
     let can_commit = staged > 0 || amend;
+    let l = app.language;
     let view = cx.entity().clone();
     let conflicts_view = view.clone();
 
@@ -44,68 +46,130 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                         .bg(p.bg_panel)
                         .border_r_1()
                         .border_color(p.border)
-                        // Conflicted files alert banner
-                        .when(conflicted > 0, |col| {
-                            col.child(
-                                v_flex()
-                                    .p_2()
-                                    .bg(p.diff_del_bg)
-                                    .border_b_1()
-                                    .border_color(p.accent_red)
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(p.accent_red)
-                                            .child(format!("MERGE CONFLICTS ({})", conflicted)),
-                                    )
-                                    .child(
-                                        uniform_list("fs-conflict-list", conflicted, move |range, _, cx| {
-                                            let Some(repo) = conflicts_view.read(cx).active_repo() else {
-                                                return Vec::new();
-                                            };
-                                            range
-                                                .filter_map(|i| {
-                                                    let f = repo.status.conflicted.get(i)?;
-                                                    let path = f.path.clone();
-                                                    let view = conflicts_view.clone();
-                                                    Some(
-                                                        h_flex()
-                                                            .id(("fs-conflict", i))
-                                                            .h(px(24.))
-                                                            .px_1p5()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .child(
-                                                                div()
-                                                                    .truncate()
-                                                                    .text_xs()
-                                                                    .text_color(p.text_primary)
-                                                                    .child(f.path.clone()),
+                        // Conflicted files / active in-progress state banner (Merge / Cherry-Pick / Revert / Rebase)
+                        .when(
+                            conflicted > 0 || repo_state != hedgehog_core::RepoState::Clean,
+                            |col| {
+                                col.child(
+                                    v_flex()
+                                        .p_2()
+                                        .bg(p.diff_del_bg)
+                                        .border_b_1()
+                                        .border_color(p.accent_red)
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.accent_red)
+                                                        .child(if conflicted > 0 {
+                                                            format!(
+                                                                "{} ({conflicted})",
+                                                                l.t("CONFLICTS", "충돌 파일")
                                                             )
-                                                            .child(
-                                                                Button::new(("fs-res", i))
-                                                                    .danger()
-                                                                    .xsmall()
-                                                                    .label("3-Way Merge")
-                                                                    .on_click(move |_, _, cx| {
-                                                                        view.update(cx, |this, cx| {
-                                                                            this.open_merge_conflict(
-                                                                                &path, cx,
-                                                                            );
-                                                                        })
-                                                                    }),
-                                                            ),
-                                                    )
+                                                        } else {
+                                                            repo_state.label().to_string()
+                                                        }),
+                                                )
+                                                .when(
+                                                    repo_state != hedgehog_core::RepoState::Clean,
+                                                    |row| {
+                                                        row.child(
+                                                            h_flex()
+                                                                .flex_shrink_0()
+                                                                .gap_1()
+                                                                .child(
+                                                                    Button::new("fs-op-continue")
+                                                                        .primary()
+                                                                        .xsmall()
+                                                                        .disabled(conflicted > 0)
+                                                                        .label(l.t("Continue", "계속"))
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.continue_repo_operation(cx);
+                                                                            },
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    Button::new("fs-op-abort")
+                                                                        .danger()
+                                                                        .xsmall()
+                                                                        .label(l.t("Abort", "중단"))
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.abort_repo_operation(cx);
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .when(conflicted > 0, |box_el| {
+                                            box_el.child(
+                                                uniform_list("fs-conflict-list", conflicted, move |range, _, cx| {
+                                                    let Some(repo) = conflicts_view.read(cx).active_repo() else {
+                                                        return Vec::new();
+                                                    };
+                                                    range
+                                                        .filter_map(|i| {
+                                                            let f = repo.status.conflicted.get(i)?;
+                                                            let path = f.path.clone();
+                                                            let view = conflicts_view.clone();
+                                                            Some(
+                                                                h_flex()
+                                                                    .id(("fs-conflict", i))
+                                                                    .h(px(24.))
+                                                                    .px_1p5()
+                                                                    .gap_1()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .text_xs()
+                                                                            .text_color(p.text_primary)
+                                                                            .child(f.path.clone()),
+                                                                    )
+                                                                    .child(
+                                                                        div().flex_shrink_0().child(
+                                                                            Button::new(("fs-res", i))
+                                                                                .danger()
+                                                                                .xsmall()
+                                                                                .label(l.t(
+                                                                                    "3-Way Merge",
+                                                                                    "3-Way 병합",
+                                                                                ))
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    view.update(cx, |this, cx| {
+                                                                                        this.open_merge_conflict(
+                                                                                            &path, cx,
+                                                                                        );
+                                                                                    })
+                                                                                }),
+                                                                        ),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .collect()
                                                 })
-                                                .collect()
-                                        })
-                                        .w_full()
-                                        .h(px(24. * conflicted.min(3) as f32)),
-                                    ),
-                            )
-                        })
+                                                .w_full()
+                                                .h(px(24. * conflicted.min(3) as f32)),
+                                            )
+                                        }),
+                                )
+                            },
+                        )
                         // TOP HALF: STAGED FILES
                         .child(
                             v_flex()
@@ -212,11 +276,8 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                 .ghost()
                                 .xsmall()
                                 .label(if amend { "☑ Amend" } else { "☐ Amend" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(r) = this.active_repo_mut() {
-                                        r.amend_commit = !r.amend_commit;
-                                    }
-                                    cx.notify();
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_amend_commit(window, cx);
                                 })),
                         )
                         .child(

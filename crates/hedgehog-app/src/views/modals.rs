@@ -159,6 +159,11 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                     path.display().to_string(),
                     l.t("WARNING: This worktree contains uncommitted or untracked files. Force removing (--force) will permanently delete them and cannot be undone.",
                         "경고: 이 작업 트리에 커밋되지 않은 변경 또는 추적되지 않는 파일이 있습니다. 강제 삭제(--force) 시 모든 파일이 영구 삭제되며 복구할 수 없습니다.")),
+                DestructiveAction::InitGitFlow => (
+                    l.t("Initialize Git Flow?", "Git Flow를 초기화할까요?"),
+                    l.t("Creates 'develop' branch & sets gitflow.* config", "'develop' 브랜치를 생성하고 gitflow.* 설정을 기록합니다").into(),
+                    l.t("This sets local gitflow branch prefixes and checks out the 'develop' branch if it does not exist yet.",
+                        "로컬 저장소에 gitflow 브랜치 접두사를 설정하고 'develop' 브랜치가 없으면 생성 후 체크아웃합니다.")),
             };
             v_flex()
                 .w(px(510.))
@@ -198,6 +203,78 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                 .small()
                                 .label(l.t("Proceed", "진행"))
                                 .on_click(cx.listener(|this, _, _, cx| this.confirm_action(cx))),
+                        ),
+                )
+                .into_any_element()
+        }
+        ModalKind::ConfirmCloudDelete {
+            is_workspace,
+            id,
+            title,
+        } => {
+            let p = app.palette;
+            let l = app.language;
+            let heading = if is_workspace {
+                l.t("Delete this workspace?", "이 워크스페이스를 삭제할까요?")
+            } else {
+                l.t("Delete this patch?", "이 패치를 삭제할까요?")
+            };
+            let warn = if is_workspace {
+                l.t(
+                    "Removes this workspace group from your saved list. Your local Git repositories on disk are NOT affected.",
+                    "저장된 목록에서 이 워크스페이스 그룹만 삭제됩니다. 디스크의 로컬 Git 저장소는 삭제되지 않습니다.",
+                )
+            } else {
+                l.t(
+                    "Permanently removes this saved patch. This cannot be undone.",
+                    "저장된 패치를 영구적으로 삭제하며 되돌릴 수 없습니다.",
+                )
+            };
+            v_flex()
+                .w(px(460.))
+                .p_5()
+                .gap_3()
+                .rounded_xl()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(heading),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.accent_red)
+                        .child(title),
+                )
+                .child(div().text_xs().text_color(p.text_muted).child(warn))
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-cloud-del")
+                                .secondary()
+                                .small()
+                                .label(l.t("Cancel", "취소"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal = ModalKind::None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm-cloud-del")
+                                .danger()
+                                .small()
+                                .label(l.t("Delete", "삭제"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_cloud_delete(is_workspace, id.clone(), cx);
+                                })),
                         ),
                 )
                 .into_any_element()
@@ -985,8 +1062,23 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
 
 fn render_gitflow_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
+    let l = app.language;
+    let current_branch = app
+        .active_repo()
+        .and_then(|r| r.summary.head_branch.clone())
+        .unwrap_or_default();
+    let active_flow_hint = if let Some(rest) = current_branch.strip_prefix("feature/") {
+        Some(("feature", rest.to_string()))
+    } else if let Some(rest) = current_branch.strip_prefix("release/") {
+        Some(("release", rest.to_string()))
+    } else {
+        current_branch
+            .strip_prefix("hotfix/")
+            .map(|rest| ("hotfix", rest.to_string()))
+    };
+
     v_flex()
-        .w(px(440.))
+        .w(px(500.))
         .p_5()
         .gap_3()
         .rounded_xl()
@@ -994,63 +1086,178 @@ fn render_gitflow_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) 
         .border_1()
         .border_color(p.border)
         .child(
-            div()
-                .text_base()
-                .font_weight(FontWeight::BOLD)
-                .text_color(p.text_primary)
-                .child("Git Flow — Start Branch"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_muted)
-                .child("Enter feature name or release/hotfix version (e.g. login-ui or 1.2.0):"),
-        )
-        .child(Input::new(&app.modal_primary_input).small())
-        .child(
             h_flex()
-                .gap_2()
-                .justify_end()
+                .justify_between()
+                .items_center()
                 .child(
-                    Button::new("gf-feat")
-                        .primary()
-                        .xsmall()
-                        .label("Start Feature")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let v = this.modal_primary_input.read(cx).value().to_string();
-                            this.gitflow_start("feature", &v, cx);
-                        })),
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(l.t(
+                            "Git Flow — Start & Finish Branch",
+                            "Git Flow — 브랜치 시작 및 완료",
+                        )),
                 )
                 .child(
-                    Button::new("gf-rel")
-                        .secondary()
-                        .xsmall()
-                        .label("Start Release")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let v = this.modal_primary_input.read(cx).value().to_string();
-                            this.gitflow_start("release", &v, cx);
-                        })),
-                )
-                .child(
-                    Button::new("gf-hot")
-                        .danger()
-                        .xsmall()
-                        .label("Start Hotfix")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let v = this.modal_primary_input.read(cx).value().to_string();
-                            this.gitflow_start("hotfix", &v, cx);
-                        })),
-                )
-                .child(
-                    Button::new("gf-cancel")
+                    Button::new("gf-close")
                         .ghost()
                         .xsmall()
-                        .label("Cancel")
+                        .label("×")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.modal = ModalKind::None;
                             cx.notify();
                         })),
                 ),
+        )
+        .when_some(active_flow_hint, |col, (kind, name)| {
+            let name_finish = name.clone();
+            col.child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(p.bg_selected)
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.text_primary)
+                            .child(format!(
+                                "{}: {kind}/{name}",
+                                l.t("Active Git Flow branch", "현재 Git Flow 브랜치")
+                            )),
+                    )
+                    .child(
+                        Button::new("gf-finish-current")
+                            .primary()
+                            .xsmall()
+                            .label(l.t("Finish Active Branch", "현재 브랜치 완료"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.gitflow_finish(kind, &name_finish, cx);
+                            })),
+                    ),
+            )
+        })
+        .child(div().text_xs().text_color(p.text_muted).child(l.t(
+            "Enter feature name or release/hotfix version (e.g. login-ui or 1.2.0):",
+            "feature 이름 또는 release/hotfix 버전을 입력하세요 (예: login-ui 또는 1.2.0):",
+        )))
+        .child(Input::new(&app.modal_primary_input).small())
+        .child(
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_muted)
+                                .child(l.t("Start", "시작")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("gf-feat")
+                                        .primary()
+                                        .xsmall()
+                                        .label(l.t("Start Feature", "Feature 시작"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let v = this.modal_primary_input.read(cx).value().to_string();
+                                            this.gitflow_start("feature", &v, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("gf-rel")
+                                        .secondary()
+                                        .xsmall()
+                                        .label(l.t("Start Release", "Release 시작"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let v = this.modal_primary_input.read(cx).value().to_string();
+                                            this.gitflow_start("release", &v, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("gf-hot")
+                                        .warning()
+                                        .xsmall()
+                                        .label(l.t("Start Hotfix", "Hotfix 시작"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let v = this.modal_primary_input.read(cx).value().to_string();
+                                            this.gitflow_start("hotfix", &v, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_muted)
+                                .child(l.t("Finish", "완료")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("gf-fin-feat")
+                                        .secondary()
+                                        .xsmall()
+                                        .label(l.t("Finish Feature", "Feature 완료"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let v = this.modal_primary_input.read(cx).value().to_string();
+                                            this.gitflow_finish("feature", &v, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("gf-fin-rel")
+                                        .secondary()
+                                        .xsmall()
+                                        .label(l.t("Finish Release", "Release 완료"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let v = this.modal_primary_input.read(cx).value().to_string();
+                                            this.gitflow_finish("release", &v, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("gf-fin-hot")
+                                        .danger()
+                                        .xsmall()
+                                        .label(l.t("Finish Hotfix", "Hotfix 완료"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let v = this.modal_primary_input.read(cx).value().to_string();
+                                            this.gitflow_finish("hotfix", &v, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            h_flex().justify_end().child(
+                Button::new("gf-cancel")
+                    .ghost()
+                    .xsmall()
+                    .label(l.t("Cancel", "취소"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.modal = ModalKind::None;
+                        cx.notify();
+                    })),
+            ),
         )
 }
 

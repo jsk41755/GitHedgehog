@@ -111,8 +111,28 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .child("Click any action pill to cycle (pick → reword → squash → fixup → edit → drop), or reorder commits with ↑ / ↓."),
+                                .child(l.t(
+                                    "Click any action pill to cycle (pick → reword → squash → fixup → edit → drop), or reorder commits with ↑ / ↓.",
+                                    "각 작업 뱃지를 클릭해 변경하거나(pick → reword → squash → fixup → edit → drop) ↑ / ↓ 버튼으로 커밋 순서를 바꿀 수 있습니다.",
+                                )),
                         )
+                        .when(missing_subject && !paused, |col| {
+                            col.child(
+                                div()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(p.bg_selected)
+                                    .border_1()
+                                    .border_color(p.accent_amber)
+                                    .text_xs()
+                                    .text_color(p.accent_amber)
+                                    .child(l.t(
+                                        "Click 'Edit subject' on every REWORD commit before starting the rebase.",
+                                        "리베이스를 시작하기 전에 모든 REWORD 커밋의 '제목 변경'을 입력해 주세요.",
+                                    )),
+                            )
+                        })
                         .children(items.into_iter().enumerate().map(|(idx, item)| {
                             let subject = if item.action == RebaseAction::Reword { item.new_message.clone().unwrap_or(item.subject) } else { item.subject };
                             let edit_subject = subject.clone();

@@ -64,10 +64,14 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                 .border_color(p.border)
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .gap_2()
                         .items_center()
+                        .overflow_hidden()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px_1p5()
                                 .rounded_sm()
                                 .bg(if staged { p.accent_green } else { p.accent_amber })
@@ -78,6 +82,9 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
@@ -85,12 +92,14 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(p.accent_green)
                                 .child(format!("+{}", diff.additions)),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(p.accent_red)
                                 .child(format!("-{}", diff.deletions)),
@@ -98,6 +107,7 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_1()
                         .child(mode_btn(
                             "dm-inline",
@@ -496,6 +506,7 @@ fn render_split_line(
 
 fn render_file_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
+    let l = app.language;
     let Some(input) = app.active_repo().and_then(|r| r.editor_input()) else {
         return div().into_any_element();
     };
@@ -505,23 +516,51 @@ fn render_file_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
         .gap_2()
         .child(
             h_flex()
+                .flex_shrink_0()
                 .justify_between()
                 .items_center()
+                .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child("Built-in Code Editor — edit directly and save to disk"),
+                        .child(l.t(
+                            "Built-in Code Editor — edit directly and save to disk",
+                            "내장 코드 편집기 — 직접 수정하고 디스크에 저장하세요",
+                        )),
                 )
                 .child(
-                    Button::new("save-editor-btn")
-                        .primary()
-                        .xsmall()
-                        .label("Save File")
-                        .on_click(cx.listener(|this, _, _, cx| this.save_editor_file(cx))),
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .child(
+                            Button::new("reload-editor-btn")
+                                .secondary()
+                                .xsmall()
+                                .label(l.t("Reload from Disk", "디스크에서 다시 불러오기"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reload_editor_file_from_disk(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("save-editor-btn")
+                                .primary()
+                                .xsmall()
+                                .label(l.t("Save File", "파일 저장"))
+                                .on_click(cx.listener(|this, _, _, cx| this.save_editor_file(cx))),
+                        ),
                 ),
         )
-        .child(div().flex_1().min_h_0().child(Textarea::new(input).h(px(420.))))
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(180.))
+                .w_full()
+                .child(Textarea::new(input).size_full()),
+        )
         .into_any_element()
 }
 

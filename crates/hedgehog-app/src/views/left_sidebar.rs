@@ -104,6 +104,11 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
     } else {
         Vec::new()
     };
+    let lfs_files = if sec.lfs_hooks {
+        repo.lfs_files.clone()
+    } else {
+        Vec::new()
+    };
     let hooks = if sec.lfs_hooks {
         repo.hooks.clone()
     } else {
@@ -740,22 +745,31 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         let is_main = wt.is_main;
                         h_flex()
                             .id(("st-wt", i))
+                            .w_full()
                             .h(px(24.))
                             .pl_3()
                             .pr_1()
+                            .gap_1()
                             .rounded_md()
                             .items_center()
                             .justify_between()
                             .hover(|s| s.bg(p.bg_hover))
-                            .child(div().truncate().text_xs().text_color(p.text_secondary).child(
-                                if is_main {
-                                    format!("★ {label}")
-                                } else {
-                                    format!("⎇ {label}")
-                                },
-                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .child(if is_main {
+                                        format!("★ {label}")
+                                    } else {
+                                        format!("⎇ {label}")
+                                    }),
+                            )
                             .child(
                                 h_flex()
+                                    .flex_shrink_0()
                                     .gap_0p5()
                                     .child(Button::new(("st-wt-t", i)).ghost().xsmall().label(">_").on_click(
                                         cx.listener(move |this, _, _, cx| {
@@ -894,18 +908,20 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     }),
                 ))
                 .when(sec.lfs_hooks, |el| {
+                    let enabled_hooks = hooks.iter().filter(|h| h.enabled).count();
                     el.child(
                         v_flex()
                             .pl_3()
+                            .pr_1()
                             .gap_1()
                             .child(
                                 h_flex()
                                     .justify_between()
                                     .items_center()
                                     .child(div().text_xs().text_color(p.text_muted).child(if lfs_installed {
-                                        "LFS: Active"
+                                        l.t("LFS: Active", "LFS: 활성")
                                     } else {
-                                        "LFS: Not Installed"
+                                        l.t("LFS: Not Installed", "LFS: 미설치")
                                     }))
                                     .when(lfs_installed, |r| {
                                         r.child(
@@ -917,12 +933,78 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                         )
                                     }),
                             )
+                            .when(!lfs_files.is_empty(), |col| {
+                                col.children(lfs_files.into_iter().take(30).enumerate().map(|(i, lf)| {
+                                    h_flex()
+                                        .id(("st-lfs-file", i))
+                                        .w_full()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(if lf.downloaded {
+                                                    p.accent_green
+                                                } else {
+                                                    p.accent_amber
+                                                })
+                                                .child(if lf.downloaded { "●" } else { "○" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .child(lf.path),
+                                        )
+                                }))
+                            })
                             .child(
                                 div()
+                                    .pt_0p5()
                                     .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_muted)
-                                    .child(format!("Hooks: {}", hooks.iter().filter(|h| h.enabled).count())),
-                            ),
+                                    .child(format!(
+                                        "{}: {enabled_hooks} / {}",
+                                        l.t("Hooks", "훅 (Hooks)"),
+                                        hooks.len()
+                                    )),
+                            )
+                            .children(hooks.into_iter().take(30).enumerate().map(|(i, hk)| {
+                                h_flex()
+                                    .id(("st-hook", i))
+                                    .w_full()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(if hk.enabled {
+                                                p.accent_green
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .child(if hk.enabled { "✓" } else { "○" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(if hk.enabled {
+                                                p.text_primary
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .child(hk.name),
+                                    )
+                            })),
                     )
                 }),
         )

@@ -1,6 +1,7 @@
 use crate::state::{GitHedgehogApp, ModalKind};
 use crate::theme::format_relative_time;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -136,12 +137,13 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .gap_2()
                                 .child(
                                     Button::new(("ws-fetch", idx))
                                         .secondary()
                                         .xsmall()
-                                        .label("Batch Fetch All")
+                                        .label(l.t("Batch Fetch All", "일괄 Fetch"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.batch_fetch_workspace(idx, cx);
                                         })),
@@ -150,11 +152,20 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                     Button::new(("ws-open-all", idx))
                                         .primary()
                                         .xsmall()
-                                        .label("Open All Repos")
+                                        .label(l.t("Open All Repos", "모든 저장소 열기"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             for p_str in &paths {
                                                 this.open_repo_path(PathBuf::from(p_str), cx);
                                             }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("ws-del", idx))
+                                        .danger()
+                                        .xsmall()
+                                        .label(l.t("Delete", "삭제"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_delete_workspace(idx, cx);
                                         })),
                                 ),
                         ),
@@ -164,19 +175,30 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                     h_flex()
                         .px_2()
                         .py_1()
+                        .gap_2()
                         .rounded_sm()
                         .bg(p.bg_surface)
                         .justify_between()
                         .items_center()
-                        .child(div().text_xs().text_color(p.text_secondary).child(rp))
                         .child(
-                            Button::new(SharedString::from(format!("open-ws-repo-{idx}-{rp_open}")))
-                                .ghost()
-                                .xsmall()
-                                .label("Open")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_repo_path(PathBuf::from(&rp_open), cx);
-                                })),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(rp),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new(SharedString::from(format!("open-ws-repo-{idx}-{rp_open}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(l.t("Open", "열기"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_repo_path(PathBuf::from(&rp_open), cx);
+                                    })),
+                            ),
                         )
                 }))
         })),
@@ -317,6 +339,7 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 .items_center()
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .px_1p5()
                                         .py(px(1.))
                                         .rounded_sm()
@@ -328,12 +351,16 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_xs()
                                         .text_color(p.accent_blue)
                                         .child(format!("{} {}", item.repo_full_name, item.number)),
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
@@ -354,6 +381,7 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_1p5()
                         .when(is_pr && head_br.is_some(), |row| {
                             let br = head_br.clone().unwrap();
@@ -435,6 +463,8 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
         .enumerate()
         .filter(|(_, patch)| session.is_some_and(|s| patch.author_id == s.user_id))
         .collect();
+    let expanded_id = app.expanded_patch_id.clone();
+    let mono_font = cx.global::<Theme>().mono_font_family.clone();
 
     div()
         .id("cloud-patches-scroll")
@@ -516,6 +546,19 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                 })
                 .children(patches.into_iter().map(|(i, cp)| {
                     let line_count = cp.patch_content.lines().count();
+                    let patch_id = cp.id.clone();
+                    let patch_id_toggle = cp.id.clone();
+                    let share_code = cp.share_code.clone();
+                    let share_code_copy = cp.share_code.clone();
+                    let is_expanded = expanded_id.as_deref() == Some(patch_id.as_str());
+                    let preview_lines: Vec<String> = if is_expanded {
+                        cp.patch_content.lines().take(200).map(str::to_string).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let truncated_preview = is_expanded && line_count > 200;
+                    let mono_font = mono_font.clone();
+
                     v_flex()
                         .id(("cp-card", i))
                         .p_4()
@@ -528,12 +571,16 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                             h_flex()
                                 .justify_between()
                                 .items_center()
+                                .gap_2()
                                 .child(
                                     h_flex()
+                                        .flex_1()
+                                        .min_w_0()
                                         .gap_2()
                                         .items_center()
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .px_2()
                                                 .py(px(2.))
                                                 .rounded_sm()
@@ -547,8 +594,42 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                                     l.t("Private", "비공개")
                                                 }),
                                         )
+                                        .when(!share_code.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .id(("cp-code", i))
+                                                    .flex_shrink_0()
+                                                    .px_1p5()
+                                                    .py(px(1.))
+                                                    .rounded_sm()
+                                                    .bg(p.bg_surface)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .font_family(mono_font.clone())
+                                                    .text_xs()
+                                                    .text_color(p.text_secondary)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                                            share_code_copy.clone(),
+                                                        ));
+                                                        this.notify_toast(
+                                                            crate::state::ToastKind::Info,
+                                                            this.language.t(
+                                                                "Copied patch code",
+                                                                "패치 코드를 복사했습니다",
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(share_code),
+                                            )
+                                        })
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_sm()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(p.text_primary)
@@ -556,13 +637,48 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                         ),
                                 )
                                 .child(
-                                    Button::new(("cp-apply", i))
-                                        .primary()
-                                        .xsmall()
-                                        .label(l.t("Apply to Active Repo", "현재 저장소에 적용"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.apply_cloud_patch(i, cx);
-                                        })),
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new(("cp-preview", i))
+                                                .secondary()
+                                                .xsmall()
+                                                .label(if is_expanded {
+                                                    l.t("Hide Diff", "Diff 닫기")
+                                                } else {
+                                                    l.t("Preview Diff", "Diff 미리보기")
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.expanded_patch_id.as_deref()
+                                                        == Some(patch_id_toggle.as_str())
+                                                    {
+                                                        this.expanded_patch_id = None;
+                                                    } else {
+                                                        this.expanded_patch_id =
+                                                            Some(patch_id_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(("cp-apply", i))
+                                                .primary()
+                                                .xsmall()
+                                                .label(l.t("Apply to Active Repo", "현재 저장소에 적용"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.apply_cloud_patch(i, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(("cp-del", i))
+                                                .danger()
+                                                .xsmall()
+                                                .label(l.t("Delete", "삭제"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_delete_cloud_patch(i, cx);
+                                                })),
+                                        ),
                                 ),
                         )
                         .child(div().text_xs().text_color(p.text_muted).child(format!(
@@ -573,6 +689,49 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                             l.t("diff lines", "줄 변경"),
                             format_relative_time(cp.created_at)
                         )))
+                        .when(is_expanded, |card| {
+                            card.child(
+                                div()
+                                    .id(("cp-diff-box", i))
+                                    .w_full()
+                                    .max_h(px(260.))
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(p.bg_base)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .overflow_y_scroll()
+                                    .overflow_x_scroll()
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .children(preview_lines.into_iter().map(|line| {
+                                                let col = if line.starts_with('+') && !line.starts_with("+++")
+                                                {
+                                                    p.accent_green
+                                                } else if line.starts_with('-') && !line.starts_with("---") {
+                                                    p.accent_red
+                                                } else if line.starts_with("@@") {
+                                                    p.accent_blue
+                                                } else {
+                                                    p.text_secondary
+                                                };
+                                                div().whitespace_nowrap().text_color(col).child(line)
+                                            }))
+                                            .when(truncated_preview, |col| {
+                                                col.child(div().pt_1().text_color(p.text_muted).child(
+                                                    format!(
+                                                        "… ({} {})",
+                                                        line_count - 200,
+                                                        l.t("more lines", "줄 더 있음")
+                                                    ),
+                                                ))
+                                            }),
+                                    ),
+                            )
+                        })
                 })),
         )
 }

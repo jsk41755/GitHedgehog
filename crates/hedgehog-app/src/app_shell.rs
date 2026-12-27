@@ -142,7 +142,7 @@ impl GitHedgehogApp {
             .bg(p.bg_sidebar)
             .border_b_1()
             .border_color(p.border)
-            // Left: Repository Tabs
+            // Left: Horizontally scrollable Repository Tabs + pinned `+` New Tab button
             .child(
                 h_flex()
                     .flex_1()
@@ -150,122 +150,135 @@ impl GitHedgehogApp {
                     .h_full()
                     .items_end()
                     .gap_1()
-                    .overflow_hidden()
-                    .children(self.open_repos.iter().enumerate().map(|(i, repo)| {
-                        let is_active = self.active_main_tab == MainTab::Repository
-                            && !self.show_new_tab
-                            && i == self.active_repo_idx;
-                        let name = repo.summary.name.clone();
-                        let dirty = repo.status.total_changes();
+                    .child(
                         h_flex()
-                            .id(("repo-tab", i))
-                            .flex_shrink_0()
-                            .h(px(30.))
-                            .px_3()
-                            .gap_1p5()
-                            .rounded_t_md()
-                            .items_center()
-                            .bg(if is_active { p.bg_toolbar } else { p.bg_elevated })
-                            .border_t_2()
-                            .border_x_1()
-                            .border_color(if is_active { p.accent_blue } else { p.border })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_repo_tab(i, window, cx);
+                            .id("repo-tabs-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .items_end()
+                            .gap_1()
+                            .overflow_x_scroll()
+                            .children(self.open_repos.iter().enumerate().map(|(i, repo)| {
+                                let is_active = self.active_main_tab == MainTab::Repository
+                                    && !self.show_new_tab
+                                    && i == self.active_repo_idx;
+                                let name = repo.summary.name.clone();
+                                let dirty = repo.status.total_changes();
+                                h_flex()
+                                    .id(("repo-tab", i))
+                                    .flex_shrink_0()
+                                    .h(px(30.))
+                                    .px_3()
+                                    .gap_1p5()
+                                    .rounded_t_md()
+                                    .items_center()
+                                    .bg(if is_active { p.bg_toolbar } else { p.bg_elevated })
+                                    .border_t_2()
+                                    .border_x_1()
+                                    .border_color(if is_active { p.accent_blue } else { p.border })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_repo_tab(i, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if is_active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_active {
+                                                p.text_primary
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .child(name),
+                                    )
+                                    .when(dirty > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .rounded_full()
+                                                .bg(p.accent_blue)
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .child(dirty.to_string()),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(("close-repo-tab", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if i < this.open_repos.len() {
+                                                    this.open_repos.remove(i);
+                                                    if this.open_repos.is_empty() {
+                                                        this.active_repo_idx = 0;
+                                                        this.show_new_tab = false;
+                                                    } else if i < this.active_repo_idx {
+                                                        this.active_repo_idx -= 1;
+                                                    } else if this.active_repo_idx >= this.open_repos.len() {
+                                                        this.active_repo_idx = this.open_repos.len() - 1;
+                                                    }
+                                                    this.save_open_repos();
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
                             }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(if is_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_active {
-                                        p.text_primary
-                                    } else {
-                                        p.text_secondary
-                                    })
-                                    .child(name),
-                            )
-                            .when(dirty > 0, |el| {
-                                el.child(
-                                    div()
-                                        .px_1p5()
-                                        .rounded_full()
-                                        .bg(p.accent_blue)
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0xFFFFFF))
-                                        .child(dirty.to_string()),
-                                )
-                            })
-                            .child(
-                                Button::new(("close-repo-tab", i))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("×")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if i < this.open_repos.len() {
-                                            this.open_repos.remove(i);
-                                            if this.open_repos.is_empty() {
-                                                this.active_repo_idx = 0;
-                                                this.show_new_tab = false;
-                                            } else if i < this.active_repo_idx {
-                                                this.active_repo_idx -= 1;
-                                            } else if this.active_repo_idx >= this.open_repos.len() {
-                                                this.active_repo_idx = this.open_repos.len() - 1;
-                                            }
-                                            this.save_open_repos();
+                            // Active "New Tab" pill when adding another project via the welcome screen
+                            .when(self.show_new_tab && !self.open_repos.is_empty(), |row| {
+                                let is_new_active = self.active_main_tab == MainTab::Repository;
+                                row.child(
+                                    h_flex()
+                                        .id("repo-tab-new-active")
+                                        .flex_shrink_0()
+                                        .h(px(30.))
+                                        .px_3()
+                                        .gap_1p5()
+                                        .rounded_t_md()
+                                        .items_center()
+                                        .bg(if is_new_active {
+                                            p.bg_toolbar
+                                        } else {
+                                            p.bg_elevated
+                                        })
+                                        .border_t_2()
+                                        .border_x_1()
+                                        .border_color(if is_new_active { p.accent_blue } else { p.border })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_main_tab = MainTab::Repository;
+                                            this.show_new_tab = true;
                                             cx.notify();
-                                        }
-                                    })),
-                            )
-                    }))
-                    // Active "New Tab" pill when adding another project via the welcome screen
-                    .when(self.show_new_tab && !self.open_repos.is_empty(), |row| {
-                        let is_new_active = self.active_main_tab == MainTab::Repository;
-                        row.child(
-                            h_flex()
-                                .id("repo-tab-new-active")
-                                .flex_shrink_0()
-                                .h(px(30.))
-                                .px_3()
-                                .gap_1p5()
-                                .rounded_t_md()
-                                .items_center()
-                                .bg(if is_new_active {
-                                    p.bg_toolbar
-                                } else {
-                                    p.bg_elevated
-                                })
-                                .border_t_2()
-                                .border_x_1()
-                                .border_color(if is_new_active { p.accent_blue } else { p.border })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_main_tab = MainTab::Repository;
-                                    this.show_new_tab = true;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(l.t("New Tab", "새 탭")),
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(l.t("New Tab", "새 탭")),
+                                        )
+                                        .child(
+                                            Button::new("close-new-tab")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("×")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.show_new_tab = false;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 )
-                                .child(Button::new("close-new-tab").ghost().xsmall().label("×").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.show_new_tab = false;
-                                        cx.notify();
-                                    }),
-                                )),
-                        )
-                    })
-                    // `+` New Tab button right beside the open repository tabs
+                            }),
+                    )
+                    // `+` New Tab button pinned beside the scrollable tab strip
                     .when(!self.show_new_tab && !self.open_repos.is_empty(), |row| {
                         row.child(
                             h_flex().flex_shrink_0().h(px(30.)).items_center().pl_1().child(
@@ -590,9 +603,10 @@ impl GitHedgehogApp {
                                 this.modal_primary_input
                                     .update(cx, |s, cx| s.set_value("", window, cx));
                                 this.modal = ModalKind::GitFlowMenu;
+                                this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
                                 cx.notify();
                             } else {
-                                this.gitflow_init(cx);
+                                this.confirm_gitflow_init(cx);
                             }
                         }),
                     ))
@@ -951,7 +965,11 @@ impl GitHedgehogApp {
         let oid_hard = menu.commit_oid.clone();
         let oid_copy_full = menu.commit_oid.clone();
         let short_copy = menu.short_oid.clone();
-        let subject_copy = menu.subject.clone();
+        let full_msg_copy = if menu.body.trim().is_empty() {
+            menu.subject.clone()
+        } else {
+            format!("{}\n\n{}", menu.subject, menu.body.trim())
+        };
 
         let panel = v_flex()
             .id("commit-context-menu")
@@ -1148,7 +1166,7 @@ impl GitHedgehogApp {
                 p,
                 cx.listener(move |this, _, _, cx| {
                     this.commit_context_menu = None;
-                    cx.write_to_clipboard(ClipboardItem::new_string(subject_copy.clone()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(full_msg_copy.clone()));
                     this.notify_toast(
                         ToastKind::Info,
                         this.language

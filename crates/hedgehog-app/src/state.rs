@@ -85,6 +85,7 @@ pub enum DestructiveAction {
         path: PathBuf,
         force: bool,
     },
+    InitGitFlow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +127,11 @@ pub enum ModalKind {
         root: PathBuf,
         action: DestructiveAction,
     },
+    ConfirmCloudDelete {
+        is_workspace: bool,
+        id: String,
+        title: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +152,7 @@ pub struct CommitContextMenu {
     pub commit_oid: String,
     pub short_oid: String,
     pub subject: String,
+    pub body: String,
     pub position: Point<Pixels>,
 }
 
@@ -242,9 +249,11 @@ pub struct OpenRepoTab {
     pub terminal_scroll_handle: UniformListScrollHandle,
     pub last_terminal_version: u64,
 
-    // Commit options
+    // Commit options & per-tab draft message
     pub amend_commit: bool,
     pub sign_commit: bool,
+    pub draft_commit_summary: String,
+    pub draft_commit_body: String,
     pub scroll_handle: UniformListScrollHandle,
 }
 
@@ -433,6 +442,8 @@ impl OpenRepoTab {
             last_terminal_version: 0,
             amend_commit: false,
             sign_commit: data.sign_commit,
+            draft_commit_summary: String::new(),
+            draft_commit_body: String::new(),
             scroll_handle: UniformListScrollHandle::new(),
         }
     }
@@ -589,6 +600,7 @@ pub struct GitHedgehogApp {
     pub github_repos: Vec<GitHubRepo>,
     pub workspaces: Vec<WorkspaceRecord>,
     pub cloud_patches: Vec<CloudPatchRecord>,
+    pub expanded_patch_id: Option<String>,
     pub launchpad_items: Vec<LaunchpadItem>,
     pub launchpad_filter: Option<ProviderKind>,
 
@@ -957,6 +969,7 @@ impl GitHedgehogApp {
             github_repos: Vec::new(),
             workspaces: Vec::new(),
             cloud_patches: Vec::new(),
+            expanded_patch_id: None,
             launchpad_items: Vec::new(),
             launchpad_filter: None,
             palette: if initial_dark {
@@ -1190,9 +1203,28 @@ impl GitHedgehogApp {
         if idx >= self.open_repos.len() {
             return;
         }
+        // Persist in-progress commit draft for the outgoing repository tab.
+        let prev_idx = self.active_repo_idx;
+        if prev_idx < self.open_repos.len() && prev_idx != idx {
+            let summary = self.commit_summary_input.read(cx).value().to_string();
+            let body = self.commit_body_input.read(cx).value().to_string();
+            self.open_repos[prev_idx].draft_commit_summary = summary;
+            self.open_repos[prev_idx].draft_commit_body = body;
+        }
+
         self.show_new_tab = false;
         self.active_repo_idx = idx;
         self.active_main_tab = MainTab::Repository;
+
+        // Restore per-tab commit draft & search query.
+        if prev_idx != idx {
+            let next_summary = self.open_repos[idx].draft_commit_summary.clone();
+            let next_body = self.open_repos[idx].draft_commit_body.clone();
+            self.commit_summary_input
+                .update(cx, |input, cx| input.set_value(next_summary, window, cx));
+            self.commit_body_input
+                .update(cx, |input, cx| input.set_value(next_body, window, cx));
+        }
         let query = self.open_repos[idx].history_query.clone();
         if self.displayed_search != query {
             self.displayed_search = query.clone();
@@ -2395,6 +2427,45 @@ impl GitHedgehogApp {
         );
     }
 
+    pub fn reload_editor_file_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let l = self.language;
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
+        let Some(diff) = repo.active_file_diff.as_ref().filter(|d| !d.is_binary) else {
+            return;
+        };
+        let path = diff.path.clone();
+        match repo.engine.read_working_file(&path) {
+            Ok(disk) => {
+                let input = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .rows(22)
+                        .default_value(disk.clone())
+                });
+                repo.drafts.insert(
+                    path.clone(),
+                    EditorDraft {
+                        original: disk,
+                        input,
+                    },
+                );
+                self.notify_toast(
+                    ToastKind::Info,
+                    format!("{} {path}", l.t("Reloaded from disk:", "디스크에서 다시 불러옴:")),
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.notify_toast(
+                    ToastKind::Error,
+                    format!("{}: {e}", l.t("Reload failed", "다시 불러오기 실패")),
+                    cx,
+                );
+            }
+        }
+    }
+
     fn refresh_open_working_diff(&mut self, cx: &mut Context<Self>) {
         let Some((path, staged, untracked)) = self.active_repo().and_then(|r| {
             r.active_file_diff
@@ -2547,6 +2618,7 @@ impl GitHedgehogApp {
             DestructiveAction::RemoveWorktree { path, force } => {
                 self.run_remove_worktree(root, path, force, cx)
             }
+            DestructiveAction::InitGitFlow => self.gitflow_init(cx),
             DestructiveAction::Discard { path, untracked } => self.run_discard(&path, untracked, cx),
             DestructiveAction::Hunk { path, index, request } => {
                 if request == repo.file_request
@@ -2709,6 +2781,36 @@ impl GitHedgehogApp {
 
     // --- Commit & Undo/Redo ---
 
+    pub fn toggle_amend_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut head_msg: Option<(String, String)> = None;
+        if let Some(repo) = self.active_repo_mut() {
+            repo.amend_commit = !repo.amend_commit;
+            if repo.amend_commit {
+                let head = repo
+                    .summary
+                    .head_oid
+                    .as_deref()
+                    .and_then(|oid| repo.commits.iter().find(|c| c.oid == oid))
+                    .or_else(|| repo.commits.first());
+                if let Some(c) = head {
+                    head_msg = Some((c.subject.clone(), c.body.clone()));
+                }
+            }
+        }
+        if let Some((subject, body)) = head_msg {
+            let cur_summary = self.commit_summary_input.read(cx).value().trim().to_string();
+            if cur_summary.is_empty() {
+                self.commit_summary_input
+                    .update(cx, |s, cx| s.set_value(subject, window, cx));
+                if !body.trim().is_empty() {
+                    self.commit_body_input
+                        .update(cx, |s, cx| s.set_value(body, window, cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub fn commit_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let summary = self.commit_summary_input.read(cx).value().trim().to_string();
         if summary.is_empty() {
@@ -2769,6 +2871,8 @@ impl GitHedgehogApp {
                                 );
                             }
                             repo.amend_commit = false;
+                            repo.draft_commit_summary.clear();
+                            repo.draft_commit_body.clear();
                             repo.drafts.clear();
                             repo.clear_file_selection();
                         }
@@ -3072,6 +3176,122 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Reverted {short}"), cx),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Revert failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn continue_repo_operation(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let state = repo.summary.state;
+        if state == hedgehog_core::RepoState::Rebasing {
+            self.rebase_control("continue", cx);
+            return;
+        }
+        if repo.status.has_conflicts() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Resolve and stage all conflicted files before continuing",
+                    "계속하기 전에 모든 충돌 파일을 해결하고 스테이징해 주세요",
+                ),
+                cx,
+            );
+            return;
+        }
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let label = match state {
+            hedgehog_core::RepoState::Merging => self.language.t("Completing merge...", "병합 완료 중..."),
+            hedgehog_core::RepoState::CherryPicking => self
+                .language
+                .t("Continuing cherry-pick...", "체리픽 계속 진행 중..."),
+            hedgehog_core::RepoState::Reverting => {
+                self.language.t("Continuing revert...", "리버트 계속 진행 중...")
+            }
+            _ => return,
+        };
+        self.begin_busy(label, cx);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || match state {
+                    hedgehog_core::RepoState::Merging => engine.merge_continue(),
+                    hedgehog_core::RepoState::CherryPicking => engine.cherry_pick_continue(),
+                    hedgehog_core::RepoState::Reverting => engine.revert_continue(),
+                    _ => Ok(String::new()),
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                app.refresh_repo_by_path(&root, cx);
+                match res {
+                    Ok(Ok(_)) => app.notify_toast(
+                        ToastKind::Success,
+                        app.language.t("Operation completed", "작업을 완료했습니다"),
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Continue failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn abort_repo_operation(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let state = repo.summary.state;
+        if state == hedgehog_core::RepoState::Rebasing {
+            self.rebase_control("abort", cx);
+            return;
+        }
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let label = match state {
+            hedgehog_core::RepoState::Merging => self.language.t("Aborting merge...", "병합 중단 중..."),
+            hedgehog_core::RepoState::CherryPicking => {
+                self.language.t("Aborting cherry-pick...", "체리픽 중단 중...")
+            }
+            hedgehog_core::RepoState::Reverting => self.language.t("Aborting revert...", "리버트 중단 중..."),
+            _ => return,
+        };
+        self.begin_busy(label, cx);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || match state {
+                    hedgehog_core::RepoState::Merging => engine.merge_abort(),
+                    hedgehog_core::RepoState::CherryPicking => engine.cherry_pick_abort(),
+                    hedgehog_core::RepoState::Reverting => engine.revert_abort(),
+                    _ => Ok(()),
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                if let Some(r) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                    r.active_conflict = None;
+                    r.drafts.clear();
+                    r.clear_file_selection();
+                    if r.workspace_view == WorkspaceView::MergeConflict {
+                        r.workspace_view = WorkspaceView::FileStatus;
+                    }
+                }
+                app.refresh_repo_by_path(&root, cx);
+                match res {
+                    Ok(Ok(_)) => app.notify_toast(
+                        ToastKind::Info,
+                        app.language
+                            .t("Operation aborted cleanly", "작업을 안전하게 중단했습니다"),
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Abort failed: {e}"), cx),
                     Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
             });
@@ -3788,6 +4008,61 @@ impl GitHedgehogApp {
                     }
                     Ok(Err(e)) => {
                         app.notify_toast(ToastKind::Error, format!("GitFlow start failed: {e}"), cx)
+                    }
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("GitFlow task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn confirm_gitflow_init(&mut self, cx: &mut Context<Self>) {
+        self.ask_confirmation(DestructiveAction::InitGitFlow, cx);
+    }
+
+    pub fn gitflow_finish(&mut self, kind: &str, name: &str, cx: &mut Context<Self>) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter the branch or version name to finish",
+                    "완료할 브랜치 또는 버전 이름을 입력해 주세요",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let kind_owned = kind.to_string();
+        let name_for_msg = trimmed.clone();
+        self.modal = ModalKind::None;
+        self.begin_busy(format!("Finishing GitFlow {kind_owned}..."), cx);
+        let rt = Arc::clone(&self.runtime);
+        let k_run = kind_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || match k_run.as_str() {
+                    "feature" => GitFlow::finish_feature(&engine, &trimmed, true),
+                    "release" => GitFlow::finish_release(&engine, &trimmed),
+                    _ => GitFlow::finish_hotfix(&engine, &trimmed),
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                app.refresh_repo_by_path(&root, cx);
+                match res {
+                    Ok(Ok(())) => app.notify_toast(
+                        ToastKind::Success,
+                        format!("Finished GitFlow {kind_owned} '{name_for_msg}'"),
+                        cx,
+                    ),
+                    Ok(Err(e)) => {
+                        app.notify_toast(ToastKind::Error, format!("GitFlow finish failed: {e}"), cx)
                     }
                     Err(e) => app.notify_toast(ToastKind::Error, format!("GitFlow task error: {e}"), cx),
                 }
@@ -4703,21 +4978,119 @@ impl GitHedgehogApp {
         else {
             return;
         };
-        let Some(repo) = self.active_repo_mut() else {
-            self.notify_toast(ToastKind::Error, "Open target repository first", cx);
+        let Some(repo) = self.active_repo() else {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language
+                    .t("Open target repository first", "먼저 대상 저장소를 열어 주세요"),
+                cx,
+            );
             return;
         };
-        match repo.engine.apply_patch(&patch.patch_content) {
-            Ok(_) => {
-                self.refresh_active_repo(cx);
-                self.notify_toast(
-                    ToastKind::Success,
-                    format!("Applied Cloud Patch '{}' ({})", patch.title, patch.share_code),
-                    cx,
-                );
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Apply patch failed: {e}"), cx),
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let content = patch.patch_content;
+        let title = patch.title;
+        let code = patch.share_code;
+        self.begin_busy(self.language.t("Applying patch...", "패치 적용 중..."), cx);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.apply_patch(&content)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            format!("Applied Cloud Patch '{title}' ({code})"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Apply patch failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Apply patch task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn confirm_delete_workspace(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(ws) = self.workspaces.get(idx) {
+            self.modal = ModalKind::ConfirmCloudDelete {
+                is_workspace: true,
+                id: ws.id.clone(),
+                title: ws.name.clone(),
+            };
+            cx.notify();
         }
+    }
+
+    pub fn confirm_delete_cloud_patch(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(cp) = self.cloud_patches.get(idx) {
+            self.modal = ModalKind::ConfirmCloudDelete {
+                is_workspace: false,
+                id: cp.id.clone(),
+                title: cp.title.clone(),
+            };
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_cloud_delete(&mut self, is_workspace: bool, id: String, cx: &mut Context<Self>) {
+        self.modal = ModalKind::None;
+        let session = self
+            .auth_session
+            .clone()
+            .unwrap_or_else(AuthSession::offline_local);
+        let cfg = self.backend_config.clone();
+        let attempt_id = self.auth_attempt_id;
+        let id_del = id.clone();
+        self.begin_busy(self.language.t("Deleting...", "삭제 중..."), cx);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let client = CloudClient::new(cfg);
+                    if is_workspace {
+                        client.delete_workspace(&session, &id_del).await
+                    } else {
+                        client.delete_cloud_patch(&session, &id_del).await
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                if app.auth_attempt_id != attempt_id {
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        if is_workspace {
+                            app.workspaces.retain(|w| w.id != id);
+                            app.notify_toast(
+                                ToastKind::Info,
+                                app.language.t("Workspace deleted", "워크스페이스를 삭제했습니다"),
+                                cx,
+                            );
+                        } else {
+                            app.cloud_patches.retain(|p| p.id != id);
+                            if app.expanded_patch_id.as_deref() == Some(id.as_str()) {
+                                app.expanded_patch_id = None;
+                            }
+                            app.notify_toast(
+                                ToastKind::Info,
+                                app.language.t("Patch deleted", "패치를 삭제했습니다"),
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Delete failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 }
 

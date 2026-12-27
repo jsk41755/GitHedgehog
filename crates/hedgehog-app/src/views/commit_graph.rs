@@ -6,7 +6,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hedgehog_core::{CommitNode, EdgeKind, GitRef, RefKind, ResetMode};
@@ -92,6 +92,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                         .child(if repo.loading_history {app.language.t("Searching...", "검색 중...").to_string()} else {format!("{commits_len} commits")}),
                                 )
                                 .when(repo.summary.state != hedgehog_core::RepoState::Clean, |el| {
+                                    let l = app.language;
                                     el.child(
                                         div()
                                             .px_2()
@@ -102,6 +103,25 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xFFFFFF))
                                             .child(repo.summary.state.label()),
+                                    )
+                                    .child(
+                                        Button::new("hist-op-continue")
+                                            .primary()
+                                            .xsmall()
+                                            .disabled(has_conflicts)
+                                            .label(l.t("Continue", "계속"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.continue_repo_operation(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("hist-op-abort")
+                                            .danger()
+                                            .xsmall()
+                                            .label(l.t("Abort", "중단"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.abort_repo_operation(cx);
+                                            })),
                                     )
                                 }),
                         )
@@ -640,6 +660,7 @@ fn render_commit_row(
     let ctx_oid = full_oid;
     let ctx_short = short_oid.clone();
     let ctx_subject = subject.clone();
+    let ctx_body = commit.body.clone();
 
     h_flex()
         .id(("commit-row", idx))
@@ -671,6 +692,7 @@ fn render_commit_row(
                     commit_oid: ctx_oid.clone(),
                     short_oid: ctx_short.clone(),
                     subject: ctx_subject.clone(),
+                    body: ctx_body.clone(),
                     position: event.position,
                 });
                 cx.notify();
@@ -999,6 +1021,21 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .text_color(p.text_primary)
                                 .child(commit.subject.clone()),
                         )
+                        .when(!commit.body.trim().is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .id("commit-detail-body")
+                                    .max_h(px(64.))
+                                    .overflow_y_scroll()
+                                    .px_1p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(p.bg_panel)
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .child(commit.body.trim().to_string()),
+                            )
+                        })
                         .child(div().text_xs().text_color(p.text_muted).child(format!(
                             "Author: {} <{}>",
                             commit.author_name, commit.author_email
