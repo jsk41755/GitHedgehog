@@ -1810,19 +1810,40 @@ impl GitHedgehogApp {
 
     pub fn discard_file(&mut self, path: &str, is_untracked: bool, cx: &mut Context<Self>) {
         if let Some(repo) = self.active_repo_mut() {
-            if !is_untracked && let Ok(patch) = repo.engine.run_git(&["diff", "--no-color", "--", path]) {
-                repo.undo.push(
-                    format!("Discard {path}"),
-                    UndoActionKind::DiscardPatch {
-                        file_path: path.to_string(),
-                        patch,
-                    },
-                );
-            }
+            let patch = if is_untracked {
+                None
+            } else {
+                repo.engine
+                    .run_git(&[
+                        "--literal-pathspecs",
+                        "diff",
+                        "--binary",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--no-color",
+                        "--",
+                        path,
+                    ])
+                    .ok()
+                    .filter(|p| !p.is_empty() && !p.contains('\u{fffd}') && p.len() <= 2 * 1024 * 1024)
+            };
             match repo.engine.discard_file(path, is_untracked) {
                 Ok(_) => {
+                    if let Some(patch) = patch {
+                        repo.undo.push(
+                            format!("Discard {path}"),
+                            UndoActionKind::DiscardPatch {
+                                file_path: path.to_owned(),
+                                patch,
+                            },
+                        );
+                    }
                     self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Info, format!("Discarded {path} (Undo available)"), cx);
+                    self.notify_toast(
+                        ToastKind::Info,
+                        format!("{} {path}", self.language.t("Discarded", "변경 사항 버림")),
+                        cx,
+                    );
                 }
                 Err(e) => self.notify_toast(ToastKind::Error, format!("Discard failed: {e}"), cx),
             }
@@ -1930,6 +1951,7 @@ impl GitHedgehogApp {
                     repo.undo.push(
                         format!("Commit '{summary}'"),
                         UndoActionKind::Commit {
+                            branch: repo.summary.head_branch.clone(),
                             prev_oid,
                             commit_oid: new_oid,
                             message: full_msg,
@@ -2269,7 +2291,8 @@ impl GitHedgehogApp {
                 app.loading_repo_label = None;
                 match res {
                     Ok(Ok(_)) => {
-                        if !prev_oid.is_empty()
+                        if mode != ResetMode::Hard
+                            && !prev_oid.is_empty()
                             && let Some(repo) = app
                                 .open_repos
                                 .iter_mut()
@@ -2278,6 +2301,8 @@ impl GitHedgehogApp {
                             repo.undo.push(
                                 format!("Reset ({mode:?}) to {short}"),
                                 UndoActionKind::Reset {
+                                    branch: repo.summary.head_branch.clone(),
+                                    mode,
                                     prev_oid,
                                     target_oid: oid_owned,
                                 },

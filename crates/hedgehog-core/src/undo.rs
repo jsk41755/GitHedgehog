@@ -1,6 +1,6 @@
 use crate::error::{HedgehogError, Result};
 use crate::git_exec::GitEngine;
-use crate::models::ResetMode;
+use crate::models::{RepoState, ResetMode};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -15,6 +15,7 @@ pub enum UndoActionKind {
     Commit {
         prev_oid: String,
         commit_oid: String,
+        branch: Option<String>,
         message: String,
     },
     DeleteBranch {
@@ -24,6 +25,8 @@ pub enum UndoActionKind {
     Reset {
         prev_oid: String,
         target_oid: String,
+        branch: Option<String>,
+        mode: ResetMode,
     },
     DiscardPatch {
         file_path: String,
@@ -79,55 +82,371 @@ impl UndoManager {
     }
 
     pub fn undo(&mut self, engine: &GitEngine) -> Result<String> {
-        let entry = self.undo_stack.pop_back().ok_or(HedgehogError::NothingToUndo)?;
-        match &entry.action {
-            UndoActionKind::Checkout { from_ref, .. } => {
-                engine.checkout(from_ref)?;
-            }
-            UndoActionKind::Commit { prev_oid, .. } => {
-                engine.reset(prev_oid, ResetMode::Soft)?;
-            }
-            UndoActionKind::DeleteBranch {
-                branch_name,
-                branch_oid,
-            } => {
-                engine.create_branch(branch_name, Some(branch_oid), false)?;
-            }
-            UndoActionKind::Reset { prev_oid, .. } => {
-                engine.reset(prev_oid, ResetMode::Mixed)?;
-            }
-            UndoActionKind::DiscardPatch { patch, .. } => {
-                if !patch.trim().is_empty() {
-                    engine.apply_patch(patch)?;
-                }
-            }
-        }
-        let label = entry.label.clone();
-        self.redo_stack.push_back(entry);
-        Ok(format!("Undone: {label}"))
+        self.replay(engine, false)
     }
 
     pub fn redo(&mut self, engine: &GitEngine) -> Result<String> {
-        let entry = self.redo_stack.pop_back().ok_or(HedgehogError::NothingToRedo)?;
-        match &entry.action {
-            UndoActionKind::Checkout { to_ref, .. } => {
-                engine.checkout(to_ref)?;
+        self.replay(engine, true)
+    }
+
+    fn replay(&mut self, engine: &GitEngine, redo: bool) -> Result<String> {
+        let (source, destination, empty, verb) = if redo {
+            (
+                &mut self.redo_stack,
+                &mut self.undo_stack,
+                HedgehogError::NothingToRedo,
+                "Redone",
+            )
+        } else {
+            (
+                &mut self.undo_stack,
+                &mut self.redo_stack,
+                HedgehogError::NothingToUndo,
+                "Undone",
+            )
+        };
+        // Do not consume the user's recovery history if Git rejects this operation.
+        source.back().ok_or(empty)?.action.replay(engine, redo)?;
+        let entry = source.pop_back().expect("entry checked above");
+        let report = format!("{verb}: {}", entry.label);
+        destination.push_back(entry);
+        Ok(report)
+    }
+}
+
+fn current_branch(engine: &GitEngine) -> Result<Option<String>> {
+    let name = engine.run_git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+    Ok((name.trim() != "HEAD").then(|| name.trim().to_owned()))
+}
+
+fn verify_head(engine: &GitEngine, oid: &str, branch: &Option<String>) -> Result<()> {
+    if engine.run_git(&["rev-parse", "--verify", "HEAD"])?.trim() != oid || &current_branch(engine)? != branch
+    {
+        return Err(HedgehogError::InvalidOperation(
+            "HEAD or the current branch changed since this operation".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_index(engine: &GitEngine, oid: &str) -> Result<()> {
+    engine
+        .run_git(&[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--quiet",
+            "--ignore-submodules=none",
+            oid,
+            "--",
+        ])
+        .map_err(|_| {
+            HedgehogError::InvalidOperation("Staged files no longer match the recorded state".into())
+        })?;
+    Ok(())
+}
+
+fn checkout(engine: &GitEngine, expected: &str, target: &str) -> Result<()> {
+    let is_branch = |name: &str| {
+        engine
+            .run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")])
+            .is_ok()
+    };
+    let resolve = |name: &str| {
+        engine.run_git(&[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{name}^{{commit}}"),
+        ])
+    };
+    let matches = match current_branch(engine)? {
+        Some(branch) => branch == expected,
+        None => !is_branch(expected) && resolve("HEAD")? == resolve(expected)?,
+    };
+    if !matches {
+        return Err(HedgehogError::InvalidOperation(
+            "Checkout target has changed".into(),
+        ));
+    }
+    // Unlike checkout, switch cannot restore a similarly named working file
+    // if the recorded branch was deleted outside the app.
+    if is_branch(target) {
+        engine.run_git(&["switch", "--no-guess", "--", target])?;
+    } else {
+        engine.run_git(&["switch", "--detach", "--", resolve(target)?.trim()])?;
+    }
+    Ok(())
+}
+
+impl UndoActionKind {
+    fn replay(&self, engine: &GitEngine, redo: bool) -> Result<()> {
+        if engine.detect_repo_state() != RepoState::Clean {
+            return Err(HedgehogError::InvalidOperation(
+                "Finish the current Git operation first".into(),
+            ));
+        }
+        match self {
+            Self::Checkout { from_ref, to_ref } => {
+                if redo {
+                    checkout(engine, from_ref, to_ref)?;
+                } else {
+                    checkout(engine, to_ref, from_ref)?;
+                }
             }
-            UndoActionKind::Commit { message, .. } => {
-                engine.commit(message, false, false)?;
+            Self::Commit {
+                prev_oid,
+                commit_oid,
+                branch,
+                ..
+            } => {
+                let (expected, target) = if redo {
+                    (prev_oid, commit_oid)
+                } else {
+                    (commit_oid, prev_oid)
+                };
+                verify_head(engine, expected, branch)?;
+                // A stale pre-commit summary must never skip unrelated commits.
+                if engine
+                    .run_git(&[
+                        "rev-parse",
+                        "--verify",
+                        "--end-of-options",
+                        &format!("{commit_oid}^1"),
+                    ])?
+                    .trim()
+                    != prev_oid
+                {
+                    return Err(HedgehogError::InvalidOperation(
+                        "The recorded commit parent changed".into(),
+                    ));
+                }
+                if redo {
+                    verify_index(engine, commit_oid)?;
+                }
+                // Restore the original object, including its signature, author,
+                // timestamps and parents, without creating another commit.
+                engine.reset(target, ResetMode::Soft)?;
             }
-            UndoActionKind::DeleteBranch { branch_name, .. } => {
-                engine.delete_branch(branch_name, true)?;
+            Self::DeleteBranch {
+                branch_name,
+                branch_oid,
+            } => {
+                if redo {
+                    let tip = engine.run_git(&[
+                        "show-ref",
+                        "--verify",
+                        "--hash",
+                        &format!("refs/heads/{branch_name}"),
+                    ])?;
+                    if tip.trim() != branch_oid {
+                        return Err(HedgehogError::InvalidOperation(
+                            "The restored branch has moved".into(),
+                        ));
+                    }
+                    engine.run_git(&["branch", "-d", "--", branch_name])?;
+                } else {
+                    engine.run_git(&["branch", "--", branch_name, branch_oid])?;
+                }
             }
-            UndoActionKind::Reset { target_oid, .. } => {
-                engine.reset(target_oid, ResetMode::Mixed)?;
+            Self::Reset {
+                prev_oid,
+                target_oid,
+                branch,
+                mode,
+            } => {
+                let (expected, target) = if redo {
+                    (prev_oid, target_oid)
+                } else {
+                    (target_oid, prev_oid)
+                };
+                verify_head(engine, expected, branch)?;
+                match mode {
+                    ResetMode::Hard => {
+                        return Err(HedgehogError::InvalidOperation(
+                            "Cannot replay a hard reset".into(),
+                        ));
+                    }
+                    ResetMode::Mixed => verify_index(engine, expected)?,
+                    ResetMode::Soft => {}
+                }
+                engine.reset(target, *mode)?;
             }
-            UndoActionKind::DiscardPatch { file_path, .. } => {
-                engine.discard_file(file_path, false)?;
+            Self::DiscardPatch { patch, .. } => {
+                // Never use --3way (writes the index) or checkout (discards
+                // subsequent edits). Git fails atomically on conflicting hunks.
+                let mut args = vec!["-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn"];
+                if redo {
+                    args.push("--reverse");
+                }
+                engine.run_git_with_stdin(&args, patch)?;
             }
         }
-        let label = entry.label.clone();
-        self.undo_stack.push_back(entry);
-        Ok(format!("Redone: {label}"))
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo() -> GitEngine {
+        let path = std::env::temp_dir().join(format!("hedgehog_undo_{}", uuid::Uuid::new_v4()));
+        let engine = GitEngine::init_repo(path, "main").unwrap();
+        for (key, value) in [
+            ("user.name", "Hedgehog CI"),
+            ("user.email", "ci@git-hedgehog.app"),
+            ("commit.gpgSign", "false"),
+            ("core.autocrlf", "false"),
+        ] {
+            engine.run_git(&["config", key, value]).unwrap();
+        }
+        std::fs::write(engine.repo_path.join("file"), "first\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+        engine
+    }
+
+    fn oid(engine: &GitEngine, name: &str) -> String {
+        engine
+            .run_git(&["rev-parse", "--verify", name])
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn commit(engine: &GitEngine) -> String {
+        engine.write_working_file("file", "second\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("second", false, false).unwrap();
+        oid(engine, "HEAD")
+    }
+
+    #[test]
+    fn commit_replay_checks_branch_head_and_index_and_retains_failed_entries() {
+        let engine = repo();
+        let prev_oid = oid(&engine, "HEAD");
+        let commit_oid = commit(&engine);
+        let mut history = UndoManager::new();
+        history.push(
+            "commit",
+            UndoActionKind::Commit {
+                prev_oid: prev_oid.clone(),
+                commit_oid: commit_oid.clone(),
+                branch: Some("main".into()),
+                message: "must not create another commit".into(),
+            },
+        );
+        engine.create_branch("other", None, true).unwrap();
+        assert!(history.undo(&engine).is_err());
+        assert_eq!(history.next_undo_label(), Some("commit"));
+        engine.checkout("main").unwrap();
+        engine
+            .run_git(&["commit", "--allow-empty", "-m", "external"])
+            .unwrap();
+        assert!(history.undo(&engine).is_err());
+        assert_eq!(oid(&engine, "HEAD^"), commit_oid);
+        engine.reset(&commit_oid, ResetMode::Soft).unwrap();
+        history.undo(&engine).unwrap();
+        assert_eq!(oid(&engine, "HEAD"), prev_oid);
+
+        engine.unstage_all().unwrap();
+        assert!(history.redo(&engine).is_err());
+        assert_eq!(history.next_redo_label(), Some("commit"));
+        assert_eq!(oid(&engine, "HEAD"), prev_oid);
+        engine.stage_all().unwrap();
+        history.redo(&engine).unwrap();
+        assert_eq!(oid(&engine, "HEAD"), commit_oid);
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn mixed_reset_replay_preserves_new_staged_changes() {
+        let engine = repo();
+        let target_oid = oid(&engine, "HEAD");
+        let prev_oid = commit(&engine);
+        let mut history = UndoManager::new();
+        let mode = ResetMode::Mixed;
+        engine.reset(&target_oid, mode).unwrap();
+        history.push(
+            "reset",
+            UndoActionKind::Reset {
+                prev_oid: prev_oid.clone(),
+                target_oid: target_oid.clone(),
+                branch: Some("main".into()),
+                mode,
+            },
+        );
+        engine.stage_all().unwrap();
+        assert!(history.undo(&engine).is_err());
+        assert_eq!(oid(&engine, "HEAD"), target_oid);
+        assert_eq!(oid(&engine, ":file"), oid(&engine, &format!("{prev_oid}:file")));
+        engine.unstage_all().unwrap();
+        history.undo(&engine).unwrap();
+        assert_eq!(oid(&engine, "HEAD"), prev_oid);
+        history.redo(&engine).unwrap();
+        assert_eq!(oid(&engine, "HEAD"), target_oid);
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn redo_refuses_to_delete_a_restored_branch_that_has_moved() {
+        let engine = repo();
+        let branch_oid = oid(&engine, "HEAD");
+        let next = commit(&engine);
+        let mut history = UndoManager::new();
+        history.push(
+            "delete",
+            UndoActionKind::DeleteBranch {
+                branch_name: "restored".into(),
+                branch_oid,
+            },
+        );
+        history.undo(&engine).unwrap();
+        history.redo(&engine).unwrap();
+        history.undo(&engine).unwrap();
+        engine.run_git(&["branch", "-f", "restored", &next]).unwrap();
+        assert!(history.redo(&engine).is_err());
+        assert_eq!(oid(&engine, "restored"), next);
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn discard_replay_preserves_the_index_and_unrelated_edits() {
+        let engine = repo();
+        let base = "staged\n1\n2\n3\n4\n5\n6\n7\n8\n";
+        let modified = base.replace("staged", "unstaged");
+        engine.write_working_file("file", base).unwrap();
+        engine.stage_all().unwrap();
+        engine.write_working_file("file", &modified).unwrap();
+        let patch = engine
+            .run_git(&["diff", "--binary", "--no-color", "--", "file"])
+            .unwrap();
+        engine.discard_file("file", false).unwrap();
+        let mut history = UndoManager::new();
+        history.push(
+            "discard",
+            UndoActionKind::DiscardPatch {
+                file_path: "file".into(),
+                patch,
+            },
+        );
+        history.undo(&engine).unwrap();
+        assert_eq!(engine.run_git(&["show", ":file"]).unwrap(), base);
+        assert_eq!(engine.read_working_file("file").unwrap(), modified);
+        engine
+            .write_working_file("file", &modified.replace('8', "later"))
+            .unwrap();
+        history.redo(&engine).unwrap();
+        assert_eq!(
+            engine.read_working_file("file").unwrap(),
+            base.replace('8', "later")
+        );
+        assert_eq!(engine.run_git(&["show", ":file"]).unwrap(), base);
+        engine.write_working_file("file", "conflict\n").unwrap();
+        assert!(history.undo(&engine).is_err());
+        assert_eq!(engine.read_working_file("file").unwrap(), "conflict\n");
+        assert!(history.can_undo());
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
     }
 }
