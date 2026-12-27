@@ -128,6 +128,10 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                 DestructiveAction::Hunk {path, index, ..} => (
                     l.t("Discard this hunk?", "이 변경 구간을 버릴까요?"), format!("{path} #{}", index+1),
                     l.t("This will remove the selected changes from disk.", "선택한 변경 구간을 디스크에서 제거합니다.")),
+                DestructiveAction::RemoveRemote(remote) => (
+                    l.t("Remove this remote?", "이 원격 저장소 연결을 삭제할까요?"), remote.name,
+                    l.t("This removes local remote-tracking refs and related configuration. The server repository stays intact.",
+                        "로컬의 원격 추적 브랜치와 연결 설정이 삭제됩니다. 서버의 저장소는 유지됩니다.")),
                 DestructiveAction::HardReset {oid, ..} => (
                     l.t("Hard reset to this commit?", "이 커밋으로 하드 리셋할까요?"), oid,
                     l.t("Staged and unstaged changes will be lost. This cannot be undone.",
@@ -207,6 +211,26 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             app,
             cx,
             move |this, primary, _, cx| this.create_branch(&primary, from_ref.as_deref(), cx),
+        )
+        .into_any_element(),
+        ModalKind::AddRemote { root } => render_two_input_modal(
+            app.language.t("Add Remote", "원격 저장소 추가"),
+            app.language.t("Remote name", "원격 저장소 이름"),
+            app.language.t(
+                "URL or local path without credentials",
+                "인증 정보가 없는 URL 또는 로컬 경로",
+            ),
+            app.language.t("Add", "추가"),
+            app,
+            cx,
+            move |this, name, url, cx| {
+                this.update_repo_config(
+                    &root,
+                    this.language.t("Remote added", "원격 저장소를 추가했습니다"),
+                    move |engine| engine.add_remote(name.trim(), url.trim()),
+                    cx,
+                )
+            },
         )
         .into_any_element(),
         ModalKind::CreateTag { target_oid } => render_two_input_modal(

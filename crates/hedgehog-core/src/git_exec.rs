@@ -325,13 +325,16 @@ impl GitEngine {
         let out = self.run_git(&["remote", "-v"])?;
         let mut map: HashMap<String, RemoteInfo> = HashMap::new();
         for line in out.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 3 {
+            // Only the tab and final direction marker are delimiters. A
+            // local remote's path can contain spaces and parentheses.
+            let Some((name, rest)) = line.split_once('\t') else {
                 continue;
-            }
-            let name = parts[0].to_string();
-            let url = parts[1].to_string();
-            let dir = parts[2];
+            };
+            let Some((url, dir)) = rest.rsplit_once(" (") else {
+                continue;
+            };
+            let name = name.to_owned();
+            let url = url.to_owned();
             let entry = map.entry(name.clone()).or_insert(RemoteInfo {
                 name,
                 fetch_url: url.clone(),
@@ -349,12 +352,35 @@ impl GitEngine {
     }
 
     pub fn add_remote(&self, name: &str, url: &str) -> Result<()> {
-        self.run_git(&["remote", "add", name, url])?;
+        let embedded_credentials = url.split_once("://").is_some_and(|(scheme, rest)| {
+            let host = rest.split('/').next().unwrap_or_default();
+            host.split_once('@').is_some_and(|(user, _)| {
+                user.contains(':')
+                    || scheme.eq_ignore_ascii_case("https")
+                    || scheme.eq_ignore_ascii_case("http")
+            })
+        });
+        if [name, url]
+            .iter()
+            .any(|v| v.is_empty() || v.starts_with('-') || v.chars().any(char::is_control))
+            || name == "."
+            || embedded_credentials
+        {
+            return Err(HedgehogError::InvalidOperation(
+                "Enter a remote name and a URL without embedded credentials".into(),
+            ));
+        }
+        self.run_git(&["remote", "add", "--", name, url])?;
         Ok(())
     }
 
-    pub fn remove_remote(&self, name: &str) -> Result<()> {
-        self.run_git(&["remote", "remove", name])?;
+    pub fn remove_remote(&self, expected: &RemoteInfo) -> Result<()> {
+        if !self.list_remotes()?.contains(expected) {
+            return Err(HedgehogError::InvalidOperation(
+                "Remote changed. Refresh before removing it.".into(),
+            ));
+        }
+        self.run_git(&["remote", "remove", "--", &expected.name])?;
         Ok(())
     }
 

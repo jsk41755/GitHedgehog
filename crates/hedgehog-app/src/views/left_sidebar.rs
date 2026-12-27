@@ -420,12 +420,20 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         }
                     }
 
-                    el.children(grouped.into_iter().enumerate().map(|(g_idx, group)| {
+                    el.child(
+                        Button::new("remote-add")
+                            .ghost()
+                            .xsmall()
+                            .label(l.t("+ Add remote", "+ 원격 저장소 추가"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_add_remote(window, cx))),
+                    )
+                    .children(grouped.into_iter().enumerate().map(|(g_idx, group)| {
                         let RemoteGroup {
                             name: remote_name,
                             url: remote_url,
                             branches,
                         } = group;
+                        let remove_name = remote_name.clone();
                         let branch_rows: Vec<AnyElement> = branches
                             .into_iter()
                             .map(|(i, b)| {
@@ -523,7 +531,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     .pr_2()
                                     .gap_1p5()
                                     .items_center()
-                                    .when(!remote_url.is_empty(), |row| {
+                                    .when(!remote_url.is_empty() && !remote_url.contains('@'), |row| {
                                         let url_tip = format!(
                                             "{}: {remote_url}",
                                             l.t("Remote repository", "원격 저장소")
@@ -549,7 +557,18 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.text_muted)
                                             .child(remote_name),
-                                    ),
+                                    )
+                                    .when(!remote_url.is_empty(), |row| {
+                                        row.child(
+                                            Button::new(("remote-remove", g_idx))
+                                                .ghost()
+                                                .xsmall()
+                                                .label(l.t("Remove", "삭제"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_remove_remote(&remove_name, cx)
+                                                })),
+                                        )
+                                    }),
                             )
                             .children(branch_rows)
                     }))

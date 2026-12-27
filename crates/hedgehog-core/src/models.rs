@@ -67,7 +67,7 @@ pub struct GitRef {
     pub behind: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteInfo {
     pub name: String,
     pub fetch_url: String,

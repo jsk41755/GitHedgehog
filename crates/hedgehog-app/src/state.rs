@@ -54,6 +54,7 @@ pub enum DiffViewMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DestructiveAction {
+    RemoveRemote(RemoteInfo),
     Discard {
         path: String,
         untracked: bool,
@@ -75,6 +76,9 @@ pub enum ModalKind {
     None,
     LoginGate,
     CloneRepo,
+    AddRemote {
+        root: PathBuf,
+    },
     Reword {
         index: usize,
     },
@@ -1978,6 +1982,13 @@ impl GitHedgehogApp {
             return;
         };
         match action {
+            DestructiveAction::RemoveRemote(remote) => self.update_repo_config(
+                &root,
+                self.language
+                    .t("Remote removed", "원격 저장소 연결을 삭제했습니다"),
+                move |engine| engine.remove_remote(&remote),
+                cx,
+            ),
             DestructiveAction::HardReset {
                 oid,
                 prev_oid,
@@ -2703,6 +2714,65 @@ impl GitHedgehogApp {
         .detach();
     }
 
+    pub fn update_repo_config(
+        &mut self,
+        root: &std::path::Path,
+        success: &'static str,
+        operation: impl FnOnce(&GitEngine) -> hedgehog_core::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.active_repo().filter(|r| r.engine.repo_path == root) else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        self.is_busy = true;
+        self.busy_label = self
+            .language
+            .t("Updating repository settings...", "저장소 설정 변경 중...")
+            .into();
+        self.modal = ModalKind::None;
+        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || operation(&engine)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_busy = false;
+                app.busy_label.clear();
+                app.refresh_active_repo(cx);
+                match res {
+                    Ok(Ok(())) => app.notify_toast(ToastKind::Success, success, cx),
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, e.to_string(), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, e.to_string(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_add_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let name = if repo.remotes.is_empty() { "origin" } else { "" };
+        self.modal = ModalKind::AddRemote {
+            root: repo.engine.repo_path.clone(),
+        };
+        self.modal_primary_input
+            .update(cx, |s, cx| s.set_value(name, window, cx));
+        self.modal_secondary_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn confirm_remove_remote(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(remote) = self
+            .active_repo()
+            .and_then(|r| r.remotes.iter().find(|remote| remote.name == name))
+        {
+            self.ask_confirmation(DestructiveAction::RemoveRemote(remote.clone()), cx);
+        }
+    }
+
     pub fn open_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else { return };
         let Some(head) = repo.refs.iter().find(|r| r.is_current) else {
@@ -2717,14 +2787,7 @@ impl GitHedgehogApp {
             return;
         };
         if repo.remotes.is_empty() {
-            self.notify_toast(
-                ToastKind::Error,
-                self.language.t(
-                    "Add a remote before pushing.",
-                    "Push하려면 원격 저장소를 먼저 추가하세요.",
-                ),
-                cx,
-            );
+            self.open_add_remote(window, cx);
             return;
         }
         let branch = head.full_name.trim_start_matches("refs/heads/").to_owned();

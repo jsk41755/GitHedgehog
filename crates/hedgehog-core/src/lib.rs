@@ -114,6 +114,27 @@ mod integration_tests {
     }
 
     #[test]
+    fn remote_preserves_local_paths_and_checks_changes_before_removal() {
+        let engine = file_test_repo();
+        for (name, url) in [
+            ("-f", "path"),
+            ("origin", "-f"),
+            ("origin", "https://user:pass@example.com/x"),
+        ] {
+            assert!(engine.add_remote(name, url).is_err());
+        }
+        let url = "../my git repo (local)";
+        engine.add_remote("origin", url).unwrap();
+        let remote = engine.list_remotes().unwrap().pop().unwrap();
+        assert_eq!(remote.fetch_url, url);
+        engine.run_git(&["remote", "set-url", "origin", "moved"]).unwrap();
+        assert!(engine.remove_remote(&remote).is_err());
+        engine.remove_remote(&engine.list_remotes().unwrap()[0]).unwrap();
+        assert!(engine.list_remotes().unwrap().is_empty());
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
     fn push_uses_selected_remote_and_preserves_tracking() {
         let engine = file_test_repo();
         engine
