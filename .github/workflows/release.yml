@@ -180,27 +180,20 @@ jobs:
 
   build-macos:
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit tests (host arch)
-        if: matrix.arch == 'arm64'
         run: cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
-      - name: Build macOS release binary (${{ matrix.target }})
-        run: cargo build --release --target ${{ matrix.target }} --bin git-hedgehog
-      - name: Assemble, sign & optionally notarize macOS .app bundle
+      - name: Build macOS arm64 & x86_64 release binaries
+        run: |
+          cargo build --release --target aarch64-apple-darwin --bin git-hedgehog
+          cargo build --release --target x86_64-apple-darwin --bin git-hedgehog
+      - name: Assemble, sign & optionally notarize macOS .app bundles
         shell: bash
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
@@ -210,19 +203,11 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
+          set -euo pipefail
           VER="${{ needs.prepare.outputs.version }}"
           CLEAN_VER="${{ needs.prepare.outputs.clean_version }}"
-          APP="dist/GitHedgehog.app"
-          ZIP_OUT="dist/GitHedgehog-${VER}-macos-${{ matrix.arch }}.zip"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/git-hedgehog" "$APP/Contents/MacOS/git-hedgehog"
-          chmod +x "$APP/Contents/MacOS/git-hedgehog"
-          cp assets/packaging/macos/Info.plist "$APP/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${CLEAN_VER}" "$APP/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${CLEAN_VER}" "$APP/Contents/Info.plist"
-          cp LICENSE NOTICE "$APP/Contents/Resources/"
 
-          # Build full Retina macOS .icns iconset from app-icon.png
+          # Build full Retina macOS .icns iconset once from app-icon.png
           ICONSET="dist/AppIcon.iconset"
           mkdir -p "$ICONSET"
           sips -z 16 16     assets/icons/app-icon.png --out "$ICONSET/icon_16x16.png"
@@ -235,7 +220,7 @@ jobs:
           sips -z 512 512   assets/icons/app-icon.png --out "$ICONSET/icon_256x256@2x.png"
           sips -z 512 512   assets/icons/app-icon.png --out "$ICONSET/icon_512x512.png"
           sips -z 1024 1024 assets/icons/app-icon.png --out "$ICONSET/icon_512x512@2x.png"
-          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+          iconutil -c icns "$ICONSET" -o "dist/AppIcon.icns"
 
           if [[ -n "$MACOS_CERT_P12_BASE64" && -n "$MACOS_SIGNING_IDENTITY" ]]; then
             KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
@@ -246,32 +231,55 @@ jobs:
             security unlock-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
             security import "$CERT_P12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
             security list-keychain -d user -s "$KEYCHAIN"
-            codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$APP"
-            ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
-            if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
-              xcrun notarytool submit "$ZIP_OUT" \
-                --apple-id "$APPLE_ID" \
-                --team-id "$APPLE_TEAM_ID" \
-                --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-                --wait
-              xcrun stapler staple "$APP"
-              rm -f "$ZIP_OUT"
+            rm -f "$CERT_P12"
+          fi
+
+          for pair in "arm64:aarch64-apple-darwin" "x86_64:x86_64-apple-darwin"; do
+            ARCH="${pair%%:*}"
+            TARGET="${pair#*:}"
+            APP="dist/stage-${ARCH}/GitHedgehog.app"
+            ZIP_OUT="dist/GitHedgehog-${VER}-macos-${ARCH}.zip"
+            rm -rf "dist/stage-${ARCH}"
+            mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+            cp "target/${TARGET}/release/git-hedgehog" "$APP/Contents/MacOS/git-hedgehog"
+            chmod +x "$APP/Contents/MacOS/git-hedgehog"
+            cp assets/packaging/macos/Info.plist "$APP/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${CLEAN_VER}" "$APP/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${CLEAN_VER}" "$APP/Contents/Info.plist"
+            cp LICENSE NOTICE "$APP/Contents/Resources/"
+            cp "dist/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+
+            if [[ -n "$MACOS_CERT_P12_BASE64" && -n "$MACOS_SIGNING_IDENTITY" ]]; then
+              codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$APP"
+              ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
+              if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+                xcrun notarytool submit "$ZIP_OUT" \
+                  --apple-id "$APPLE_ID" \
+                  --team-id "$APPLE_TEAM_ID" \
+                  --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                  --wait
+                xcrun stapler staple "$APP"
+                rm -f "$ZIP_OUT"
+                ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
+              fi
+            else
+              codesign --force --deep --sign - "$APP"
               ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
             fi
-            rm -f "$CERT_P12"
-          else
-            codesign --force --deep --sign - "$APP"
-            ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
-          fi
+          done
       - name: Attest macOS build provenance
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: dist/GitHedgehog-*-macos-${{ matrix.arch }}.zip
+          subject-path: |
+            dist/GitHedgehog-*-macos-arm64.zip
+            dist/GitHedgehog-*-macos-x86_64.zip
       - uses: actions/upload-artifact@v7
         with:
-          name: release-macos-${{ matrix.arch }}
-          path: dist/GitHedgehog-*-macos-${{ matrix.arch }}.zip
+          name: release-macos
+          path: |
+            dist/GitHedgehog-*-macos-arm64.zip
+            dist/GitHedgehog-*-macos-x86_64.zip
 
   publish-release:
     needs: [prepare, build-windows, build-linux, build-macos]
