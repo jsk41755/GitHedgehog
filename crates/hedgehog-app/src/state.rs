@@ -118,6 +118,23 @@ impl Default for SidebarSections {
     }
 }
 
+// A draft belongs to one path in one tab. Keep the disk snapshot independent
+// of the textarea so an external edit can never be mistaken for our draft.
+struct EditorDraft {
+    original: String,
+    input: Entity<TextareaState>,
+}
+
+fn editor_content(original: &str, disk: &str, edited: &str) -> Option<String> {
+    if disk != original || disk.contains('\0') || edited.contains('\0') {
+        return None;
+    }
+    if original.contains("\r\n") && !original.replace("\r\n", "").contains('\n') {
+        return Some(edited.replace("\r\n", "\n").replace('\n', "\r\n"));
+    }
+    Some(edited.to_owned())
+}
+
 pub struct OpenRepoTab {
     pub engine: GitEngine,
     pub summary: RepoSummary,
@@ -146,6 +163,7 @@ pub struct OpenRepoTab {
     pub active_file_diff: Option<FileDiff>,
     pub active_diff_staged: bool,
     pub active_diff_untracked: bool,
+    drafts: std::collections::HashMap<String, EditorDraft>,
     pub active_blame: Vec<BlameLine>,
 
     pub active_conflict: Option<ConflictFile>,
@@ -309,6 +327,7 @@ impl OpenRepoTab {
             active_file_diff: None,
             active_diff_staged: false,
             active_diff_untracked: false,
+            drafts: Default::default(),
             active_blame: Vec::new(),
             active_conflict: None,
             rebase_onto: String::new(),
@@ -437,6 +456,18 @@ impl OpenRepoTab {
         }
     }
 
+    pub fn editor_input(&self) -> Option<&Entity<TextareaState>> {
+        let diff = self.active_file_diff.as_ref().filter(|d| !d.is_binary)?;
+        Some(&self.drafts.get(&diff.path)?.input)
+    }
+
+    fn retain_unsaved_drafts(&mut self, cx: &App) {
+        self.drafts.retain(|_, draft| {
+            let text = draft.input.read(cx).value();
+            editor_content(&draft.original, &draft.original, &text).as_ref() != Some(&draft.original)
+        });
+    }
+
     pub fn github_owner_repo(&self) -> Option<(String, String)> {
         self.remotes
             .iter()
@@ -486,7 +517,6 @@ pub struct GitHedgehogApp {
     pub search_input: Entity<InputState>,
     pub commit_summary_input: Entity<InputState>,
     pub commit_body_input: Entity<TextareaState>,
-    pub editor_textarea: Entity<TextareaState>,
     pub terminal_input: Entity<InputState>,
     pub modal_primary_input: Entity<InputState>,
     pub modal_secondary_input: Entity<InputState>,
@@ -534,11 +564,6 @@ impl GitHedgehogApp {
             TextareaState::new(window, cx)
                 .placeholder("Extended commit description (optional)...")
                 .rows(2)
-        });
-        let editor_textarea = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Select a file to edit...")
-                .rows(22)
         });
         let terminal_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Enter git or shell command and press Enter...")
@@ -856,7 +881,6 @@ impl GitHedgehogApp {
             search_input,
             commit_summary_input,
             commit_body_input,
-            editor_textarea,
             terminal_input,
             modal_primary_input,
             modal_secondary_input,
@@ -1566,7 +1590,6 @@ impl GitHedgehogApp {
         path: String,
         staged: bool,
         untracked: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(repo) = self.open_repos.get_mut(self.active_repo_idx) else {
@@ -1574,7 +1597,10 @@ impl GitHedgehogApp {
         };
         match repo.engine.file_diff(&path, staged, untracked) {
             Ok(diff) => {
-                let raw_file = repo.engine.read_working_file(&path).unwrap_or_default();
+                repo.retain_unsaved_drafts(cx);
+                if repo.diff_mode == DiffViewMode::Editor {
+                    repo.diff_mode = DiffViewMode::Inline;
+                }
                 let blame = if !untracked {
                     repo.engine.blame_file(&path).unwrap_or_default()
                 } else {
@@ -1585,36 +1611,96 @@ impl GitHedgehogApp {
                 repo.active_diff_untracked = untracked;
                 repo.active_blame = blame;
                 repo.workspace_view = WorkspaceView::FileStatus;
-                self.editor_textarea
-                    .update(cx, |s, cx| s.set_value(raw_file, window, cx));
                 cx.notify();
             }
             Err(e) => self.notify_toast(ToastKind::Error, format!("Diff error: {e}"), cx),
         }
     }
 
-    pub fn save_editor_file(&mut self, cx: &mut Context<Self>) {
-        let content = self.editor_textarea.read(cx).value().to_string();
-        let path = self
-            .active_repo()
-            .and_then(|r| r.active_file_diff.as_ref().map(|d| d.path.clone()));
-        let Some(path) = path else {
+    pub fn set_diff_mode(&mut self, target: DiffViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        let l = self.language;
+        let Some(repo) = self.active_repo_mut() else {
             return;
         };
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.write_working_file(&path, &content) {
-                Ok(_) => {
-                    let staged = repo.active_diff_staged;
-                    let untracked = repo.active_diff_untracked;
-                    if let Ok(d) = repo.engine.file_diff(&path, staged, untracked) {
-                        repo.active_file_diff = Some(d);
-                    }
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(ToastKind::Success, format!("Saved {path}"), cx);
-                }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Save failed: {e}"), cx),
-            }
+        let Some(diff) = &repo.active_file_diff else {
+            return;
+        };
+        if target == DiffViewMode::Editor && !repo.drafts.contains_key(&diff.path) {
+            let text = repo.engine.read_working_file(&diff.path);
+            let Some(original) = text.ok().filter(|s| !diff.is_binary && !s.contains('\0')) else {
+                self.notify_toast(
+                    ToastKind::Error,
+                    l.t(
+                        "Only readable UTF-8 text files can be edited.",
+                        "읽을 수 있는 UTF-8 텍스트 파일만 편집할 수 있습니다.",
+                    ),
+                    cx,
+                );
+                return;
+            };
+            let input = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(22)
+                    .default_value(original.clone())
+            });
+            repo.drafts
+                .insert(diff.path.clone(), EditorDraft { original, input });
         }
+        repo.diff_mode = target;
+        cx.notify();
+    }
+
+    pub fn save_editor_file(&mut self, cx: &mut Context<Self>) {
+        let l = self.language;
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
+        let Some(diff) = repo.active_file_diff.as_ref().filter(|d| !d.is_binary) else {
+            return;
+        };
+        let path = diff.path.clone();
+        let Some(draft) = repo.drafts.get_mut(&path) else {
+            return;
+        };
+        let edited = draft.input.read(cx).value();
+        let Some(content) = repo
+            .engine
+            .read_working_file(&path)
+            .ok()
+            .and_then(|disk| editor_content(&draft.original, &disk, &edited))
+        else {
+            self.notify_toast(
+                ToastKind::Error,
+                l.t(
+                    "File changed or unreadable. Copy your edits before reloading.",
+                    "파일이 변경되었거나 읽을 수 없습니다. 편집 내용을 복사한 후 다시 불러오세요.",
+                ),
+                cx,
+            );
+            return;
+        };
+        if let Err(e) = repo.engine.write_working_file(&path, &content) {
+            self.notify_toast(
+                ToastKind::Error,
+                format!("{} {e}", l.t("Save failed", "저장 실패")),
+                cx,
+            );
+            return;
+        }
+        draft.original = content;
+        repo.active_blame.clear();
+        if let Ok(diff) = repo
+            .engine
+            .file_diff(&path, repo.active_diff_staged, repo.active_diff_untracked)
+        {
+            repo.active_file_diff = Some(diff);
+        }
+        self.refresh_active_repo(cx);
+        self.notify_toast(
+            ToastKind::Success,
+            format!("{} {path}", l.t("Saved", "저장 완료")),
+            cx,
+        );
     }
 
     pub fn stage_file(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -3113,4 +3199,20 @@ fn find_single_nested_git_repo(dir: &std::path::Path) -> Option<PathBuf> {
         return None;
     }
     GitEngine::open(&first).ok().map(|e| e.repo_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::editor_content;
+
+    #[test]
+    fn editor_rejects_changed_or_binary_files_and_preserves_crlf() {
+        assert_eq!(editor_content("old", "external", "edit"), None);
+        assert_eq!(editor_content("\0", "\0", ""), None);
+        assert_eq!(
+            editor_content("one\r\n", "one\r\n", "two\n").as_deref(),
+            Some("two\r\n")
+        );
+        assert_eq!(editor_content("one", "one", "two").as_deref(), Some("two"));
+    }
 }

@@ -312,8 +312,8 @@ fn render_file_row(
         })
         .hover(|s| s.bg(p.bg_hover))
         .cursor_pointer()
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.open_working_file_diff(p_open.clone(), staged, is_untracked, window, cx);
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_working_file_diff(p_open.clone(), staged, is_untracked, cx);
         }))
         .child(
             h_flex()

@@ -155,11 +155,8 @@ fn mode_btn(
 ) -> impl IntoElement {
     let btn = Button::new(id).xsmall().label(label);
     let btn = if active { btn.primary() } else { btn.ghost() };
-    btn.on_click(cx.listener(move |this, _, _, cx| {
-        if let Some(r) = this.active_repo_mut() {
-            r.diff_mode = target;
-        }
-        cx.notify();
+    btn.on_click(cx.listener(move |this, _, window, cx| {
+        this.set_diff_mode(target, window, cx);
     }))
 }
 
@@ -571,6 +568,9 @@ pub fn render_split_diff_readonly(
 
 fn render_file_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
+    let Some(input) = app.active_repo().and_then(|r| r.editor_input()) else {
+        return div().into_any_element();
+    };
     v_flex()
         .size_full()
         .p_3()
@@ -593,12 +593,8 @@ fn render_file_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                         .on_click(cx.listener(|this, _, _, cx| this.save_editor_file(cx))),
                 ),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .child(Textarea::new(&app.editor_textarea).h(px(420.))),
-        )
+        .child(div().flex_1().min_h_0().child(Textarea::new(input).h(px(420.))))
+        .into_any_element()
 }
 
 fn render_blame_view(
