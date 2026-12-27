@@ -59,6 +59,10 @@ pub struct GitRef {
     pub oid: String,
     pub is_current: bool,
     pub upstream: Option<String>,
+    #[serde(default)]
+    pub push_remote: Option<String>,
+    #[serde(default)]
+    pub push_branch: Option<String>,
     pub ahead: usize,
     pub behind: usize,
 }

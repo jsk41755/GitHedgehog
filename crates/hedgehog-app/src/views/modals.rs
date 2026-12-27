@@ -16,6 +16,103 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
 
     let body: AnyElement = match app.modal.clone() {
         ModalKind::None => return None,
+        ModalKind::Push {
+            root,
+            branch,
+            remote,
+            track,
+        } => {
+            let repo = app.active_repo().filter(|r| r.engine.repo_path == root)?;
+            let l = app.language;
+            let p = app.palette;
+            v_flex()
+                .w(px(470.))
+                .p_5()
+                .gap_3()
+                .rounded_xl()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("Push   {} / {branch}", repo.summary.name)),
+                )
+                .child(div().text_sm().child(l.t("Choose a remote", "원격 저장소 선택")))
+                .child(
+                    div()
+                        .id("push-remote-list")
+                        .max_h(px(170.))
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .children(repo.remotes.iter().enumerate().map(|(i, r)| {
+                                    let name = r.name.clone();
+                                    let btn = Button::new(("push-remote", i)).small().label(name.clone());
+                                    let btn = if remote.as_ref() == Some(&name) {
+                                        btn.primary()
+                                    } else {
+                                        btn.secondary()
+                                    };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        if let ModalKind::Push { remote, .. } = &mut this.modal {
+                                            *remote = Some(name.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                })),
+                        ),
+                )
+                .child(div().text_sm().child(l.t("Destination branch", "대상 브랜치")))
+                .child(Input::new(&app.modal_primary_input).small())
+                .when(
+                    repo.refs.iter().any(|r| r.is_current && r.upstream.is_none()),
+                    |el| {
+                        el.child(
+                            Button::new("push-track")
+                                .small()
+                                .ghost()
+                                .label(format!(
+                                    "{} {}",
+                                    if track { "☑" } else { "☐" },
+                                    l.t("Set upstream on success", "성공 시 업스트림 설정")
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let ModalKind::Push { track, .. } = &mut this.modal {
+                                        *track = !*track;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                )
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-push")
+                                .small()
+                                .secondary()
+                                .label(l.t("Cancel", "취소"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal = ModalKind::None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm-push")
+                                .small()
+                                .primary()
+                                .label("Push")
+                                .disabled(remote.is_none())
+                                .on_click(cx.listener(|this, _, _, cx| this.push_current(cx))),
+                        ),
+                )
+                .into_any_element()
+        }
         ModalKind::Confirm { root, action } => {
             let p = app.palette;
             let l = app.language;
@@ -955,7 +1052,7 @@ fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                         "pull-rebase" => {
                                             this.pull_current(hedgehog_core::PullMode::Rebase, cx)
                                         }
-                                        "push" => this.push_current(false, cx),
+                                        "push" => this.open_push(window, cx),
                                         "branch" => {
                                             this.modal_primary_input
                                                 .update(cx, |s, cx| s.set_value("", window, cx));

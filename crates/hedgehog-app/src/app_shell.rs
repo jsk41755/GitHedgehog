@@ -464,7 +464,7 @@ impl GitHedgehogApp {
                         has_repo,
                         p.accent_blue,
                         p,
-                        cx.listener(|this, _, _, cx| this.push_current(false, cx)),
+                        cx.listener(|this, _, window, cx| this.open_push(window, cx)),
                     ))
                     .child(st_toolbar_btn(
                         "st-fetch",

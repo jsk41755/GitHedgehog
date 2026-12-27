@@ -1419,6 +1419,8 @@ mod tests {
             kind,
             is_current,
             upstream: None,
+            push_remote: None,
+            push_branch: None,
             ahead: 0,
             behind: 0,
         }

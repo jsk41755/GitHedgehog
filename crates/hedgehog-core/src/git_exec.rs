@@ -240,7 +240,7 @@ impl GitEngine {
     /// Lists all local branches, remote branches, and tags with ahead/behind info.
     /// Annotated tags are peeled via `%(*objectname)` so `oid` always points to the target commit.
     pub fn list_refs(&self) -> Result<Vec<GitRef>> {
-        let fmt = "%(refname)\x1f%(refname:short)\x1f%(objectname)\x1f%(HEAD)\x1f%(upstream:short)\x1f%(upstream:track)\x1f%(*objectname)";
+        let fmt = "%(refname)\x1f%(refname:short)\x1f%(objectname)\x1f%(HEAD)\x1f%(upstream:short)\x1f%(upstream:track)\x1f%(*objectname)\x1f%(push:remotename)\x1f%(push:remoteref)\x1f%(upstream:remotename)\x1f%(upstream:remoteref)";
         let out = self.run_git(&[
             "for-each-ref",
             &format!("--format={fmt}"),
@@ -289,7 +289,14 @@ impl GitEngine {
                 continue;
             };
 
+            let field = |i: usize| parts.get(i).copied().filter(|v| !v.is_empty());
+            let push_remote = field(7).or_else(|| field(9));
+            let push_branch = field(8)
+                .or_else(|| if push_remote == field(9) { field(10) } else { None })
+                .and_then(|r| r.strip_prefix("refs/heads/"));
             refs.push(GitRef {
+                push_remote: push_remote.map(str::to_owned),
+                push_branch: push_branch.map(str::to_owned),
                 name,
                 full_name,
                 kind,
@@ -858,6 +865,37 @@ impl GitEngine {
             PullMode::Rebase => self.run_git_network(&["pull", "--rebase"]),
             PullMode::FastForwardOnly => self.run_git_network(&["pull", "--ff-only"]),
         }
+    }
+
+    /// Publish only the explicitly chosen branch. A new tracking relationship
+    /// is opt-in and must not replace one configured while the dialog was open.
+    pub fn push_branch(&self, remote: &str, source: &str, target: &str, track: bool) -> Result<String> {
+        let head = self.run_git(&["symbolic-ref", "HEAD"])?;
+        if head.trim() != format!("refs/heads/{source}")
+            || remote.starts_with('-')
+            || !self.run_git(&["remote"])?.lines().any(|name| name == remote)
+        {
+            return Err(HedgehogError::InvalidOperation(
+                "Branch or remote changed. Reopen Push.".into(),
+            ));
+        }
+        let destination = format!("refs/heads/{target}");
+        self.run_git(&["check-ref-format", &destination])?;
+        let spec = format!("refs/heads/{source}:{destination}");
+        let mut args = vec!["push"];
+        if track {
+            if self
+                .run_git(&["config", "--get", &format!("branch.{source}.merge")])
+                .is_ok()
+            {
+                return Err(HedgehogError::InvalidOperation(
+                    "Upstream already configured".into(),
+                ));
+            }
+            args.push("--set-upstream");
+        }
+        args.extend(["--", remote, &spec]);
+        self.run_git_network(&args)
     }
 
     pub fn push(

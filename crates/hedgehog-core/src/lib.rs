@@ -38,6 +38,45 @@ mod integration_tests {
     }
 
     #[test]
+    fn push_uses_selected_remote_and_preserves_tracking() {
+        let engine = file_test_repo();
+        engine
+            .run_git(&["commit", "--allow-empty", "-m", "first"])
+            .unwrap();
+        for name in ["backup", "origin"] {
+            let path = engine.repo_path.join(name);
+            engine.run_git(&["init", "--bare", name]).unwrap();
+            engine.add_remote(name, path.to_str().unwrap()).unwrap();
+        }
+        engine.push_branch("origin", "main", "trunk", true).unwrap();
+        let refs = engine.list_refs().unwrap();
+        let head = refs.iter().find(|r| r.is_current).unwrap();
+        assert_eq!(head.push_remote.as_deref(), Some("origin"));
+        assert_eq!(head.push_branch.as_deref(), Some("trunk"));
+        assert!(
+            engine
+                .run_git(&["--git-dir=backup", "rev-parse", "--verify", "refs/heads/trunk"])
+                .is_err()
+        );
+        assert!(engine.push_branch("backup", "main", "other", true).is_err());
+        assert!(engine.push_branch("backup", "main", "bad:spec", false).is_err());
+        assert!(engine.push_branch("backup", "stale", "other", false).is_err());
+        engine.push_branch("backup", "main", "other", false).unwrap();
+        assert_eq!(
+            engine.run_git(&["config", "branch.main.remote"]).unwrap().trim(),
+            "origin"
+        );
+        engine
+            .run_git(&["config", "branch.main.pushRemote", "backup"])
+            .unwrap();
+        let refs = engine.list_refs().unwrap();
+        let head = refs.iter().find(|r| r.is_current).unwrap();
+        assert_eq!(head.push_remote.as_deref(), Some("backup"));
+        assert_eq!(head.push_branch, None);
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
     fn untracked_discard_is_reversible_and_never_overwrites_a_new_file() {
         let engine = file_test_repo();
         let name = "draft/한글.txt";

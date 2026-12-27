@@ -73,6 +73,12 @@ pub enum ModalKind {
     None,
     LoginGate,
     CloneRepo,
+    Push {
+        root: PathBuf,
+        branch: String,
+        remote: Option<String>,
+        track: bool,
+    },
     CreateBranch {
         from_ref: Option<String>,
     },
@@ -2564,18 +2570,67 @@ impl GitHedgehogApp {
         .detach();
     }
 
-    pub fn push_current(&mut self, force_with_lease: bool, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo() else {
+    pub fn open_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else { return };
+        let Some(head) = repo.refs.iter().find(|r| r.is_current) else {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Check out a branch with a commit first.",
+                    "먼저 커밋이 있는 브랜치를 체크아웃하세요.",
+                ),
+                cx,
+            );
+            return;
+        };
+        if repo.remotes.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Add a remote before pushing.",
+                    "Push하려면 원격 저장소를 먼저 추가하세요.",
+                ),
+                cx,
+            );
+            return;
+        }
+        let branch = head.full_name.trim_start_matches("refs/heads/").to_owned();
+        let target = head.push_branch.clone().unwrap_or_else(|| branch.clone());
+        let remote = head
+            .push_remote
+            .clone()
+            .filter(|name| repo.remotes.iter().any(|r| r.name == *name))
+            .or_else(|| (repo.remotes.len() == 1).then(|| repo.remotes[0].name.clone()));
+        self.modal = ModalKind::Push {
+            root: repo.engine.repo_path.clone(),
+            branch,
+            remote,
+            track: head.upstream.is_none(),
+        };
+        self.modal_primary_input
+            .update(cx, |s, cx| s.set_value(target, window, cx));
+        cx.notify();
+    }
+
+    pub fn push_current(&mut self, cx: &mut Context<Self>) {
+        let ModalKind::Push {
+            root,
+            branch,
+            remote: Some(remote),
+            track,
+        } = self.modal.clone()
+        else {
+            return;
+        };
+        let Some(repo) = self.active_repo().filter(|r| r.engine.repo_path == root) else {
             return;
         };
         let engine = repo.engine.clone();
-        let branch = repo.summary.head_branch.clone();
-        let remote = repo
-            .remotes
-            .first()
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| "origin".into());
-
+        let target = self.modal_primary_input.read(cx).value().trim().to_owned();
+        if target.is_empty() {
+            return;
+        }
+        self.modal = ModalKind::None;
         self.is_busy = true;
         self.busy_label = format!("Pushing to {remote}...");
         cx.notify();
@@ -2583,7 +2638,7 @@ impl GitHedgehogApp {
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn_blocking(move || engine.push(force_with_lease, true, &remote, branch.as_deref()))
+                .spawn_blocking(move || engine.push_branch(&remote, &branch, &target, track))
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.is_busy = false;
