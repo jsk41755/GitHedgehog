@@ -409,6 +409,7 @@ impl GitHedgehogApp {
         let can_undo = active_repo.is_some_and(|r| r.undo.can_undo());
         let can_redo = active_repo.is_some_and(|r| r.undo.can_redo());
         let gitflow_init = active_repo.is_some_and(|r| r.summary.gitflow_initialized);
+        let repo_folder = active_repo.map(|r| r.engine.repo_path.clone());
         let remote_url = active_repo.and_then(|r| {
             r.remotes
                 .iter()
@@ -602,6 +603,20 @@ impl GitHedgehogApp {
                         p,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_terminal(cx);
+                        }),
+                    ))
+                    .child(st_toolbar_btn(
+                        "st-folder",
+                        "⌂",
+                        l.t("Folder", "폴더"),
+                        None,
+                        repo_folder.is_some(),
+                        p.accent_amber,
+                        p,
+                        cx.listener(move |_, _, _, _| {
+                            if let Some(ref dir) = repo_folder {
+                                let _ = open::that(dir);
+                            }
                         }),
                     ))
                     .child(st_toolbar_btn(

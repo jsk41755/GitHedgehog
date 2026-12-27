@@ -1,11 +1,13 @@
 use crate::assets::HEDGEHOG_LOGO_PNG;
 use crate::state::{DestructiveAction, GitHedgehogApp, ModalKind};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hedgehog_core::RefKind;
+use hedgehog_core::{DiffLineKind, RefKind};
+use std::sync::Arc;
 
 /// Renders modal overlays: Unified GitHub OAuth2 Login Gate, Clone Private Repo,
 /// Merge Branch Picker, Create Branch/Tag/Stash/PR/Worktree/CloudPatch/Workspace, Drop Non-Git Folder, Command Palette.
@@ -21,6 +23,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             branch,
             remote,
             track,
+            force_with_lease,
         } => {
             let repo = app.active_repo().filter(|r| r.engine.repo_path == root)?;
             let l = app.language;
@@ -89,6 +92,34 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                     },
                 )
                 .child(
+                    Button::new("push-force-lease")
+                        .small()
+                        .ghost()
+                        .label(format!(
+                            "{} {}",
+                            if force_with_lease { "☑" } else { "☐" },
+                            l.t(
+                                "Force push safely (--force-with-lease)",
+                                "안전 강제 푸시 (--force-with-lease)"
+                            )
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let ModalKind::Push {
+                                force_with_lease, ..
+                            } = &mut this.modal
+                            {
+                                *force_with_lease = !*force_with_lease;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(force_with_lease, |el| {
+                    el.child(div().text_xs().text_color(p.accent_amber).child(l.t(
+                        "Rewrites remote history only if nobody else pushed new commits since your last fetch.",
+                        "마지막 Fetch 이후 원격에 새 커밋이 없는 경우에만 안전하게 원격 히스토리를 덮어씁니다.",
+                    )))
+                })
+                .child(
                     h_flex()
                         .justify_end()
                         .gap_2()
@@ -102,14 +133,22 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                     cx.notify();
                                 })),
                         )
-                        .child(
-                            Button::new("confirm-push")
+                        .child({
+                            let btn = Button::new("confirm-push")
                                 .small()
-                                .primary()
-                                .label("Push")
-                                .disabled(remote.is_none())
-                                .on_click(cx.listener(|this, _, _, cx| this.push_current(cx))),
-                        ),
+                                .label(if force_with_lease {
+                                    l.t("Force Push", "강제 푸시")
+                                } else {
+                                    "Push"
+                                })
+                                .disabled(remote.is_none());
+                            let btn = if force_with_lease {
+                                btn.warning()
+                            } else {
+                                btn.primary()
+                            };
+                            btn.on_click(cx.listener(|this, _, _, cx| this.push_current(cx)))
+                        }),
                 )
                 .into_any_element()
         }
@@ -140,6 +179,22 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                     l.t("Mixed reset to this commit?", "이 커밋으로 Mixed 리셋할까요?"), oid,
                     l.t("All currently staged hunks will be unstaged. Working directory files remain untouched.",
                         "현재 스테이징된 모든 변경 구간이 언스테이징됩니다. 작업 디렉터리 파일 내용은 유지됩니다.")),
+                DestructiveAction::DeleteBranch { name, force: true, .. } => (
+                    l.t("Force delete unmerged branch?", "병합되지 않은 브랜치를 강제 삭제할까요?"),
+                    name,
+                    l.t(
+                        "WARNING: This branch has commits not fully merged into HEAD. Force deleting (-D) removes the branch ref (Undo can restore it during this session).",
+                        "경고: 이 브랜치에는 아직 HEAD에 병합되지 않은 커밋이 있습니다. 강제 삭제(-D)를 진행해도 현재 세션 내에서는 실행 취소로 복원할 수 있습니다.",
+                    ),
+                ),
+                DestructiveAction::DeleteBranch { name, force: false, .. } => (
+                    l.t("Delete this branch?", "이 브랜치를 삭제할까요?"),
+                    name,
+                    l.t(
+                        "Deletes the local branch reference if it is fully merged.",
+                        "병합이 완료된 로컬 브랜치 참조를 삭제합니다.",
+                    ),
+                ),
                 DestructiveAction::DeleteTag {name} => (
                     l.t("Delete this tag?", "이 태그를 삭제할까요?"), name,
                     l.t("This permanently deletes the local tag (including tag annotations) and cannot be undone.",
@@ -349,6 +404,62 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             },
         )
         .into_any_element(),
+        ModalKind::EditRemoteUrl { root, name } => render_simple_input_modal(
+            app.language.t("Edit Remote URL", "원격 저장소 URL 변경"),
+            app.language.t(
+                "New URL or local path without embedded credentials",
+                "인증 정보가 포함되지 않은 새 원격 URL 또는 로컬 경로",
+            ),
+            app.language.t("Update URL", "URL 저장"),
+            app,
+            cx,
+            move |this, url, _, cx| {
+                let remote_name = name.clone();
+                this.update_repo_config(
+                    &root,
+                    this.language
+                        .t("Remote URL updated", "원격 저장소 URL을 변경했습니다"),
+                    move |engine| engine.set_remote_url(&remote_name, url.trim()),
+                    cx,
+                );
+            },
+        )
+        .into_any_element(),
+        ModalKind::RenameBranch { root, old_name } => render_simple_input_modal(
+            app.language.t("Rename Branch", "브랜치 이름 변경"),
+            app.language
+                .t("Enter the new branch name", "새 브랜치 이름을 입력하세요"),
+            app.language.t("Rename", "이름 변경"),
+            app,
+            cx,
+            move |this, new_name, _, cx| {
+                this.rename_branch(&root, &old_name, &new_name, cx);
+            },
+        )
+        .into_any_element(),
+        ModalKind::LfsTrack { root } => render_simple_input_modal(
+            app.language
+                .t("Track Pattern with Git LFS", "Git LFS 파일 패턴 추적"),
+            app.language.t(
+                "File glob pattern to track in .gitattributes (e.g. *.psd, assets/**/*.png)",
+                ".gitattributes에 추가할 파일 패턴 (예: *.psd, assets/**/*.png)",
+            ),
+            app.language.t("Track Pattern", "패턴 추적 추가"),
+            app,
+            cx,
+            move |this, pat, _, cx| {
+                this.lfs_track(&root, &pat, cx);
+            },
+        )
+        .into_any_element(),
+        ModalKind::ConfigureSigning { enabled, format, .. } => {
+            render_signing_modal(enabled, format, app, cx).into_any_element()
+        }
+        ModalKind::EditConflictHunk { hunk_id } => {
+            render_custom_conflict_modal(hunk_id, app, cx).into_any_element()
+        }
+        ModalKind::StashPreview => render_stash_preview_modal(app, cx).into_any_element(),
+        ModalKind::EditWorkspace { id } => render_edit_workspace_modal(id, app, cx).into_any_element(),
         ModalKind::CreateTag { target_oid } => render_two_input_modal(
             app.language.t("Create Git Tag", "Git 태그 생성"),
             app.language.t("Tag name (e.g. v1.0.0)", "태그 이름 (예: v1.0.0)"),
@@ -596,8 +707,8 @@ fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> 
                         } else {
                             p.text_secondary
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_language(crate::i18n::AppLanguage::En, cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_language(crate::i18n::AppLanguage::En, window, cx);
                         }))
                         .child("English"),
                 )
@@ -626,8 +737,8 @@ fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> 
                         } else {
                             p.text_secondary
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_language(crate::i18n::AppLanguage::Ko, cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_language(crate::i18n::AppLanguage::Ko, window, cx);
                         }))
                         .child("한국어"),
                 ),
@@ -771,11 +882,12 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                 .w_full()
                 .max_h(px(260.))
                 .overflow_y_scroll()
-                .child(
+                .child({
+                    let total_branches = branches.len();
                     v_flex()
                         .w_full()
                         .gap_1()
-                        .children(branches.into_iter().enumerate().map(|(i, br)| {
+                        .children(branches.into_iter().take(150).enumerate().map(|(i, br)| {
                             let br_click = br.clone();
                             h_flex()
                                 .id(("mp-br", i))
@@ -799,8 +911,25 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                         .text_color(p.accent_blue)
                                         .child(l.t("Merge →", "병합 →")),
                                 )
-                        })),
-                ),
+                        }))
+                        .when(total_branches > 150, |col| {
+                            col.child(
+                                div()
+                                    .py_1()
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(match l {
+                                        crate::i18n::AppLanguage::En => {
+                                            format!("Showing first 150 of {total_branches} branches")
+                                        }
+                                        crate::i18n::AppLanguage::Ko => {
+                                            format!("전체 {total_branches}개 중 상위 150개 브랜치 표시")
+                                        }
+                                    }),
+                            )
+                        })
+                }),
         )
 }
 
@@ -989,14 +1118,15 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                                     })),
                             ),
                     )
-                    .child(Input::new(&app.clone_search_input).xsmall())
+                    .child(Input::new(&app.clone_search_input).xsmall().cleanable(true))
                     .child(
                         div()
                             .id("clone-gh-repos-scroll")
                             .w_full()
                             .h(px(210.))
                             .overflow_y_scroll()
-                            .child(
+                            .child({
+                                let filtered_total = filtered_repos.len();
                                 v_flex()
                                     .w_full()
                                     .gap_1()
@@ -1011,69 +1141,88 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                                                 .child(empty_msg),
                                         )
                                     })
-                                    .children(filtered_repos.into_iter().enumerate().map(|(i, repo)| {
-                                        let clone_url = repo.clone_url.clone();
-                                        let is_selected = selected_url == clone_url;
-                                        h_flex()
-                                            .id(("gh-repo-pick", i))
-                                            .w_full()
-                                            .flex_shrink_0()
-                                            .h(px(30.))
-                                            .px_2()
-                                            .rounded_md()
-                                            .bg(if is_selected { p.bg_selected } else { p.bg_surface })
-                                            .border_1()
-                                            .border_color(if is_selected {
-                                                p.accent_blue
-                                            } else {
-                                                gpui_kit::transparent_black()
-                                            })
-                                            .hover(|s| s.bg(p.bg_hover))
-                                            .items_center()
-                                            .justify_between()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.modal_primary_input.update(cx, |s, cx| {
-                                                    s.set_value(clone_url.clone(), window, cx)
-                                                });
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                h_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .overflow_hidden()
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .text_xs()
-                                                            .text_color(if repo.private {
-                                                                p.accent_coral
-                                                            } else {
-                                                                p.accent_blue
-                                                            })
-                                                            .child(if repo.private {
-                                                                "🔒 PRIVATE"
-                                                            } else {
-                                                                "PUBLIC"
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .overflow_hidden()
-                                                            .whitespace_nowrap()
-                                                            .truncate()
-                                                            .text_xs()
-                                                            .text_color(p.text_primary)
-                                                            .child(repo.full_name),
+                                    .children(filtered_repos.into_iter().take(150).enumerate().map(
+                                        |(i, repo)| {
+                                            let clone_url = repo.clone_url.clone();
+                                            let is_selected = selected_url == clone_url;
+                                            h_flex()
+                                                .id(("gh-repo-pick", i))
+                                                .w_full()
+                                                .flex_shrink_0()
+                                                .h(px(30.))
+                                                .px_2()
+                                                .rounded_md()
+                                                .bg(if is_selected { p.bg_selected } else { p.bg_surface })
+                                                .border_1()
+                                                .border_color(if is_selected {
+                                                    p.accent_blue
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .hover(|s| s.bg(p.bg_hover))
+                                                .items_center()
+                                                .justify_between()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.modal_primary_input.update(cx, |s, cx| {
+                                                        s.set_value(clone_url.clone(), window, cx)
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    h_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_xs()
+                                                                .text_color(if repo.private {
+                                                                    p.accent_coral
+                                                                } else {
+                                                                    p.accent_blue
+                                                                })
+                                                                .child(if repo.private {
+                                                                    "🔒 PRIVATE"
+                                                                } else {
+                                                                    "PUBLIC"
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .truncate()
+                                                                .text_xs()
+                                                                .text_color(p.text_primary)
+                                                                .child(repo.full_name),
+                                                        ),
+                                                )
+                                        },
+                                    ))
+                                    .when(filtered_total > 150, |col| {
+                                        col.child(
+                                            div()
+                                                .py_1()
+                                                .text_center()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child(match l {
+                                                    crate::i18n::AppLanguage::En => format!(
+                                                        "Showing first 150 of {filtered_total} — type to filter"
                                                     ),
-                                            )
-                                    })),
-                            ),
+                                                    crate::i18n::AppLanguage::Ko => format!(
+                                                        "전체 {filtered_total}개 중 상위 150개 표시 — 검색어로 좁혀 보세요"
+                                                    ),
+                                                }),
+                                        )
+                                    })
+                            }),
                     ),
             )
         })
@@ -1082,18 +1231,28 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
 fn render_gitflow_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
+    let gf = app
+        .active_repo()
+        .map(|r| r.summary.gitflow_config.clone())
+        .unwrap_or_default();
     let current_branch = app
         .active_repo()
         .and_then(|r| r.summary.head_branch.clone())
         .unwrap_or_default();
-    let active_flow_hint = if let Some(rest) = current_branch.strip_prefix("feature/") {
-        Some(("feature", rest.to_string()))
-    } else if let Some(rest) = current_branch.strip_prefix("release/") {
-        Some(("release", rest.to_string()))
+    let active_flow_hint = if !gf.feature_prefix.is_empty()
+        && let Some(rest) = current_branch.strip_prefix(&gf.feature_prefix)
+    {
+        Some(("feature", gf.feature_prefix.clone(), rest.to_string()))
+    } else if !gf.release_prefix.is_empty()
+        && let Some(rest) = current_branch.strip_prefix(&gf.release_prefix)
+    {
+        Some(("release", gf.release_prefix.clone(), rest.to_string()))
+    } else if !gf.hotfix_prefix.is_empty()
+        && let Some(rest) = current_branch.strip_prefix(&gf.hotfix_prefix)
+    {
+        Some(("hotfix", gf.hotfix_prefix.clone(), rest.to_string()))
     } else {
-        current_branch
-            .strip_prefix("hotfix/")
-            .map(|rest| ("hotfix", rest.to_string()))
+        None
     };
 
     v_flex()
@@ -1129,7 +1288,7 @@ fn render_gitflow_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) 
                         })),
                 ),
         )
-        .when_some(active_flow_hint, |col, (kind, name)| {
+        .when_some(active_flow_hint, |col, (kind, prefix, name)| {
             let name_finish = name.clone();
             col.child(
                 h_flex()
@@ -1148,7 +1307,7 @@ fn render_gitflow_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) 
                             .text_xs()
                             .text_color(p.text_primary)
                             .child(format!(
-                                "{}: {kind}/{name}",
+                                "{}: {prefix}{name}",
                                 l.t("Active Git Flow branch", "현재 Git Flow 브랜치")
                             )),
                     )
@@ -1326,7 +1485,7 @@ fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                         })),
                 ),
         )
-        .child(Input::new(&app.command_palette_input).small())
+        .child(Input::new(&app.command_palette_input).small().cleanable(true))
         .child(
             div()
                 .id("cmd-palette-scroll")
@@ -1506,6 +1665,539 @@ fn render_two_input_modal(
                             let v2 = this.modal_secondary_input.read(cx).value().to_string();
                             on_submit(this, v1, v2, cx);
                         })),
+                ),
+        )
+}
+
+fn render_signing_modal(
+    enabled: bool,
+    format: String,
+    app: &GitHedgehogApp,
+    cx: &mut Context<GitHedgehogApp>,
+) -> impl IntoElement {
+    let p = app.palette;
+    let l = app.language;
+    let formats = ["openpgp", "ssh", "x509"];
+    v_flex()
+        .w(px(470.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(p.bg_panel)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_primary)
+                .child(l.t(
+                    "Commit Signing (Local Repository)",
+                    "커밋 서명 설정 (현재 저장소)",
+                )),
+        )
+        .child(
+            Button::new("sign-toggle")
+                .small()
+                .ghost()
+                .label(format!(
+                    "{} {}",
+                    if enabled { "☑" } else { "☐" },
+                    l.t(
+                        "Enable commit signing (commit.gpgsign)",
+                        "커밋 서명 활성화 (commit.gpgsign)"
+                    )
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let ModalKind::ConfigureSigning { enabled, .. } = &mut this.modal {
+                        *enabled = !*enabled;
+                    }
+                    cx.notify();
+                })),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child(l.t("Signing Format (gpg.format)", "서명 형식 (gpg.format)")),
+                )
+                .child(h_flex().gap_1p5().children(formats.into_iter().map(|fmt| {
+                    let selected = format.eq_ignore_ascii_case(fmt);
+                    let btn = Button::new(SharedString::from(format!("sign-fmt-{fmt}")))
+                        .xsmall()
+                        .label(fmt);
+                    let btn = if selected { btn.primary() } else { btn.secondary() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        if let ModalKind::ConfigureSigning { format, .. } = &mut this.modal {
+                            *format = fmt.to_string();
+                        }
+                        cx.notify();
+                    }))
+                }))),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(div().text_xs().text_color(p.text_muted).child(l.t(
+                    "Signing Key (optional — leave blank to keep existing user.signingkey)",
+                    "서명 키 (선택 사항 — 비워 두면 기존 user.signingkey를 유지합니다)",
+                )))
+                .child(Input::new(&app.modal_primary_input).small()),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("sign-cancel")
+                        .ghost()
+                        .small()
+                        .label(l.t("Cancel", "취소"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.modal = ModalKind::None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("sign-save")
+                        .primary()
+                        .small()
+                        .label(l.t("Save Locally", "이 저장소에 저장"))
+                        .on_click(cx.listener(|this, _, _, cx| this.save_signing_config(cx))),
+                ),
+        )
+}
+
+fn render_custom_conflict_modal(
+    hunk_id: usize,
+    app: &GitHedgehogApp,
+    cx: &mut Context<GitHedgehogApp>,
+) -> impl IntoElement {
+    let p = app.palette;
+    let l = app.language;
+    v_flex()
+        .w(px(640.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(p.bg_panel)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(match l {
+                            crate::i18n::AppLanguage::En => {
+                                format!("Custom Resolution — Conflict #{}", hunk_id + 1)
+                            }
+                            crate::i18n::AppLanguage::Ko => {
+                                format!("충돌 #{} 직접 편집", hunk_id + 1)
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("cc-close")
+                        .ghost()
+                        .xsmall()
+                        .label("×")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.modal = ModalKind::None;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(div().text_xs().text_color(p.text_muted).child(l.t(
+            "Edit the exact text to write for this conflict block. You can leave it empty to delete both sides.",
+            "이 충돌 구간에 기록할 최종 내용을 자유롭게 편집하세요. 비워 두면 양쪽 변경을 모두 삭제합니다.",
+        )))
+        .child(
+            div()
+                .w_full()
+                .h(px(280.))
+                .child(Textarea::new(&app.conflict_custom_input).size_full()),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("cc-cancel")
+                        .ghost()
+                        .small()
+                        .label(l.t("Cancel", "취소"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.modal = ModalKind::None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("cc-apply")
+                        .primary()
+                        .small()
+                        .label(l.t("Apply Custom Resolution", "직접 편집 적용"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_custom_conflict_hunk(hunk_id, cx);
+                        })),
+                ),
+        )
+}
+
+fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
+    let p = app.palette;
+    let l = app.language;
+    let mono_font = cx.global::<Theme>().mono_font_family.clone();
+    let Some(preview) = app.stash_preview.clone() else {
+        return div().into_any_element();
+    };
+    let stash_idx = preview.index;
+    let selected_file = preview.selected_file_idx;
+    let active_diff = preview.files.get(selected_file).cloned();
+    let active_index = preview
+        .file_indices
+        .get(selected_file)
+        .cloned()
+        .unwrap_or_default();
+    let scroll_handle = preview.scroll_handle.clone();
+
+    v_flex()
+        .w(px(780.))
+        .h(px(540.))
+        .p_4()
+        .gap_3()
+        .rounded_xl()
+        .bg(p.bg_panel)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(format!("stash@{{{}}}: {}", preview.index, preview.message)),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .child(
+                            Button::new("sp-apply")
+                                .secondary()
+                                .xsmall()
+                                .label(l.t("Apply", "적용"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.modal = ModalKind::None;
+                                    this.stash_action(stash_idx, "apply", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("sp-pop")
+                                .primary()
+                                .xsmall()
+                                .label("Pop")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.modal = ModalKind::None;
+                                    this.stash_action(stash_idx, "pop", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("sp-close")
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal = ModalKind::None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .child(if preview.loading {
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(app.diff_spinner.clone())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(l.t("Loading stash diff...", "스태시 Diff를 불러오는 중...")),
+                )
+                .into_any_element()
+        } else if let Some(err) = preview.error {
+            div()
+                .flex_1()
+                .p_4()
+                .text_xs()
+                .text_color(p.accent_red)
+                .child(err)
+                .into_any_element()
+        } else if preview.files.is_empty() {
+            div()
+                .flex_1()
+                .p_4()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(l.t(
+                    "No diff entries in this stash.",
+                    "이 스태시에 변경 파일이 없습니다.",
+                ))
+                .into_any_element()
+        } else {
+            let files_list = Arc::clone(&preview.files);
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .rounded_md()
+                .border_1()
+                .border_color(p.border)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("sp-files-scroll")
+                        .w(px(230.))
+                        .flex_shrink_0()
+                        .h_full()
+                        .bg(p.bg_surface)
+                        .border_r_1()
+                        .border_color(p.border)
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .p_1p5()
+                                .gap_0p5()
+                                .children(files_list.iter().enumerate().map(|(i, fd)| {
+                                    let active = i == selected_file;
+                                    h_flex()
+                                        .id(("sp-file", i))
+                                        .w_full()
+                                        .h(px(26.))
+                                        .px_2()
+                                        .gap_1p5()
+                                        .rounded_sm()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(if active {
+                                            p.bg_selected
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(p.bg_hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(sp) = this.stash_preview.as_mut() {
+                                                sp.selected_file_idx = i;
+                                                sp.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(p.text_primary)
+                                                .child(fd.path.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child(format!("+{} -{}", fd.additions, fd.deletions)),
+                                        )
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .bg(p.bg_base)
+                        .overflow_hidden()
+                        .child(match active_diff {
+                            Some(diff) if diff.is_binary => div()
+                                .p_4()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(l.t("Binary file changed.", "바이너리 파일이 변경되었습니다."))
+                                .into_any_element(),
+                            Some(diff) => {
+                                let starts = Arc::clone(&active_index.starts);
+                                let count = active_index.count;
+                                let widest = active_index.widest;
+                                let diff_arc = Arc::new(diff);
+                                uniform_list("sp-diff-rows", count, move |range, _, _| {
+                                    let diff = Arc::clone(&diff_arc);
+                                    let starts = Arc::clone(&starts);
+                                    let font = mono_font.clone();
+                                    range
+                                        .filter_map(|row| {
+                                            let hunk_idx =
+                                                starts.partition_point(|s| *s <= row).checked_sub(1)?;
+                                            let hunk = diff.hunks.get(hunk_idx)?;
+                                            let offset = row - starts[hunk_idx];
+                                            if offset == 0 {
+                                                return Some(
+                                                    div()
+                                                        .h(px(22.))
+                                                        .px_2()
+                                                        .bg(p.bg_surface)
+                                                        .font_family(font.clone())
+                                                        .text_xs()
+                                                        .text_color(p.accent_blue)
+                                                        .whitespace_nowrap()
+                                                        .child(hunk.header.clone())
+                                                        .into_any_element(),
+                                                );
+                                            }
+                                            let line = hunk.lines.get(offset - 1)?;
+                                            let (bg, sign, sign_col) = match line.kind {
+                                                DiffLineKind::Added => (p.diff_add_bg, "+", p.accent_green),
+                                                DiffLineKind::Removed => (p.diff_del_bg, "-", p.accent_red),
+                                                DiffLineKind::Context => (p.bg_base, " ", p.text_muted),
+                                            };
+                                            Some(
+                                                h_flex()
+                                                    .h(px(21.))
+                                                    .px_2()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .bg(bg)
+                                                    .font_family(font.clone())
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .w(px(12.))
+                                                            .flex_shrink_0()
+                                                            .text_color(sign_col)
+                                                            .child(sign),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .whitespace_nowrap()
+                                                            .text_color(p.text_primary)
+                                                            .child(line.content.clone()),
+                                                    )
+                                                    .into_any_element(),
+                                            )
+                                        })
+                                        .collect()
+                                })
+                                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                                .with_width_from_item(Some(widest))
+                                .track_scroll(&scroll_handle)
+                                .size_full()
+                                .into_any_element()
+                            }
+                            None => div().into_any_element(),
+                        }),
+                )
+                .into_any_element()
+        })
+        .into_any_element()
+}
+
+fn render_edit_workspace_modal(
+    id: String,
+    app: &GitHedgehogApp,
+    cx: &mut Context<GitHedgehogApp>,
+) -> impl IntoElement {
+    let p = app.palette;
+    let l = app.language;
+    let id_save = id.clone();
+    let id_sync = id;
+    v_flex()
+        .w(px(480.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(p.bg_panel)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_primary)
+                .child(l.t("Edit Workspace", "워크스페이스 편집")),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(l.t("Name", "이름")),
+        )
+        .child(Input::new(&app.modal_primary_input).small())
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(l.t("Description", "설명")),
+        )
+        .child(Input::new(&app.modal_secondary_input).small())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("ws-edit-sync-tabs")
+                        .secondary()
+                        .xsmall()
+                        .label(l.t("Save & Sync Open Tabs", "열린 탭 목록으로 동기화 저장"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let v1 = this.modal_primary_input.read(cx).value().to_string();
+                            let v2 = this.modal_secondary_input.read(cx).value().to_string();
+                            this.update_workspace(id_sync.clone(), v1, v2, true, cx);
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("ws-edit-cancel")
+                                .ghost()
+                                .small()
+                                .label(l.t("Cancel", "취소"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal = ModalKind::None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("ws-edit-save")
+                                .primary()
+                                .small()
+                                .label(l.t("Save", "저장"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let v1 = this.modal_primary_input.read(cx).value().to_string();
+                                    let v2 = this.modal_secondary_input.read(cx).value().to_string();
+                                    this.update_workspace(id_save.clone(), v1, v2, false, cx);
+                                })),
+                        ),
                 ),
         )
 }

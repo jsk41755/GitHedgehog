@@ -99,6 +99,9 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
         })
         .children(workspaces.into_iter().map(|(idx, ws)| {
             let paths = ws.repo_paths.clone();
+            let ws_id = ws.id.clone();
+            let ws_name_edit = ws.name.clone();
+            let ws_desc_edit = ws.description.clone();
             v_flex()
                 .id(("ws-card", idx))
                 .p_4()
@@ -155,6 +158,21 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                             for p_str in &paths {
                                                 this.open_repo_path(PathBuf::from(p_str), window, cx);
                                             }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("ws-edit", idx))
+                                        .secondary()
+                                        .xsmall()
+                                        .label(l.t("Edit", "편집"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_input_modal(
+                                                ModalKind::EditWorkspace { id: ws_id.clone() },
+                                                &ws_name_edit,
+                                                &ws_desc_edit,
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
                                 .child(
@@ -912,8 +930,8 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                         } else {
                                             p.text_secondary
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_language(crate::i18n::AppLanguage::En, cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_language(crate::i18n::AppLanguage::En, window, cx);
                                         }))
                                         .child(if is_en { "✓ English" } else { "English" }),
                                 )
@@ -934,8 +952,8 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                         } else {
                                             p.text_secondary
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_language(crate::i18n::AppLanguage::Ko, cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_language(crate::i18n::AppLanguage::Ko, window, cx);
                                         }))
                                         .child(if is_ko { "✓ 한국어" } else { "한국어" }),
                                 ),
@@ -992,23 +1010,51 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         ),
                 )
                 .child(div().text_xs().text_color(p.text_secondary).child(repo_user))
-                .when_some(app.active_repo(), |el,repo| {
+                .when_some(app.active_repo(), |el, repo| {
                     let root = repo.engine.repo_path.clone();
+                    let root_sign = root.clone();
                     let name = repo.summary.user_name.clone();
                     let email = repo.summary.user_email.clone();
-                    el.child(h_flex().child(
-                        Button::new("edit-identity").secondary().small()
-                            .label(l.t("Edit repository identity", "저장소 커밋 작성자 수정"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_input_modal(
-                                    ModalKind::EditIdentity { root: root.clone() },
-                                    &name,
-                                    &email,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                    ))
+                    let sign_enabled = repo.summary.signing_enabled;
+                    let sign_format = repo.summary.signing_format.clone();
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("edit-identity")
+                                    .secondary()
+                                    .small()
+                                    .label(l.t("Edit repository identity", "저장소 커밋 작성자 수정"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_input_modal(
+                                            ModalKind::EditIdentity { root: root.clone() },
+                                            &name,
+                                            &email,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("edit-signing")
+                                    .secondary()
+                                    .small()
+                                    .label(l.t("Configure Commit Signing...", "커밋 서명 설정..."))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_input_modal(
+                                            ModalKind::ConfigureSigning {
+                                                root: root_sign.clone(),
+                                                enabled: sign_enabled,
+                                                format: sign_format.clone(),
+                                            },
+                                            "",
+                                            "",
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
                 })
                 .child(
                     div()

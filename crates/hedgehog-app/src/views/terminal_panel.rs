@@ -3,8 +3,10 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Embedded Cross-Platform Multi-Session Terminal Panel (Worktree-aware, virtualized 2,000-line scrollback).
 pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
@@ -14,16 +16,19 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
         return div().into_any_element();
     };
 
-    let tabs: Vec<(usize, String, bool)> = repo
+    let tabs: Vec<(usize, String, bool, bool)> = repo
         .terminals
         .iter()
         .enumerate()
-        .map(|(i, t)| (i, t.title.clone(), i == repo.active_terminal_idx))
+        .map(|(i, t)| (i, t.title.clone(), i == repo.active_terminal_idx, t.has_exited()))
         .collect();
 
-    let lines: Arc<Vec<String>> = repo
-        .terminals
-        .get(repo.active_terminal_idx)
+    let active_term = repo.terminals.get(repo.active_terminal_idx).cloned();
+    let active_exited = active_term.as_ref().is_some_and(|t| t.has_exited());
+    let active_term_weak = active_term.as_ref().map(Arc::downgrade);
+    let last_size_atomic = Arc::clone(&repo.last_terminal_size);
+    let lines: Arc<Vec<String>> = active_term
+        .as_ref()
         .map(|t| t.lines_arc())
         .unwrap_or_else(|| Arc::new(Vec::new()));
     let line_count = lines.len();
@@ -60,7 +65,12 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 .mr_1()
                                 .child(l.t(">_ TERMINAL", ">_ 터미널")),
                         )
-                        .children(tabs.into_iter().map(|(i, title, active)| {
+                        .children(tabs.into_iter().map(|(i, title, active, exited)| {
+                            let label = if exited {
+                                format!("{title} [{}]", l.t("exited", "종료됨"))
+                            } else {
+                                title
+                            };
                             h_flex()
                                 .items_center()
                                 .rounded_md()
@@ -70,12 +80,13 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                     gpui_kit::transparent_black()
                                 })
                                 .child({
-                                    let btn = Button::new(("term-tab", i)).xsmall().label(title);
+                                    let btn = Button::new(("term-tab", i)).xsmall().label(label);
                                     let btn = if active { btn.secondary() } else { btn.ghost() };
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(r) = this.active_repo_mut() {
                                             r.active_terminal_idx = i;
                                             r.last_terminal_version = 0;
+                                            r.last_terminal_size.store(0, Ordering::Relaxed);
                                         }
                                         cx.notify();
                                     }))
@@ -110,6 +121,31 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                         .child(quick_cmd_btn("qc-br", "git branch -vv", cx))
                         .child(quick_cmd_btn("qc-lg", "git log --oneline -15", cx))
                         .child(
+                            Button::new("term-ctrl-c")
+                                .warning()
+                                .xsmall()
+                                .label("Ctrl+C")
+                                .tooltip(l.t(
+                                    "Send SIGINT (Ctrl+C) to interrupt running command",
+                                    "실행 중인 명령 중단 (SIGINT / Ctrl+C 전송)",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.interrupt_active_terminal(cx);
+                                })),
+                        )
+                        .when(active_exited, |row| {
+                            row.child(
+                                Button::new("term-restart")
+                                    .primary()
+                                    .xsmall()
+                                    .label(l.t("Restart", "재시작"))
+                                    .tooltip(l.t("Restart exited shell session", "종료된 셸 세션 재시작"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restart_active_terminal(cx);
+                                    })),
+                            )
+                        })
+                        .child(
                             Button::new("term-clear")
                                 .ghost()
                                 .xsmall()
@@ -137,15 +173,43 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                         ),
                 ),
         )
-        // Virtualized 2,000-line Output Area
+        // Virtualized 2,000-line Output Area with automatic PTY resize tracking
         .child(
             div()
                 .id("terminal-output-scroll")
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .px_2()
                 .py_1()
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            if let Some(ref weak) = active_term_weak
+                                && let Some(term) = weak.upgrade()
+                            {
+                                let w = f32::from(bounds.size.width);
+                                let h = f32::from(bounds.size.height);
+                                if w > 80.0 && h > 34.0 {
+                                    let cols = ((w - 16.0) / 7.2).floor().clamp(40.0, 320.0) as u16;
+                                    let rows = ((h - 8.0) / 17.0).floor().clamp(8.0, 100.0) as u16;
+                                    let prev = last_size_atomic.load(Ordering::Relaxed);
+                                    let prev_rows = (prev >> 16) as u16;
+                                    let prev_cols = (prev & 0xFFFF) as u16;
+                                    if cols.abs_diff(prev_cols) >= 2 || rows.abs_diff(prev_rows) >= 1 {
+                                        let packed = ((rows as u32) << 16) | (cols as u32);
+                                        last_size_atomic.store(packed, Ordering::Relaxed);
+                                        term.resize(rows, cols);
+                                    }
+                                }
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .child(
                     uniform_list("terminal-output-list", line_count, move |range, _, _| {
                         let lines = Arc::clone(&lines);

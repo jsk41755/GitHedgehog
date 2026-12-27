@@ -170,14 +170,14 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                         .gap_1()
                         .child(mode_btn(
                             "dm-inline",
-                            "Inline",
+                            l.t("Inline", "인라인"),
                             mode == DiffViewMode::Inline,
                             DiffViewMode::Inline,
                             cx,
                         ))
                         .child(mode_btn(
                             "dm-split",
-                            "Split",
+                            l.t("Split", "분할"),
                             mode == DiffViewMode::Split,
                             DiffViewMode::Split,
                             cx,
@@ -368,7 +368,11 @@ pub fn render_diff_rows(
                                         Button::new(("line-act", row_index))
                                             .ghost()
                                             .xsmall()
-                                            .label(if staged { "− Line" } else { "+ Line" })
+                                            .label(if staged {
+                                                l.t("− Line", "− 줄")
+                                            } else {
+                                                l.t("+ Line", "+ 줄")
+                                            })
                                             .on_click({
                                                 let app = view.clone();
                                                 move |_, _, cx| {

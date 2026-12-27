@@ -18,6 +18,7 @@ use hedgehog_core::{
 use hedgehog_terminal::TerminalSession;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 pub const COMMIT_PAGE_SIZE: usize = 500;
@@ -74,6 +75,11 @@ pub enum DestructiveAction {
         prev_oid: String,
         branch: Option<String>,
     },
+    DeleteBranch {
+        name: String,
+        oid: String,
+        force: bool,
+    },
     DeleteTag {
         name: String,
     },
@@ -99,6 +105,29 @@ pub enum ModalKind {
     AddRemote {
         root: PathBuf,
     },
+    EditRemoteUrl {
+        root: PathBuf,
+        name: String,
+    },
+    RenameBranch {
+        root: PathBuf,
+        old_name: String,
+    },
+    LfsTrack {
+        root: PathBuf,
+    },
+    ConfigureSigning {
+        root: PathBuf,
+        enabled: bool,
+        format: String,
+    },
+    EditConflictHunk {
+        hunk_id: usize,
+    },
+    StashPreview,
+    EditWorkspace {
+        id: String,
+    },
     Reword {
         index: usize,
     },
@@ -107,6 +136,7 @@ pub enum ModalKind {
         branch: String,
         remote: Option<String>,
         track: bool,
+        force_with_lease: bool,
     },
     CreateBranch {
         from_ref: Option<String>,
@@ -145,6 +175,18 @@ pub enum ToastKind {
 pub struct ToastMessage {
     pub kind: ToastKind,
     pub text: String,
+}
+
+#[derive(Clone)]
+pub struct StashPreviewState {
+    pub index: usize,
+    pub message: String,
+    pub loading: bool,
+    pub files: Arc<[FileDiff]>,
+    pub file_indices: Arc<[crate::views::diff_viewer::DiffRowIndex]>,
+    pub selected_file_idx: usize,
+    pub error: Option<String>,
+    pub scroll_handle: UniformListScrollHandle,
 }
 
 #[derive(Debug, Clone)]
@@ -250,10 +292,11 @@ pub struct OpenRepoTab {
     pub rebase_items: Vec<RebaseTodoItem>,
 
     // Worktree-aware embedded terminals
-    pub terminals: Vec<TerminalSession>,
+    pub terminals: Vec<Arc<TerminalSession>>,
     pub active_terminal_idx: usize,
     pub terminal_scroll_handle: UniformListScrollHandle,
     pub last_terminal_version: u64,
+    pub last_terminal_size: Arc<AtomicU32>,
 
     // Commit options & per-tab draft message
     pub amend_commit: bool,
@@ -315,7 +358,7 @@ pub struct LoadedRepoData {
     hooks: Vec<HookInfo>,
     watcher: Option<RepoWatcher>,
     sign_commit: bool,
-    terminals: Vec<TerminalSession>,
+    terminals: Vec<Arc<TerminalSession>>,
     selected_commit_idx: Option<usize>,
     commit_preview: CommitPreview,
     workspace_view: WorkspaceView,
@@ -478,6 +521,7 @@ impl OpenRepoTab {
             active_terminal_idx: 0,
             terminal_scroll_handle: UniformListScrollHandle::new(),
             last_terminal_version: 0,
+            last_terminal_size: Arc::new(AtomicU32::new(0)),
             amend_commit: false,
             sign_commit: data.sign_commit,
             draft_commit_summary: String::new(),
@@ -725,6 +769,7 @@ pub struct GitHedgehogApp {
     pub show_new_tab: bool,
     pub show_terminal: bool,
     pub modal: ModalKind,
+    pub stash_preview: Option<StashPreviewState>,
     pub command_palette_selected_idx: usize,
     pub commit_context_menu: Option<CommitContextMenu>,
     pub toast: Option<ToastMessage>,
@@ -754,6 +799,7 @@ pub struct GitHedgehogApp {
     pub terminal_input: Entity<InputState>,
     pub modal_primary_input: Entity<InputState>,
     pub modal_secondary_input: Entity<InputState>,
+    pub conflict_custom_input: Entity<TextareaState>,
     pub clone_search_input: Entity<InputState>,
     pub command_palette_input: Entity<InputState>,
 
@@ -790,28 +836,55 @@ impl GitHedgehogApp {
             ModalKind::LoginGate
         };
 
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Message, SHA or author:name"));
-        let commit_summary_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Commit message summary..."));
+        let initial_lang = crate::i18n::AppLanguage::load_or_detect();
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                initial_lang.t("Message, SHA or author:name", "커밋 메시지, SHA 또는 author:이름"),
+            )
+        });
+        let commit_summary_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(initial_lang.t("Commit message summary...", "커밋 제목 요약..."))
+        });
         let commit_body_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Extended commit description (optional)...")
+                .placeholder(initial_lang.t(
+                    "Extended commit description (optional)...",
+                    "상세 커밋 설명 (선택 사항)...",
+                ))
                 .rows(2)
         });
         let terminal_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Enter git or shell command and press Enter...")
+            InputState::new(window, cx).placeholder(initial_lang.t(
+                "Enter git or shell command and press Enter...",
+                "git 또는 셸 명령어를 입력하고 Enter를 누르세요...",
+            ))
         });
         let modal_primary_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://github.com/owner/repo.git"));
-        let modal_secondary_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Optional details..."));
+        let modal_secondary_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(initial_lang.t("Optional details...", "추가 정보 (선택 사항)..."))
+        });
+        let conflict_custom_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(initial_lang.t(
+                    "Edit merged result for this conflict block...",
+                    "이 충돌 구간에 적용할 최종 코드를 직접 편집하세요...",
+                ))
+                .rows(14)
+        });
         let clone_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search your GitHub repositories (name, owner)...")
+            InputState::new(window, cx).placeholder(initial_lang.t(
+                "Search your GitHub repositories (name, owner)...",
+                "GitHub 저장소 검색 (이름, 소유자)...",
+            ))
         });
         let command_palette_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Type command (fetch, pull, push, branch, stash, terminal, theme)...")
+            InputState::new(window, cx).placeholder(initial_lang.t(
+                "Type command (fetch, pull, push, branch, stash, terminal, theme)...",
+                "명령어 입력 (fetch, pull, push, branch, stash, terminal, theme)...",
+            ))
         });
 
         let mut subscriptions = Vec::new();
@@ -904,7 +977,6 @@ impl GitHedgehogApp {
             this.handle_global_keystroke(ev, window, cx);
         }));
 
-        let initial_lang = crate::i18n::AppLanguage::load_or_detect();
         let initial_startup_status = initial_lang
             .t("Loading workspace...", "작업 공간을 불러오는 중...")
             .to_string();
@@ -1107,6 +1179,7 @@ impl GitHedgehogApp {
             show_new_tab: false,
             show_terminal: false,
             modal: initial_modal,
+            stash_preview: None,
             command_palette_selected_idx: 0,
             commit_context_menu: None,
             toast: None,
@@ -1134,6 +1207,7 @@ impl GitHedgehogApp {
             terminal_input,
             modal_primary_input,
             modal_secondary_input,
+            conflict_custom_input,
             clone_search_input,
             command_palette_input,
             _subscriptions: subscriptions,
@@ -1491,14 +1565,84 @@ impl GitHedgehogApp {
         cx.notify();
     }
 
-    pub fn set_language(&mut self, lang: crate::i18n::AppLanguage, cx: &mut Context<Self>) {
+    pub fn set_language(
+        &mut self,
+        lang: crate::i18n::AppLanguage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.language = lang;
         lang.save();
+        self.refresh_input_placeholders(window, cx);
         self.notify_toast(
             ToastKind::Info,
             lang.t("Language switched to English", "언어가 한국어로 변경되었습니다"),
             cx,
         );
+    }
+
+    pub fn refresh_input_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let l = self.language;
+        self.search_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                l.t("Message, SHA or author:name", "커밋 메시지, SHA 또는 author:이름"),
+                window,
+                cx,
+            );
+        });
+        self.commit_summary_input.update(cx, |s, cx| {
+            s.set_placeholder(l.t("Commit message summary...", "커밋 제목 요약..."), window, cx);
+        });
+        self.commit_body_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                l.t(
+                    "Extended commit description (optional)...",
+                    "상세 커밋 설명 (선택 사항)...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.terminal_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                l.t(
+                    "Enter git or shell command and press Enter...",
+                    "git 또는 셸 명령어를 입력하고 Enter를 누르세요...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.conflict_custom_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                l.t(
+                    "Edit merged result for this conflict block...",
+                    "이 충돌 구간에 적용할 최종 코드를 직접 편집하세요...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.clone_search_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                l.t(
+                    "Search your GitHub repositories (name, owner)...",
+                    "GitHub 저장소 검색 (이름, 소유자)...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.command_palette_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                l.t(
+                    "Type command (fetch, pull, push, branch, stash, terminal, theme)...",
+                    "명령어 입력 (fetch, pull, push, branch, stash, terminal, theme)...",
+                ),
+                window,
+                cx,
+            );
+        });
     }
 
     pub fn open_input_modal(
@@ -1550,6 +1694,35 @@ impl GitHedgehogApp {
                     "https://github.com/owner/repo.git",
                     "https://github.com/owner/repo.git",
                 ),
+            ),
+            ModalKind::EditRemoteUrl { .. } => (
+                l.t(
+                    "https://github.com/owner/repo.git",
+                    "https://github.com/owner/repo.git",
+                ),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            ModalKind::RenameBranch { .. } => (
+                l.t("new-branch-name", "새 브랜치 이름"),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            ModalKind::LfsTrack { .. } => (
+                l.t("*.psd or assets/**/*.png", "*.psd 또는 assets/**/*.png"),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            ModalKind::ConfigureSigning { .. } => (
+                l.t(
+                    "Signing key ID or SSH public key path (optional)",
+                    "서명 키 ID 또는 SSH 공개키 경로 (선택 사항)",
+                ),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            ModalKind::EditWorkspace { .. } => (
+                l.t(
+                    "Workspace name (e.g. Core Services)",
+                    "워크스페이스 이름 (예: Core Services)",
+                ),
+                l.t("Description (optional)", "설명 (선택 사항)"),
             ),
             ModalKind::EditIdentity { .. } => (
                 l.t("Your Name", "작성자 이름"),
@@ -1611,7 +1784,7 @@ impl GitHedgehogApp {
     pub fn filtered_command_palette_entries(&self, cx: &App) -> Vec<(&'static str, &'static str, bool)> {
         let l = self.language;
         let query = self.command_palette_input.read(cx).value().trim().to_lowercase();
-        let commands: [(&'static str, &'static str, bool); 17] = [
+        let commands: [(&'static str, &'static str, bool); 21] = [
             (
                 "fetch",
                 l.t("Git: Fetch All Remotes", "Git: 모든 원격 Fetch"),
@@ -1637,6 +1810,11 @@ impl GitHedgehogApp {
                 true,
             ),
             (
+                "rename-branch",
+                l.t("Git: Rename Current Branch", "Git: 현재 브랜치 이름 변경"),
+                true,
+            ),
+            (
                 "merge",
                 l.t("Git: Merge Branch into HEAD", "Git: HEAD로 브랜치 병합"),
                 true,
@@ -1644,6 +1822,16 @@ impl GitHedgehogApp {
             (
                 "stash",
                 l.t("Git: Stash Working Changes", "Git: 작업 중인 변경 사항 스태시"),
+                true,
+            ),
+            (
+                "lfs-track",
+                l.t("Git LFS: Track File Pattern", "Git LFS: 파일 패턴 추적 추가"),
+                true,
+            ),
+            (
+                "signing",
+                l.t("Git: Configure Commit Signing", "Git: 커밋 서명 설정"),
                 true,
             ),
             (
@@ -1659,6 +1847,14 @@ impl GitHedgehogApp {
             (
                 "terminal",
                 l.t("View: Toggle Embedded Terminal", "보기: 내장 터미널 전환"),
+                true,
+            ),
+            (
+                "open-folder",
+                l.t(
+                    "Repo: Open Folder in File Manager",
+                    "저장소: 파일 탐색기에서 폴더 열기",
+                ),
                 true,
             ),
             (
@@ -1726,11 +1922,15 @@ impl GitHedgehogApp {
                 | "pull-rebase"
                 | "push"
                 | "branch"
+                | "rename-branch"
                 | "merge"
                 | "stash"
+                | "lfs-track"
+                | "signing"
                 | "undo"
                 | "redo"
                 | "terminal"
+                | "open-folder"
         );
         if requires_repo && !has_repo {
             self.notify_toast(
@@ -1751,14 +1951,75 @@ impl GitHedgehogApp {
                 self.open_input_modal(ModalKind::CreateBranch { from_ref: None }, "", "", window, cx);
                 return;
             }
+            "rename-branch" => {
+                if let Some((root, cur)) = self.active_repo().and_then(|r| {
+                    r.summary
+                        .head_branch
+                        .clone()
+                        .map(|b| (r.engine.repo_path.clone(), b))
+                }) {
+                    self.open_input_modal(
+                        ModalKind::RenameBranch {
+                            root,
+                            old_name: cur.clone(),
+                        },
+                        &cur,
+                        "",
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                self.notify_toast(
+                    ToastKind::Error,
+                    self.language.t(
+                        "Cannot rename while HEAD is detached",
+                        "분리된 HEAD 상태에서는 브랜치 이름을 변경할 수 없습니다",
+                    ),
+                    cx,
+                );
+            }
             "merge" => self.modal = ModalKind::MergeBranchPicker,
             "stash" => {
                 self.open_input_modal(ModalKind::CreateStash, "", "", window, cx);
                 return;
             }
+            "lfs-track" => {
+                if let Some(root) = self.active_repo().map(|r| r.engine.repo_path.clone()) {
+                    self.open_input_modal(ModalKind::LfsTrack { root }, "", "", window, cx);
+                    return;
+                }
+            }
+            "signing" => {
+                if let Some((root, enabled, format)) = self.active_repo().map(|r| {
+                    (
+                        r.engine.repo_path.clone(),
+                        r.summary.signing_enabled,
+                        r.summary.signing_format.clone(),
+                    )
+                }) {
+                    self.open_input_modal(
+                        ModalKind::ConfigureSigning {
+                            root,
+                            enabled,
+                            format,
+                        },
+                        "",
+                        "",
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            }
             "undo" => self.undo_last(cx),
             "redo" => self.redo_last(cx),
             "terminal" => self.toggle_terminal(cx),
+            "open-folder" => {
+                if let Some(path) = self.active_repo().map(|r| r.engine.repo_path.clone()) {
+                    let _ = open::that(&path);
+                }
+            }
             "open" => self.open_repo_dialog(window, cx),
             "clone" => self.open_clone_modal(window, cx),
             "workspaces" => self.active_main_tab = MainTab::Workspaces,
@@ -1840,6 +2101,19 @@ impl GitHedgehogApp {
                 move |engine| engine.add_remote(v1.trim(), v2.trim()),
                 cx,
             ),
+            ModalKind::EditRemoteUrl { root, name } => self.update_repo_config(
+                &root,
+                self.language
+                    .t("Remote URL updated", "원격 저장소 URL을 변경했습니다"),
+                move |engine| engine.set_remote_url(&name, v1.trim()),
+                cx,
+            ),
+            ModalKind::RenameBranch { root, old_name } => {
+                self.rename_branch(&root, &old_name, &v1, cx);
+            }
+            ModalKind::LfsTrack { root } => self.lfs_track(&root, &v1, cx),
+            ModalKind::ConfigureSigning { .. } => self.save_signing_config(cx),
+            ModalKind::EditWorkspace { id } => self.update_workspace(id, v1, v2, false, cx),
             ModalKind::EditIdentity { root } => self.update_repo_config(
                 &root,
                 self.language
@@ -1863,6 +2137,7 @@ impl GitHedgehogApp {
             || self.terminal_input.focus_handle(cx).is_focused(window)
             || self.modal_primary_input.focus_handle(cx).is_focused(window)
             || self.modal_secondary_input.focus_handle(cx).is_focused(window)
+            || self.conflict_custom_input.focus_handle(cx).is_focused(window)
             || self.clone_search_input.focus_handle(cx).is_focused(window)
             || self.command_palette_input.focus_handle(cx).is_focused(window);
         if shared {
@@ -3127,6 +3402,9 @@ impl GitHedgehogApp {
                 prev_oid,
                 branch,
             } => self.run_reset(&oid, ResetMode::Mixed, prev_oid, branch, cx),
+            DestructiveAction::DeleteBranch { name, oid, force } => {
+                self.delete_branch(&name, &oid, force, cx)
+            }
             DestructiveAction::DeleteTag { name } => self.delete_tag(&name, cx),
             DestructiveAction::DropStash { index, .. } => self.stash_action(index, "drop", cx),
             DestructiveAction::RemoveWorktree { path, force } => {
@@ -3624,10 +3902,27 @@ impl GitHedgehogApp {
                             );
                         }
                         app.refresh_repo_by_path(&repo_path, cx);
-                        app.notify_toast(ToastKind::Success, format!("Checked out {target_owned}"), cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            match app.language {
+                                crate::i18n::AppLanguage::En => format!("Checked out {target_owned}"),
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("{target_owned} 체크아웃 완료")
+                                }
+                            },
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Checkout failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Checkout failed", "체크아웃 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -3674,10 +3969,120 @@ impl GitHedgehogApp {
                             repo.undo.clear();
                         }
                         app.refresh_repo_by_path(&root, cx);
-                        app.notify_toast(ToastKind::Success, format!("Created & checked out '{name}'"), cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            match app.language {
+                                crate::i18n::AppLanguage::En => {
+                                    format!("Created & checked out '{name}'")
+                                }
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("'{name}' 브랜치를 생성하고 체크아웃했습니다")
+                                }
+                            },
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Branch failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Branch failed", "브랜치 생성 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn rename_branch(
+        &mut self,
+        root: &std::path::Path,
+        old_name: &str,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let new_trimmed = new_name.trim().to_string();
+        if new_trimmed.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language
+                    .t("Please enter a new branch name", "새 브랜치 이름을 입력해 주세요"),
+                cx,
+            );
+            return;
+        }
+        if new_trimmed == old_name {
+            self.modal = ModalKind::None;
+            cx.notify();
+            return;
+        }
+        let Some(engine) = self
+            .open_repos
+            .iter()
+            .find(|r| r.engine.repo_path == root)
+            .map(|r| r.engine.clone())
+        else {
+            return;
+        };
+        let repo_path = root.to_path_buf();
+        let old_owned = old_name.to_string();
+        self.modal = ModalKind::None;
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Renaming branch '{old_owned}'..."),
+                crate::i18n::AppLanguage::Ko => format!("'{old_owned}' 브랜치 이름 변경 중..."),
+            },
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        let old_run = old_owned.clone();
+        let new_run = new_trimmed.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.rename_branch(&old_run, &new_run))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(repo) = app
+                            .open_repos
+                            .iter_mut()
+                            .find(|r| r.engine.repo_path == repo_path)
+                        {
+                            repo.undo.clear();
+                        }
+                        app.refresh_repo_by_path(&repo_path, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            match app.language {
+                                crate::i18n::AppLanguage::En => {
+                                    format!("Renamed branch '{old_owned}' → '{new_trimmed}'")
+                                }
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("'{old_owned}' 브랜치 이름을 '{new_trimmed}'(으)로 변경했습니다")
+                                }
+                            },
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!(
+                            "{}: {e}",
+                            app.language.t("Rename branch failed", "브랜치 이름 변경 실패")
+                        ),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -3692,7 +4097,13 @@ impl GitHedgehogApp {
         let repo_path = repo.engine.repo_path.clone();
         let name_owned = name.to_string();
         let oid_owned = oid.to_string();
-        self.begin_busy(format!("Deleting branch '{name_owned}'..."), cx);
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Deleting branch '{name_owned}'..."),
+                crate::i18n::AppLanguage::Ko => format!("'{name_owned}' 브랜치 삭제 중..."),
+            },
+            cx,
+        );
 
         let rt = Arc::clone(&self.runtime);
         let n_run = name_owned.clone();
@@ -3721,14 +4132,47 @@ impl GitHedgehogApp {
                         app.refresh_repo_by_path(&repo_path, cx);
                         app.notify_toast(
                             ToastKind::Info,
-                            format!("Deleted branch '{name_owned}' (Undo available)"),
+                            match app.language {
+                                crate::i18n::AppLanguage::En => {
+                                    format!("Deleted branch '{name_owned}' (Undo available)")
+                                }
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("'{name_owned}' 브랜치를 삭제했습니다 (실행 취소 가능)")
+                                }
+                            },
                             cx,
                         );
                     }
                     Ok(Err(e)) => {
-                        app.notify_toast(ToastKind::Error, format!("Delete branch failed: {e}"), cx)
+                        let msg = e.to_string();
+                        let lower = msg.to_ascii_lowercase();
+                        // Offer an explicit 2nd confirmation to force-delete (`-D`) unmerged branches.
+                        if !force && (lower.contains("not fully merged") || lower.contains("git branch -d")) {
+                            app.modal = ModalKind::Confirm {
+                                root: repo_path.clone(),
+                                action: DestructiveAction::DeleteBranch {
+                                    name: name_owned,
+                                    oid: oid_owned,
+                                    force: true,
+                                },
+                            };
+                            cx.notify();
+                        } else {
+                            app.notify_toast(
+                                ToastKind::Error,
+                                format!(
+                                    "{}: {msg}",
+                                    app.language.t("Delete branch failed", "브랜치 삭제 실패")
+                                ),
+                                cx,
+                            );
+                        }
                     }
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -3762,13 +4206,33 @@ impl GitHedgehogApp {
                 }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
-                    Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Merged '{branch_owned}'"), cx),
-                    Ok(Err(e)) => app.notify_toast(
-                        ToastKind::Error,
-                        format!("Merge conflict or error ({branch_owned}): {e}"),
+                    Ok(Ok(_)) => app.notify_toast(
+                        ToastKind::Success,
+                        match app.language {
+                            crate::i18n::AppLanguage::En => format!("Merged '{branch_owned}'"),
+                            crate::i18n::AppLanguage::Ko => {
+                                format!("'{branch_owned}' 병합을 완료했습니다")
+                            }
+                        },
                         cx,
                     ),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        match app.language {
+                            crate::i18n::AppLanguage::En => {
+                                format!("Merge conflict or error ({branch_owned}): {e}")
+                            }
+                            crate::i18n::AppLanguage::Ko => {
+                                format!("병합 충돌 또는 오류 ({branch_owned}): {e}")
+                            }
+                        },
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -3801,9 +4265,24 @@ impl GitHedgehogApp {
                 }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
-                    Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Cherry-picked {short}"), cx),
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cherry-pick failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Ok(_)) => app.notify_toast(
+                        ToastKind::Success,
+                        match app.language {
+                            crate::i18n::AppLanguage::En => format!("Cherry-picked {short}"),
+                            crate::i18n::AppLanguage::Ko => format!("{short} 체리픽 완료"),
+                        },
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Cherry-pick failed", "체리픽 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -3836,9 +4315,24 @@ impl GitHedgehogApp {
                 }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
-                    Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Reverted {short}"), cx),
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Revert failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Ok(_)) => app.notify_toast(
+                        ToastKind::Success,
+                        match app.language {
+                            crate::i18n::AppLanguage::En => format!("Reverted {short}"),
+                            crate::i18n::AppLanguage::Ko => format!("{short} 리버트 완료"),
+                        },
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Revert failed", "리버트 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -4055,10 +4549,25 @@ impl GitHedgehogApp {
                             );
                         }
                         app.refresh_repo_by_path(&repo_path, cx);
-                        app.notify_toast(ToastKind::Success, format!("Reset ({mode:?}) completed"), cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            match app.language {
+                                crate::i18n::AppLanguage::En => format!("Reset ({mode:?}) completed"),
+                                crate::i18n::AppLanguage::Ko => format!("리셋({mode:?}) 완료"),
+                            },
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Reset failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Reset failed", "리셋 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -4084,7 +4593,13 @@ impl GitHedgehogApp {
         let oid_owned = oid.to_string();
         let msg_owned = msg.map(str::to_string);
         self.modal = ModalKind::None;
-        self.begin_busy(format!("Creating tag '{name_owned}'..."), cx);
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Creating tag '{name_owned}'..."),
+                crate::i18n::AppLanguage::Ko => format!("'{name_owned}' 태그 생성 중..."),
+            },
+            cx,
+        );
 
         let rt = Arc::clone(&self.runtime);
         let n_run = name_owned.clone();
@@ -4097,10 +4612,27 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(_)) => {
                         app.refresh_repo_by_path(&root, cx);
-                        app.notify_toast(ToastKind::Success, format!("Created tag '{name_owned}'"), cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            match app.language {
+                                crate::i18n::AppLanguage::En => format!("Created tag '{name_owned}'"),
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("'{name_owned}' 태그를 생성했습니다")
+                                }
+                            },
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Tag failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Tag failed", "태그 생성 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -4114,7 +4646,13 @@ impl GitHedgehogApp {
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
         let name_owned = name.to_string();
-        self.begin_busy(format!("Deleting tag '{name_owned}'..."), cx);
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Deleting tag '{name_owned}'..."),
+                crate::i18n::AppLanguage::Ko => format!("'{name_owned}' 태그 삭제 중..."),
+            },
+            cx,
+        );
 
         let rt = Arc::clone(&self.runtime);
         let n_run = name_owned.clone();
@@ -4125,10 +4663,27 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(_)) => {
                         app.refresh_repo_by_path(&root, cx);
-                        app.notify_toast(ToastKind::Info, format!("Deleted tag '{name_owned}'"), cx);
+                        app.notify_toast(
+                            ToastKind::Info,
+                            match app.language {
+                                crate::i18n::AppLanguage::En => format!("Deleted tag '{name_owned}'"),
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("'{name_owned}' 태그를 삭제했습니다")
+                                }
+                            },
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Delete tag failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Delete tag failed", "태그 삭제 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -4143,7 +4698,11 @@ impl GitHedgehogApp {
         };
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
-        self.begin_busy("Fetching all remotes...", cx);
+        self.begin_busy(
+            self.language
+                .t("Fetching all remotes...", "모든 원격 저장소 Fetch 중..."),
+            cx,
+        );
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -4153,10 +4712,23 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(_)) => {
                         app.refresh_repo_by_path(&root, cx);
-                        app.notify_toast(ToastKind::Success, "Fetched all remotes", cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            app.language
+                                .t("Fetched all remotes", "모든 원격 저장소를 Fetch했습니다"),
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Fetch failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Fetch task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Fetch failed", "Fetch 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Fetch task error", "Fetch 작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -4169,7 +4741,13 @@ impl GitHedgehogApp {
         };
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
-        self.begin_busy(format!("Pulling ({mode:?})..."), cx);
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Pulling ({mode:?})..."),
+                crate::i18n::AppLanguage::Ko => format!("Pull 진행 중 ({mode:?})..."),
+            },
+            cx,
+        );
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -4181,9 +4759,21 @@ impl GitHedgehogApp {
                 }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
-                    Ok(Ok(_)) => app.notify_toast(ToastKind::Success, "Pull completed", cx),
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Pull failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Pull task error: {e}"), cx),
+                    Ok(Ok(_)) => app.notify_toast(
+                        ToastKind::Success,
+                        app.language.t("Pull completed", "Pull 완료"),
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Pull failed", "Pull 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Pull task error", "Pull 작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -4270,6 +4860,7 @@ impl GitHedgehogApp {
             branch,
             remote,
             track: head.upstream.is_none(),
+            force_with_lease: false,
         };
         self.open_input_modal(modal, &target, "", window, cx);
     }
@@ -4280,6 +4871,7 @@ impl GitHedgehogApp {
             branch,
             remote: Some(remote),
             track,
+            force_with_lease,
         } = self.modal.clone()
         else {
             return;
@@ -4301,24 +4893,73 @@ impl GitHedgehogApp {
             return;
         }
         self.modal = ModalKind::None;
-        self.begin_busy(format!("Pushing to {remote}..."), cx);
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Pushing to {remote}..."),
+                crate::i18n::AppLanguage::Ko => format!("{remote}(으)로 Push 중..."),
+            },
+            cx,
+        );
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn_blocking(move || engine.push_branch(&remote, &branch, &target, track))
+                .spawn_blocking(move || {
+                    engine.push_branch_with_options(&remote, &branch, &target, track, force_with_lease)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
                 app.refresh_repo_by_path(&root, cx);
                 match res {
-                    Ok(Ok(_)) => app.notify_toast(ToastKind::Success, "Push succeeded", cx),
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Push failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Push task error: {e}"), cx),
+                    Ok(Ok(_)) => app.notify_toast(
+                        ToastKind::Success,
+                        if force_with_lease {
+                            app.language.t(
+                                "Force push (--force-with-lease) succeeded",
+                                "강제 푸시(--force-with-lease) 완료",
+                            )
+                        } else {
+                            app.language.t("Push succeeded", "Push 완료")
+                        },
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Push failed", "Push 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Push task error", "Push 작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
         .detach();
+    }
+
+    pub fn save_signing_config(&mut self, cx: &mut Context<Self>) {
+        let ModalKind::ConfigureSigning {
+            root,
+            enabled,
+            format,
+        } = self.modal.clone()
+        else {
+            return;
+        };
+        let key_raw = self.modal_primary_input.read(cx).value().trim().to_string();
+        let key = (!key_raw.is_empty()).then_some(key_raw);
+        let msg = self
+            .language
+            .t("Commit signing settings updated", "커밋 서명 설정을 저장했습니다");
+        self.update_repo_config(
+            &root,
+            msg,
+            move |engine| engine.configure_signing(enabled, &format, key.as_deref()),
+            cx,
+        );
     }
 
     // --- 3-Way Merge Conflict Editor ---
@@ -4364,6 +5005,50 @@ impl GitHedgehogApp {
             }
             repo.rebuild_conflict_preview();
         }
+        cx.notify();
+    }
+
+    pub fn open_custom_conflict_editor(
+        &mut self,
+        hunk_id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = self
+            .active_repo()
+            .and_then(|r| r.active_conflict.as_ref())
+            .and_then(|cf| {
+                cf.segments.iter().find_map(|seg| match seg {
+                    hedgehog_core::ConflictSegment::Conflict(h) if h.id == hunk_id => {
+                        if let Some(ref custom) = h.custom_text {
+                            Some(custom.clone())
+                        } else {
+                            let mut combined = h.current_lines.clone();
+                            combined.extend(h.incoming_lines.iter().cloned());
+                            Some(combined.join("\n"))
+                        }
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or_default();
+        self.conflict_custom_input.update(cx, |s, cx| {
+            s.set_value(initial, window, cx);
+            s.focus(window, cx);
+        });
+        self.modal = ModalKind::EditConflictHunk { hunk_id };
+        cx.notify();
+    }
+
+    pub fn apply_custom_conflict_hunk(&mut self, hunk_id: usize, cx: &mut Context<Self>) {
+        let custom_text = self.conflict_custom_input.read(cx).value().to_string();
+        if let Some(repo) = self.active_repo_mut() {
+            if let Some(cf) = repo.active_conflict.as_mut() {
+                cf.set_choice(hunk_id, ConflictChoice::Custom, Some(custom_text));
+            }
+            repo.rebuild_conflict_preview();
+        }
+        self.modal = ModalKind::None;
         cx.notify();
     }
 
@@ -4622,6 +5307,53 @@ impl GitHedgehogApp {
         .detach();
     }
 
+    pub fn open_stash_preview(&mut self, index: usize, message: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        self.stash_preview = Some(StashPreviewState {
+            index,
+            message,
+            loading: true,
+            files: Arc::from([]),
+            file_indices: Arc::from([]),
+            selected_file_idx: 0,
+            error: None,
+            scroll_handle: UniformListScrollHandle::new(),
+        });
+        self.modal = ModalKind::StashPreview;
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.stash_diff(index)).await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(preview) = app.stash_preview.as_mut()
+                    && preview.index == index
+                {
+                    preview.loading = false;
+                    match res {
+                        Ok(Ok(files)) => {
+                            let indices: Vec<_> = files
+                                .iter()
+                                .map(|f| crate::views::diff_viewer::index_diff_hunks(&f.hunks))
+                                .collect();
+                            preview.files = files.into();
+                            preview.file_indices = indices.into();
+                            preview.selected_file_idx = 0;
+                            preview.error = None;
+                        }
+                        Ok(Err(e)) => preview.error = Some(e.to_string()),
+                        Err(e) => preview.error = Some(e.to_string()),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn stash_action(&mut self, index: usize, action: &str, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else {
             return;
@@ -4629,7 +5361,13 @@ impl GitHedgehogApp {
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
         let action_owned = action.to_string();
-        self.begin_busy(format!("Stash {action_owned}..."), cx);
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Stash {action_owned}..."),
+                crate::i18n::AppLanguage::Ko => format!("스태시 {action_owned} 중..."),
+            },
+            cx,
+        );
         let rt = Arc::clone(&self.runtime);
         let act = action_owned.clone();
         cx.spawn(async move |this, cx| {
@@ -4648,12 +5386,32 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(_)) => {
                         app.refresh_repo_by_path(&root, cx);
-                        app.notify_toast(ToastKind::Success, format!("Stash {action_owned} succeeded"), cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            match app.language {
+                                crate::i18n::AppLanguage::En => format!("Stash {action_owned} succeeded"),
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("스태시 {action_owned} 완료")
+                                }
+                            },
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => {
-                        app.notify_toast(ToastKind::Error, format!("Stash {action_owned} failed: {e}"), cx)
-                    }
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Stash task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        match app.language {
+                            crate::i18n::AppLanguage::En => format!("Stash {action_owned} failed: {e}"),
+                            crate::i18n::AppLanguage::Ko => {
+                                format!("스태시 {action_owned} 실패: {e}")
+                            }
+                        },
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -4717,7 +5475,13 @@ impl GitHedgehogApp {
         let root = repo.engine.repo_path.clone();
         let kind_owned = kind.to_string();
         self.modal = ModalKind::None;
-        self.begin_busy(format!("Starting GitFlow {kind_owned}..."), cx);
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Starting GitFlow {kind_owned}..."),
+                crate::i18n::AppLanguage::Ko => format!("GitFlow {kind_owned} 시작 중..."),
+            },
+            cx,
+        );
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
@@ -4737,14 +5501,30 @@ impl GitHedgehogApp {
                         app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(
                             ToastKind::Success,
-                            format!("Started GitFlow branch '{branch}'"),
+                            match app.language {
+                                crate::i18n::AppLanguage::En => {
+                                    format!("Started GitFlow branch '{branch}'")
+                                }
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("GitFlow 브랜치 '{branch}'을(를) 시작했습니다")
+                                }
+                            },
                             cx,
                         );
                     }
-                    Ok(Err(e)) => {
-                        app.notify_toast(ToastKind::Error, format!("GitFlow start failed: {e}"), cx)
-                    }
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("GitFlow task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!(
+                            "{}: {e}",
+                            app.language.t("GitFlow start failed", "GitFlow 시작 실패")
+                        ),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -4776,7 +5556,13 @@ impl GitHedgehogApp {
         let kind_owned = kind.to_string();
         let name_for_msg = trimmed.clone();
         self.modal = ModalKind::None;
-        self.begin_busy(format!("Finishing GitFlow {kind_owned}..."), cx);
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Finishing GitFlow {kind_owned}..."),
+                crate::i18n::AppLanguage::Ko => format!("GitFlow {kind_owned} 완료 중..."),
+            },
+            cx,
+        );
         let rt = Arc::clone(&self.runtime);
         let k_run = kind_owned.clone();
         cx.spawn(async move |this, cx| {
@@ -4796,13 +5582,29 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(())) => app.notify_toast(
                         ToastKind::Success,
-                        format!("Finished GitFlow {kind_owned} '{name_for_msg}'"),
+                        match app.language {
+                            crate::i18n::AppLanguage::En => {
+                                format!("Finished GitFlow {kind_owned} '{name_for_msg}'")
+                            }
+                            crate::i18n::AppLanguage::Ko => {
+                                format!("GitFlow {kind_owned} '{name_for_msg}'을(를) 완료했습니다")
+                            }
+                        },
                         cx,
                     ),
-                    Ok(Err(e)) => {
-                        app.notify_toast(ToastKind::Error, format!("GitFlow finish failed: {e}"), cx)
-                    }
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("GitFlow task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!(
+                            "{}: {e}",
+                            app.language.t("GitFlow finish failed", "GitFlow 완료 실패")
+                        ),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -5012,6 +5814,75 @@ impl GitHedgehogApp {
         .detach();
     }
 
+    pub fn lfs_track(&mut self, root: &std::path::Path, pattern: &str, cx: &mut Context<Self>) {
+        let pat = pattern.trim().to_string();
+        if pat.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter a file pattern (e.g. *.psd)",
+                    "추적할 파일 패턴을 입력해 주세요 (예: *.psd)",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(engine) = self
+            .open_repos
+            .iter()
+            .find(|r| r.engine.repo_path == root)
+            .map(|r| r.engine.clone())
+        else {
+            return;
+        };
+        let repo_path = root.to_path_buf();
+        self.modal = ModalKind::None;
+        self.begin_busy(
+            self.language
+                .t("Tracking Git LFS pattern...", "Git LFS 패턴 추적 설정 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        let pat_run = pat.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.lfs_track(&pat_run)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(_)) => {
+                        app.refresh_repo_by_path(&repo_path, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            match app.language {
+                                crate::i18n::AppLanguage::En => {
+                                    format!("Tracking '{pat}' with Git LFS (.gitattributes updated)")
+                                }
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("'{pat}' 패턴을 Git LFS에 추가했습니다 (.gitattributes 갱신됨)")
+                                }
+                            },
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!(
+                            "{}: {e}",
+                            app.language.t("Git LFS track failed", "Git LFS 추적 실패")
+                        ),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn lfs_pull(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else {
             return;
@@ -5109,14 +5980,93 @@ impl GitHedgehogApp {
                         .iter_mut()
                         .find(|r| r.engine.repo_path == repo_root)
                     {
-                        repo.terminals.push(session);
+                        repo.terminals.push(Arc::new(session));
                         repo.active_terminal_idx = repo.terminals.len() - 1;
                         repo.last_terminal_version = 0;
+                        repo.last_terminal_size.store(0, Ordering::Relaxed);
                     }
                     cx.notify();
                 }
-                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Failed to spawn shell: {e}"), cx),
-                Err(e) => app.notify_toast(ToastKind::Error, format!("Shell spawn task error: {e}"), cx),
+                Ok(Err(e)) => app.notify_toast(
+                    ToastKind::Error,
+                    format!("{}: {e}", app.language.t("Failed to spawn shell", "셸 실행 실패")),
+                    cx,
+                ),
+                Err(e) => app.notify_toast(
+                    ToastKind::Error,
+                    format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub fn interrupt_active_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo()
+            && let Some(term) = repo.terminals.get(repo.active_terminal_idx)
+        {
+            if let Err(e) = term.write_raw("\x03") {
+                self.notify_toast(
+                    ToastKind::Error,
+                    format!("{}: {e}", self.language.t("Terminal error", "터미널 오류")),
+                    cx,
+                );
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn restart_active_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some((repo_root, idx, title, cwd)) = self.active_repo().map(|r| {
+            let idx = r.active_terminal_idx;
+            let title = r
+                .terminals
+                .get(idx)
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "main".into());
+            (r.engine.repo_path.clone(), idx, title, r.engine.repo_path.clone())
+        }) else {
+            return;
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || TerminalSession::spawn(id, title, cwd))
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(session)) => {
+                    if let Some(repo) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == repo_root)
+                    {
+                        if idx < repo.terminals.len() {
+                            repo.terminals[idx] = Arc::new(session);
+                            repo.active_terminal_idx = idx;
+                        } else {
+                            repo.terminals.push(Arc::new(session));
+                            repo.active_terminal_idx = repo.terminals.len() - 1;
+                        }
+                        repo.last_terminal_version = 0;
+                        repo.last_terminal_size.store(0, Ordering::Relaxed);
+                    }
+                    cx.notify();
+                }
+                Ok(Err(e)) => app.notify_toast(
+                    ToastKind::Error,
+                    format!(
+                        "{}: {e}",
+                        app.language.t("Failed to restart shell", "셸 재시작 실패")
+                    ),
+                    cx,
+                ),
+                Err(e) => app.notify_toast(
+                    ToastKind::Error,
+                    format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                    cx,
+                ),
             });
         })
         .detach();
@@ -5145,14 +6095,23 @@ impl GitHedgehogApp {
                             .iter_mut()
                             .find(|r| r.engine.repo_path == repo_root)
                         {
-                            r.terminals.push(session);
+                            r.terminals.push(Arc::new(session));
                             r.active_terminal_idx = r.terminals.len() - 1;
                             r.last_terminal_version = 0;
+                            r.last_terminal_size.store(0, Ordering::Relaxed);
                         }
                         cx.notify();
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Terminal error: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Terminal task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Terminal error", "터미널 오류")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 });
             })
             .detach();
@@ -5162,7 +6121,11 @@ impl GitHedgehogApp {
             && let Some(term) = repo.terminals.get(repo.active_terminal_idx)
             && let Err(e) = term.send_command(cmd)
         {
-            self.notify_toast(ToastKind::Error, format!("Terminal error: {e}"), cx);
+            self.notify_toast(
+                ToastKind::Error,
+                format!("{}: {e}", self.language.t("Terminal error", "터미널 오류")),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -5254,17 +6217,35 @@ impl GitHedgehogApp {
                             cx.activate(true);
                             app.notify_toast(
                                 ToastKind::Success,
-                                format!("Signed in with GitHub (@{uname})"),
+                                match app.language {
+                                    crate::i18n::AppLanguage::En => {
+                                        format!("Signed in with GitHub (@{uname})")
+                                    }
+                                    crate::i18n::AppLanguage::Ko => {
+                                        format!("GitHub(@{uname}) 로그인 완료")
+                                    }
+                                },
                                 cx,
                             );
                             true
                         }
                         Ok(Err(e)) => {
-                            app.notify_toast(ToastKind::Error, format!("GitHub sign-in failed: {e:#}"), cx);
+                            app.notify_toast(
+                                ToastKind::Error,
+                                format!(
+                                    "{}: {e:#}",
+                                    app.language.t("GitHub sign-in failed", "GitHub 로그인 실패")
+                                ),
+                                cx,
+                            );
                             false
                         }
                         Err(e) => {
-                            app.notify_toast(ToastKind::Error, format!("Auth task error: {e}"), cx);
+                            app.notify_toast(
+                                ToastKind::Error,
+                                format!("{}: {e}", app.language.t("Auth task error", "인증 작업 오류")),
+                                cx,
+                            );
                             false
                         }
                     }
@@ -5332,7 +6313,14 @@ impl GitHedgehogApp {
                     }
                     app.workspaces = ws;
                     app.cloud_patches = patches;
-                    app.notify_toast(ToastKind::Info, "Local offline mode active", cx);
+                    app.notify_toast(
+                        ToastKind::Info,
+                        app.language.t(
+                            "Local offline mode active",
+                            "로컬 오프라인 모드가 활성화되었습니다",
+                        ),
+                        cx,
+                    );
                 });
             }
         })
@@ -5474,14 +6462,26 @@ impl GitHedgehogApp {
 
     pub fn create_github_pr(&mut self, title: String, base: String, cx: &mut Context<Self>) {
         let Some(token) = self.github_token.clone() else {
-            self.notify_toast(ToastKind::Error, "Connect GitHub first", cx);
+            self.notify_toast(
+                ToastKind::Error,
+                self.language
+                    .t("Connect GitHub first", "먼저 GitHub에 로그인해 주세요"),
+                cx,
+            );
             return;
         };
         let Some(repo) = self.active_repo() else {
             return;
         };
         let Some((owner, repo_name)) = repo.github_owner_repo() else {
-            self.notify_toast(ToastKind::Error, "Current repository has no GitHub remote", cx);
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Current repository has no GitHub remote",
+                    "현재 저장소에 GitHub 원격 저장소가 없습니다",
+                ),
+                cx,
+            );
             return;
         };
         let head = repo.summary.head_branch.clone().unwrap_or_else(|| "main".into());
@@ -5492,7 +6492,13 @@ impl GitHedgehogApp {
         };
 
         self.modal = ModalKind::None;
-        self.begin_busy("Creating GitHub Pull Request...", cx);
+        self.begin_busy(
+            self.language.t(
+                "Creating GitHub Pull Request...",
+                "GitHub Pull Request 생성 중...",
+            ),
+            cx,
+        );
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -5510,12 +6516,27 @@ impl GitHedgehogApp {
                         app.refresh_repo_github_prs(cx);
                         app.notify_toast(
                             ToastKind::Success,
-                            format!("Created PR #{}: {}", pr.number, pr.title),
+                            match app.language {
+                                crate::i18n::AppLanguage::En => {
+                                    format!("Created PR #{}: {}", pr.number, pr.title)
+                                }
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("PR #{} 생성 완료: {}", pr.number, pr.title)
+                                }
+                            },
                             cx,
                         );
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("PR error: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("PR error", "PR 생성 오류")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -5597,6 +6618,91 @@ impl GitHedgehogApp {
         .detach();
     }
 
+    pub fn update_workspace(
+        &mut self,
+        id: String,
+        name: String,
+        desc: String,
+        sync_open_tabs: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter a workspace name",
+                    "워크스페이스 이름을 입력해 주세요",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(mut ws) = self.workspaces.iter().find(|w| w.id == id).cloned() else {
+            return;
+        };
+        ws.name = name;
+        ws.description = desc;
+        if sync_open_tabs {
+            ws.repo_paths = self
+                .open_repos
+                .iter()
+                .map(|r| r.engine.repo_path.to_string_lossy().to_string())
+                .collect();
+        }
+        ws.updated_at = chrono::Utc::now().timestamp();
+        let session = self
+            .auth_session
+            .clone()
+            .unwrap_or_else(AuthSession::offline_local);
+        self.modal = ModalKind::None;
+        let attempt_id = self.auth_attempt_id;
+        let local = session.is_offline_local;
+        let cfg = self.backend_config.clone();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let client = CloudClient::new(cfg);
+                    let fresh = client.ensure_fresh_session(&session).await?;
+                    client.save_workspace(&fresh, &ws).await?;
+                    anyhow::Ok((ws, fresh))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.auth_attempt_id != attempt_id {
+                    return;
+                }
+                match res {
+                    Ok(Ok((saved, fresh))) => {
+                        if !local {
+                            app.auth_session = Some(fresh);
+                        }
+                        if let Some(existing) = app.workspaces.iter_mut().find(|w| w.id == saved.id) {
+                            *existing = saved;
+                        }
+                        app.notify_toast(
+                            ToastKind::Success,
+                            app.language.t("Workspace updated", "워크스페이스를 수정했습니다"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Cloud sync error", "동기화 오류")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn batch_fetch_workspace(&mut self, ws_idx: usize, cx: &mut Context<Self>) {
         let Some(ws) = self.workspaces.get(ws_idx) else {
             return;
@@ -5605,7 +6711,15 @@ impl GitHedgehogApp {
         let paths_for_refresh = paths.clone();
         let gh_u = self.github_username.clone();
         let gh_t = self.github_token.clone();
-        self.begin_busy(format!("Batch fetching {} repos...", paths.len()), cx);
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Batch fetching {} repos...", paths.len()),
+                crate::i18n::AppLanguage::Ko => {
+                    format!("저장소 {}개 일괄 Fetch 중...", paths.len())
+                }
+            },
+            cx,
+        );
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -5639,7 +6753,12 @@ impl GitHedgehogApp {
                 }
                 app.notify_toast(
                     ToastKind::Success,
-                    format!("Batch fetched {count} repositories"),
+                    match app.language {
+                        crate::i18n::AppLanguage::En => format!("Batch fetched {count} repositories"),
+                        crate::i18n::AppLanguage::Ko => {
+                            format!("저장소 {count}개 일괄 Fetch 완료")
+                        }
+                    },
                     cx,
                 );
             });
@@ -5775,12 +6894,27 @@ impl GitHedgehogApp {
                         app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(
                             ToastKind::Success,
-                            format!("Applied Cloud Patch '{title}' ({code})"),
+                            match app.language {
+                                crate::i18n::AppLanguage::En => {
+                                    format!("Applied patch '{title}' ({code})")
+                                }
+                                crate::i18n::AppLanguage::Ko => {
+                                    format!("패치 '{title}' ({code}) 적용 완료")
+                                }
+                            },
                             cx,
                         );
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Apply patch failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Apply patch task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Apply patch failed", "패치 적용 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })

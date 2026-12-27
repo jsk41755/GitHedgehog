@@ -129,7 +129,11 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             h_flex()
                                 .gap_1p5()
                                 .items_center()
-                                .child(div().w(px(240.)).child(Input::new(&app.search_input).xsmall()))
+                                .child(
+                                    div()
+                                        .w(px(240.))
+                                        .child(Input::new(&app.search_input).xsmall().cleanable(true)),
+                                )
                                 .child(
                                     Button::new("hist-refresh")
                                         .ghost()
@@ -236,7 +240,11 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xFFFFFF))
-                                            .child(if has_conflicts { "CONFLICTS" } else { "Uncommitted" }),
+                                            .child(if has_conflicts {
+                                                app.language.t("CONFLICTS", "충돌")
+                                            } else {
+                                                app.language.t("Uncommitted", "미커밋")
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -248,11 +256,18 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_primary)
-                                            .child(format!(
-                                                "Uncommitted changes ({} staged, {} unstaged) — Click to open File Status",
-                                                repo.status.staged.len(),
-                                                repo.status.unstaged.len(),
-                                            )),
+                                            .child(match app.language {
+                                                AppLanguage::En => format!(
+                                                    "Uncommitted changes ({} staged, {} unstaged) — Click to open File Status",
+                                                    repo.status.staged.len(),
+                                                    repo.status.unstaged.len(),
+                                                ),
+                                                AppLanguage::Ko => format!(
+                                                    "커밋되지 않은 변경 사항 (스테이징 {}, 미스테이징 {}) — 클릭하여 파일 상태 열기",
+                                                    repo.status.staged.len(),
+                                                    repo.status.unstaged.len(),
+                                                ),
+                                            }),
                                     ),
                             )
                             .child(
@@ -273,7 +288,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     .truncate()
                                     .text_xs()
                                     .text_color(p.text_muted)
-                                    .child("Working Tree"),
+                                    .child(app.language.t("Working Tree", "작업 트리")),
                             )
                             .child(
                                 div()
@@ -281,7 +296,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(p.text_muted)
-                                    .child("Now"),
+                                    .child(app.language.t("Now", "방금")),
                             ),
                     )
                 })
@@ -341,7 +356,16 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                 Button::new("history-load-more")
                                     .ghost()
                                     .xsmall()
-                                    .label(format!("Load {} more commits...", crate::state::COMMIT_PAGE_SIZE))
+                                    .label(match app.language {
+                                        AppLanguage::En => format!(
+                                            "Load {} more commits...",
+                                            crate::state::COMMIT_PAGE_SIZE
+                                        ),
+                                        AppLanguage::Ko => format!(
+                                            "커밋 {}개 더 불러오기...",
+                                            crate::state::COMMIT_PAGE_SIZE
+                                        ),
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| this.load_more_commits(cx))),
                             ),
                     )
@@ -1277,7 +1301,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .child(
                                     Button::new("hd-inline")
                                         .xsmall()
-                                        .label("Inline")
+                                        .label(l.t("Inline", "인라인"))
                                         .with_variant(if !is_split {
                                             gpui_kit::component::button::ButtonVariant::Primary
                                         } else {
@@ -1293,7 +1317,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .child(
                                     Button::new("hd-split")
                                         .xsmall()
-                                        .label("Split")
+                                        .label(l.t("Split", "분할"))
                                         .with_variant(if is_split {
                                             gpui_kit::component::button::ButtonVariant::Primary
                                         } else {

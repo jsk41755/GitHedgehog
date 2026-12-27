@@ -120,6 +120,9 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
         Vec::new()
     };
     let lfs_installed = repo.summary.lfs_installed;
+    let repo_root = repo.engine.repo_path.clone();
+    let repo_root_rem = repo_root.clone();
+    let repo_root_lfs = repo_root.clone();
     let selected_commit_oid = repo.selected_commit().map(|c| c.oid.clone());
 
     div()
@@ -234,6 +237,8 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         let is_focused = sel_oid_br == Some(b.oid.as_str());
                         let name_co = name.clone();
                         let name_merge = name.clone();
+                        let name_ren = name.clone();
+                        let root_ren = repo_root.clone();
                         let name_del = name.clone();
                         let oid_del = oid.clone();
 
@@ -306,6 +311,26 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                                 .child(format!("↑{}↓{}", b.ahead, b.behind)),
                                         )
                                     })
+                                    .child(
+                                        Button::new(("br-ren", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("✎")
+                                            .tooltip(l.t("Rename branch", "브랜치 이름 변경"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_input_modal(
+                                                    ModalKind::RenameBranch {
+                                                        root: root_ren.clone(),
+                                                        old_name: name_ren.clone(),
+                                                    },
+                                                    &name_ren,
+                                                    "",
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
                                     .when(!is_cur, |row| {
                                         row.child(
                                             Button::new(("br-co", i))
@@ -428,6 +453,20 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     })),
                             )
                     }))
+                    .when(tag_count > 60, |col| {
+                        let extra = tag_count - 60;
+                        col.child(
+                            div()
+                                .pl_3()
+                                .py_0p5()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(match l {
+                                    crate::i18n::AppLanguage::En => format!("+{extra} more tags…"),
+                                    crate::i18n::AppLanguage::Ko => format!("외 {extra}개 태그 더 있음…"),
+                                }),
+                        )
+                    })
                 })
                 // === REMOTES ===
                 .child(tree_header(
@@ -489,6 +528,9 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             branches,
                         } = group;
                         let remove_name = remote_name.clone();
+                        let edit_name = remote_name.clone();
+                        let edit_url = remote_url.clone();
+                        let edit_root = repo_root_rem.clone();
                         let branch_rows: Vec<AnyElement> = branches
                             .into_iter()
                             .map(|(i, b)| {
@@ -615,11 +657,32 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     )
                                     .when(!remote_url.is_empty(), |row| {
                                         row.child(
+                                            Button::new(("remote-edit", g_idx))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("✎")
+                                                .tooltip(l.t("Edit remote URL", "원격 URL 수정"))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_input_modal(
+                                                        ModalKind::EditRemoteUrl {
+                                                            root: edit_root.clone(),
+                                                            name: edit_name.clone(),
+                                                        },
+                                                        &edit_url,
+                                                        "",
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
                                             Button::new(("remote-remove", g_idx))
                                                 .ghost()
                                                 .xsmall()
                                                 .label(l.t("Remove", "삭제"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
                                                     this.confirm_remove_remote(&remove_name, cx)
                                                 })),
                                         )
@@ -627,6 +690,24 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             )
                             .children(branch_rows)
                     }))
+                    .when(remote_branch_count > 80, |col| {
+                        let extra = remote_branch_count - 80;
+                        col.child(
+                            div()
+                                .pl_3()
+                                .py_0p5()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(match l {
+                                    crate::i18n::AppLanguage::En => {
+                                        format!("+{extra} more remote branches…")
+                                    }
+                                    crate::i18n::AppLanguage::Ko => {
+                                        format!("외 {extra}개 원격 브랜치 더 있음…")
+                                    }
+                                }),
+                        )
+                    })
                 })
                 // === STASHES ===
                 .child(tree_header(
@@ -644,6 +725,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     el.children(stashes.into_iter().map(|st| {
                         let idx = st.index;
                         let stash_msg = st.message.clone();
+                        let stash_msg_preview = st.message.clone();
                         let stash_msg_drop = st.message.clone();
                         h_flex()
                             .id(("st-stash", idx))
@@ -654,6 +736,10 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             .items_center()
                             .justify_between()
                             .hover(|s| s.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_stash_preview(idx, stash_msg_preview.clone(), cx);
+                            }))
                             .child(
                                 div()
                                     .flex_1()
@@ -675,6 +761,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                                 l.t("Apply stash (keep in list)", "스태시 적용 (목록 유지)"),
                                             )
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.stash_action(idx, "apply", cx);
                                             })),
                                     )
@@ -688,6 +775,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                                 "스태시 Pop (적용 후 제거)",
                                             ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.stash_action(idx, "pop", cx);
                                             })),
                                     )
@@ -698,6 +786,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             .label("×")
                                             .tooltip(l.t("Drop stash", "스태시 삭제"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.confirm_stash_drop(idx, &stash_msg_drop, cx);
                                             })),
                                     ),
@@ -907,6 +996,9 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 ))
                 .when(sec.lfs_hooks, |el| {
                     let enabled_hooks = hooks.iter().filter(|h| h.enabled).count();
+                    let lfs_total = lfs_files.len();
+                    let hooks_total = hooks.len();
+                    let root_track = repo_root_lfs.clone();
                     el.child(
                         v_flex()
                             .pl_3()
@@ -923,11 +1015,38 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     }))
                                     .when(lfs_installed, |r| {
                                         r.child(
-                                            Button::new("st-lfs-pull")
-                                                .ghost()
-                                                .xsmall()
-                                                .label("Pull")
-                                                .on_click(cx.listener(|this, _, _, cx| this.lfs_pull(cx))),
+                                            h_flex()
+                                                .gap_0p5()
+                                                .child(
+                                                    Button::new("st-lfs-track")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(l.t("+ Track", "+ 추적"))
+                                                        .tooltip(l.t(
+                                                            "Track file pattern with Git LFS",
+                                                            "Git LFS 추적 패턴 추가",
+                                                        ))
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.open_input_modal(
+                                                                ModalKind::LfsTrack {
+                                                                    root: root_track.clone(),
+                                                                },
+                                                                "",
+                                                                "",
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("st-lfs-pull")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Pull")
+                                                        .on_click(
+                                                            cx.listener(|this, _, _, cx| this.lfs_pull(cx)),
+                                                        ),
+                                                ),
                                         )
                                     }),
                             )
@@ -959,6 +1078,15 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                                 .child(lf.path),
                                         )
                                 }))
+                                .when(lfs_total > 30, |c| {
+                                    let extra = lfs_total - 30;
+                                    c.child(div().text_xs().text_color(p.text_muted).child(match l {
+                                        crate::i18n::AppLanguage::En => format!("+{extra} more LFS files…"),
+                                        crate::i18n::AppLanguage::Ko => {
+                                            format!("외 {extra}개 LFS 파일 더 있음…")
+                                        }
+                                    }))
+                                })
                             })
                             .child(
                                 div()
@@ -967,9 +1095,8 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_muted)
                                     .child(format!(
-                                        "{}: {enabled_hooks} / {}",
+                                        "{}: {enabled_hooks} / {hooks_total}",
                                         l.t("Hooks", "훅 (Hooks)"),
-                                        hooks.len()
                                     )),
                             )
                             .children(hooks.into_iter().take(30).enumerate().map(|(i, hk)| {
@@ -1002,7 +1129,14 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             })
                                             .child(hk.name),
                                     )
-                            })),
+                            }))
+                            .when(hooks_total > 30, |c| {
+                                let extra = hooks_total - 30;
+                                c.child(div().text_xs().text_color(p.text_muted).child(match l {
+                                    crate::i18n::AppLanguage::En => format!("+{extra} more hooks…"),
+                                    crate::i18n::AppLanguage::Ko => format!("외 {extra}개 훅 더 있음…"),
+                                }))
+                            }),
                     )
                 }),
         )

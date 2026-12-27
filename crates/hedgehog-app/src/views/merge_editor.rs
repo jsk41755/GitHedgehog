@@ -255,7 +255,24 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                                             hid,
                                                             ConflictChoice::BothIncomingFirst,
                                                             cx,
-                                                        )),
+                                                        ))
+                                                        .child({
+                                                            let btn = Button::new(("c-custom", hid))
+                                                                .xsmall()
+                                                                .label(l.t("Custom", "직접 편집"));
+                                                            let btn = if choice == ConflictChoice::Custom {
+                                                                btn.primary()
+                                                            } else {
+                                                                btn.secondary()
+                                                            };
+                                                            btn.on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_custom_conflict_editor(
+                                                                        hid, window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                        }),
                                                 ),
                                         )
                                         // Side-by-side Current / Base (diff3) / Incoming code panes
