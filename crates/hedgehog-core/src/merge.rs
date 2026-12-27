@@ -23,11 +23,14 @@ fn marker_label<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
     (suffix.is_empty() || suffix.starts_with([' ', '\t'])).then(|| suffix.trim())
 }
 
-fn is_marker(line: &str) -> bool {
-    line == "======="
-        || ["<<<<<<<", "|||||||", ">>>>>>>"]
-            .iter()
-            .any(|marker| marker_label(line, marker).is_some())
+fn is_outer_marker(line: &str) -> bool {
+    ["<<<<<<<", "|||||||", ">>>>>>>"]
+        .iter()
+        .any(|marker| marker_label(line, marker).is_some())
+}
+
+fn is_inner_marker(line: &str) -> bool {
+    line == "=======" || is_outer_marker(line)
 }
 
 fn parse_segments(content: &str) -> Option<Vec<ConflictSegment>> {
@@ -53,7 +56,7 @@ fn parse_segments(content: &str) -> Option<Vec<ConflictSegment>> {
                     incoming = true;
                 } else if incoming && let Some(label) = marker_label(cline, ">>>>>>>") {
                     break label.to_string();
-                } else if is_marker(cline) {
+                } else if is_inner_marker(cline) {
                     return None;
                 } else if incoming {
                     incoming_lines.push(cline.to_string());
@@ -75,7 +78,7 @@ fn parse_segments(content: &str) -> Option<Vec<ConflictSegment>> {
                 custom_text: None,
             }));
             conflict_id += 1;
-        } else if is_marker(line) {
+        } else if is_outer_marker(line) {
             return None;
         } else {
             clean_buf.push(line.to_string());
@@ -90,7 +93,10 @@ fn parse_segments(content: &str) -> Option<Vec<ConflictSegment>> {
 
 pub fn load_conflict_file(repo_root: &Path, rel_path: &str) -> Result<ConflictFile> {
     let full = checked_working_file_path(repo_root, rel_path)?;
-    let content = fs::read_to_string(full)?;
+    let bytes = crate::git_exec::read_preview(fs::File::open(&full)?)?;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        HedgehogError::Conflict("Conflict file is not valid UTF-8. Resolve it manually.".into())
+    })?;
     let file = parse_conflict_file(rel_path, &content);
     if content.contains('\0') || file.total_conflicts() == 0 {
         return Err(HedgehogError::Conflict(

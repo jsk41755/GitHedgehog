@@ -122,14 +122,16 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
 
 fn parse_diff_git_header(line: &str) -> (String, String) {
     let rest = line.strip_prefix("diff --git ").unwrap_or(line);
-    if let Some(pos) = rest.find(" b/") {
+    if let Some(pos) = rest.rfind(" b/") {
         let a = rest[..pos].strip_prefix("a/").unwrap_or(&rest[..pos]);
         let b = &rest[pos + 3..];
         (a.trim_matches('"').to_string(), b.trim_matches('"').to_string())
     } else {
         let parts: Vec<&str> = rest.split_whitespace().collect();
-        let a = parts.first().copied().unwrap_or("").trim_start_matches("a/");
-        let b = parts.get(1).copied().unwrap_or(a).trim_start_matches("b/");
+        let a_raw = parts.first().copied().unwrap_or("");
+        let a = a_raw.strip_prefix("a/").unwrap_or(a_raw);
+        let b_raw = parts.get(1).copied().unwrap_or(a);
+        let b = b_raw.strip_prefix("b/").unwrap_or(b_raw);
         (a.to_string(), b.to_string())
     }
 }
@@ -248,16 +250,57 @@ pub fn build_line_patch(
     }
 
     let mut patch = String::new();
+    let is_partial_new_file =
+        reverse && old_count > 0 && file.header_lines.iter().any(|h| h == "--- /dev/null");
+    let is_partial_deleted_file =
+        !reverse && new_count > 0 && file.header_lines.iter().any(|h| h == "+++ /dev/null");
+
     for h in &file.header_lines {
+        if is_partial_new_file && (h.starts_with("new file mode ") || h == "--- /dev/null") {
+            if h == "--- /dev/null" {
+                patch.push_str(&format!("--- a/{}\n", file.path));
+            }
+            continue;
+        }
+        if is_partial_deleted_file && (h.starts_with("deleted file mode ") || h == "+++ /dev/null") {
+            if h == "+++ /dev/null" {
+                patch.push_str(&format!("+++ b/{}\n", file.path));
+            }
+            continue;
+        }
         patch.push_str(h);
         patch.push('\n');
     }
+    let old_start = if old_count > 0 && hunk.old_start == 0 {
+        1
+    } else {
+        hunk.old_start
+    };
+    let new_start = if new_count > 0 && hunk.new_start == 0 {
+        1
+    } else {
+        hunk.new_start
+    };
     patch.push_str(&format!(
         "@@ -{},{} +{},{} @@\n",
-        hunk.old_start, old_count, hunk.new_start, new_count
+        old_start, old_count, new_start, new_count
     ));
-    for (prefix, line) in out_lines {
-        append_patch_line(&mut patch, prefix, line);
+    let last_old_idx = out_lines.iter().rposition(|(p, _)| *p == ' ' || *p == '-');
+    let last_new_idx = out_lines.iter().rposition(|(p, _)| *p == ' ' || *p == '+');
+    for (pos, (prefix, line)) in out_lines.into_iter().enumerate() {
+        patch.push(prefix);
+        patch.push_str(&line.content);
+        patch.push('\n');
+        // Emit `\ No newline at end of file` only if this line is actually the final line of its side.
+        let can_emit_no_nl = match prefix {
+            ' ' => last_old_idx == Some(pos) && last_new_idx == Some(pos),
+            '-' => last_old_idx == Some(pos),
+            '+' => last_new_idx == Some(pos),
+            _ => false,
+        };
+        if line.no_newline && can_emit_no_nl {
+            patch.push_str("\\ No newline at end of file\n");
+        }
     }
 
     Ok(patch)

@@ -27,40 +27,50 @@ impl GitFlow {
 
     pub fn read_config(engine: &GitEngine) -> GitFlowConfig {
         let mut cfg = GitFlowConfig::default();
-        if let Ok(v) = engine.run_git(&["config", "--get", "gitflow.branch.master"]) {
-            cfg.master_branch = v.trim().to_string();
-        }
-        if let Ok(v) = engine.run_git(&["config", "--get", "gitflow.branch.develop"]) {
-            cfg.develop_branch = v.trim().to_string();
-        }
-        if let Ok(v) = engine.run_git(&["config", "--get", "gitflow.prefix.feature"]) {
-            cfg.feature_prefix = v.trim().to_string();
-        }
-        if let Ok(v) = engine.run_git(&["config", "--get", "gitflow.prefix.release"]) {
-            cfg.release_prefix = v.trim().to_string();
-        }
-        if let Ok(v) = engine.run_git(&["config", "--get", "gitflow.prefix.hotfix"]) {
-            cfg.hotfix_prefix = v.trim().to_string();
-        }
-        if let Ok(v) = engine.run_git(&["config", "--get", "gitflow.prefix.versiontag"]) {
-            cfg.version_tag_prefix = v.trim().to_string();
+        if let Ok(out) = engine.run_git(&["config", "--get-regexp", "^gitflow\\."]) {
+            for line in out.lines() {
+                if let Some((key, val)) = line.split_once(' ') {
+                    let v = val.trim();
+                    match key {
+                        "gitflow.branch.master" if !v.is_empty() => cfg.master_branch = v.to_string(),
+                        "gitflow.branch.develop" if !v.is_empty() => cfg.develop_branch = v.to_string(),
+                        "gitflow.prefix.feature" => cfg.feature_prefix = v.to_string(),
+                        "gitflow.prefix.release" => cfg.release_prefix = v.to_string(),
+                        "gitflow.prefix.hotfix" => cfg.hotfix_prefix = v.to_string(),
+                        "gitflow.prefix.versiontag" => cfg.version_tag_prefix = v.to_string(),
+                        _ => {}
+                    }
+                }
+            }
         }
         cfg
     }
 
     pub fn start_feature(engine: &GitEngine, name: &str) -> Result<String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(crate::HedgehogError::InvalidOperation(
+                "Feature name cannot be empty".into(),
+            ));
+        }
         let cfg = Self::read_config(engine);
-        let branch = format!("{}{}", cfg.feature_prefix, name.trim());
+        let branch = format!("{}{}", cfg.feature_prefix, trimmed);
         engine.create_branch(&branch, Some(&cfg.develop_branch), true)?;
         Ok(branch)
     }
 
     pub fn finish_feature(engine: &GitEngine, name: &str, delete_branch: bool) -> Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(crate::HedgehogError::InvalidOperation(
+                "Feature name cannot be empty".into(),
+            ));
+        }
         let cfg = Self::read_config(engine);
-        let branch = if name.starts_with(&cfg.feature_prefix) {
-            name.to_string()
+        let branch = if trimmed.starts_with(&cfg.feature_prefix) {
+            trimmed.to_string()
         } else {
-            format!("{}{}", cfg.feature_prefix, name.trim())
+            format!("{}{}", cfg.feature_prefix, trimmed)
         };
         engine.checkout(&cfg.develop_branch)?;
         engine.merge(&branch, true)?;
@@ -71,15 +81,30 @@ impl GitFlow {
     }
 
     pub fn start_release(engine: &GitEngine, version: &str) -> Result<String> {
+        let trimmed = version.trim();
+        if trimmed.is_empty() {
+            return Err(crate::HedgehogError::InvalidOperation(
+                "Release version cannot be empty".into(),
+            ));
+        }
         let cfg = Self::read_config(engine);
-        let branch = format!("{}{}", cfg.release_prefix, version.trim());
+        let branch = format!("{}{}", cfg.release_prefix, trimmed);
         engine.create_branch(&branch, Some(&cfg.develop_branch), true)?;
         Ok(branch)
     }
 
     pub fn finish_release(engine: &GitEngine, version: &str) -> Result<()> {
         let cfg = Self::read_config(engine);
-        let clean = version.trim_start_matches(&cfg.release_prefix);
+        let clean = version
+            .trim()
+            .strip_prefix(&cfg.release_prefix)
+            .unwrap_or(version.trim())
+            .trim();
+        if clean.is_empty() {
+            return Err(crate::HedgehogError::InvalidOperation(
+                "Release version cannot be empty".into(),
+            ));
+        }
         let branch = format!("{}{}", cfg.release_prefix, clean);
         let tag = format!("{}{}", cfg.version_tag_prefix, clean);
 
@@ -93,15 +118,30 @@ impl GitFlow {
     }
 
     pub fn start_hotfix(engine: &GitEngine, version: &str) -> Result<String> {
+        let trimmed = version.trim();
+        if trimmed.is_empty() {
+            return Err(crate::HedgehogError::InvalidOperation(
+                "Hotfix version cannot be empty".into(),
+            ));
+        }
         let cfg = Self::read_config(engine);
-        let branch = format!("{}{}", cfg.hotfix_prefix, version.trim());
+        let branch = format!("{}{}", cfg.hotfix_prefix, trimmed);
         engine.create_branch(&branch, Some(&cfg.master_branch), true)?;
         Ok(branch)
     }
 
     pub fn finish_hotfix(engine: &GitEngine, version: &str) -> Result<()> {
         let cfg = Self::read_config(engine);
-        let clean = version.trim_start_matches(&cfg.hotfix_prefix);
+        let clean = version
+            .trim()
+            .strip_prefix(&cfg.hotfix_prefix)
+            .unwrap_or(version.trim())
+            .trim();
+        if clean.is_empty() {
+            return Err(crate::HedgehogError::InvalidOperation(
+                "Hotfix version cannot be empty".into(),
+            ));
+        }
         let branch = format!("{}{}", cfg.hotfix_prefix, clean);
         let tag = format!("{}{}", cfg.version_tag_prefix, clean);
 

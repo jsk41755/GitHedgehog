@@ -168,13 +168,23 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
             active_lanes.pop();
         }
 
-        let max_lanes = active_lanes.len().max(commit_lane + 1).max(
-            outgoing_edges
-                .iter()
-                .map(|e| e.from_lane.max(e.to_lane) + 1)
-                .max()
-                .unwrap_or(1),
-        );
+        let max_lanes = active_lanes
+            .len()
+            .max(commit_lane + 1)
+            .max(
+                incoming_edges
+                    .iter()
+                    .map(|e| e.from_lane.max(e.to_lane) + 1)
+                    .max()
+                    .unwrap_or(1),
+            )
+            .max(
+                outgoing_edges
+                    .iter()
+                    .map(|e| e.from_lane.max(e.to_lane) + 1)
+                    .max()
+                    .unwrap_or(1),
+            );
 
         commit.lane = commit_lane;
         commit.color_idx = commit_color;

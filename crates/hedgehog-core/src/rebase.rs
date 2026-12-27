@@ -171,6 +171,8 @@ pub fn execute_interactive_rebase(
         .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
         .args([
             "-c",
+            "commit.cleanup=verbatim",
+            "-c",
             "rebase.abbreviateCommands=false",
             "-c",
             "rebase.updateRefs=false",
@@ -189,6 +191,7 @@ fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
     cmd.creation_flags(0x0800_0000);
     let output = cmd
         .current_dir(&engine.repo_path)
+        .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", MESSAGE_EDITOR)
         .output()?;
@@ -203,7 +206,7 @@ fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
 
 pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
     let mut cmd = Command::new("git");
-    cmd.args(["rebase", "--continue"]);
+    cmd.args(["-c", "commit.cleanup=verbatim", "rebase", "--continue"]);
     run_rebase(engine, cmd)
 }
 
