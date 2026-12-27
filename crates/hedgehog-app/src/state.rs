@@ -165,6 +165,10 @@ pub struct OpenRepoTab {
     pub active_diff_untracked: bool,
     drafts: std::collections::HashMap<String, EditorDraft>,
     pub active_blame: Vec<BlameLine>,
+    pub loading_blame: bool,
+    pub loading_file: bool,
+    file_request: uuid::Uuid,
+    diff_request: uuid::Uuid,
 
     pub active_conflict: Option<ConflictFile>,
     pub rebase_onto: String,
@@ -329,6 +333,10 @@ impl OpenRepoTab {
             active_diff_untracked: false,
             drafts: Default::default(),
             active_blame: Vec::new(),
+            loading_blame: false,
+            loading_file: false,
+            file_request: uuid::Uuid::nil(),
+            diff_request: uuid::Uuid::nil(),
             active_conflict: None,
             rebase_onto: String::new(),
             rebase_items: Vec::new(),
@@ -507,7 +515,6 @@ pub struct GitHedgehogApp {
     pub busy_label: String,
     pub loading_repo_label: Option<String>,
     pub is_refreshing: bool,
-    pub diff_request_id: u64,
     pub show_startup_splash: bool,
     pub startup_status: String,
     pub anim_epoch: std::time::Instant,
@@ -874,7 +881,6 @@ impl GitHedgehogApp {
             busy_label: String::new(),
             loading_repo_label: None,
             is_refreshing: false,
-            diff_request_id: 0,
             show_startup_splash: true,
             startup_status: initial_startup_status,
             anim_epoch: std::time::Instant::now(),
@@ -922,8 +928,8 @@ impl GitHedgehogApp {
         repo.selected_commit_file_idx = 0;
         repo.is_loading_diff = true;
 
-        self.diff_request_id = self.diff_request_id.wrapping_add(1);
-        let req_id = self.diff_request_id;
+        let req_id = uuid::Uuid::new_v4();
+        repo.diff_request = req_id;
         cx.notify();
 
         let rt = Arc::clone(&self.runtime);
@@ -934,13 +940,10 @@ impl GitHedgehogApp {
                 .unwrap_or_default();
 
             let _ = this.update(cx, |app, cx| {
-                if app.diff_request_id != req_id {
-                    return;
-                }
                 if let Some(repo) = app
                     .open_repos
                     .iter_mut()
-                    .find(|r| r.engine.repo_path == repo_path)
+                    .find(|r| r.engine.repo_path == repo_path && r.diff_request == req_id)
                 {
                     repo.active_commit_diffs = diffs;
                     repo.selected_commit_file_idx = 0;
@@ -1597,29 +1600,79 @@ impl GitHedgehogApp {
         untracked: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(repo) = self.open_repos.get_mut(self.active_repo_idx) else {
+        let Some(repo) = self.active_repo_mut() else {
             return;
         };
-        match repo.engine.file_diff(&path, staged, untracked) {
-            Ok(diff) => {
-                repo.retain_unsaved_drafts(cx);
-                if repo.diff_mode == DiffViewMode::Editor {
-                    repo.diff_mode = DiffViewMode::Inline;
-                }
-                let blame = if !untracked {
-                    repo.engine.blame_file(&path).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                repo.active_file_diff = Some(diff);
-                repo.active_diff_staged = staged;
-                repo.active_diff_untracked = untracked;
-                repo.active_blame = blame;
-                repo.workspace_view = WorkspaceView::FileStatus;
-                cx.notify();
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Diff error: {e}"), cx),
+        repo.retain_unsaved_drafts(cx);
+        repo.workspace_view = WorkspaceView::FileStatus;
+        if repo.diff_mode != DiffViewMode::Split {
+            repo.diff_mode = DiffViewMode::Inline;
         }
+        repo.active_file_diff = None;
+        repo.active_blame.clear();
+        repo.loading_file = true;
+        repo.loading_blame = false;
+        let request = uuid::Uuid::new_v4();
+        repo.file_request = request;
+        let engine = repo.engine.clone();
+        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn_blocking(move || engine.file_diff(&path, staged, untracked))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(repo) = app.open_repos.iter_mut().find(|r| r.file_request == request) else {
+                    return;
+                };
+                repo.loading_file = false;
+                match result {
+                    Ok(Ok(diff)) => {
+                        repo.active_file_diff = Some(diff);
+                        repo.active_diff_staged = staged;
+                        repo.active_diff_untracked = untracked;
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Diff: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Diff: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_blame(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
+        let Some(diff) = repo.active_file_diff.as_ref() else {
+            return;
+        };
+        if diff.is_binary || repo.active_diff_untracked || repo.loading_blame || !repo.active_blame.is_empty()
+        {
+            return;
+        }
+        let request = repo.file_request;
+        let path = diff.path.clone();
+        let engine = repo.engine.clone();
+        repo.loading_blame = true;
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let result = rt.spawn_blocking(move || engine.blame_file(&path)).await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(repo) = app.open_repos.iter_mut().find(|r| r.file_request == request) else {
+                    return;
+                };
+                repo.loading_blame = false;
+                match result {
+                    Ok(Ok(lines)) => repo.active_blame = lines,
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Blame: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Blame: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_diff_mode(&mut self, target: DiffViewMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -1652,6 +1705,9 @@ impl GitHedgehogApp {
                 .insert(diff.path.clone(), EditorDraft { original, input });
         }
         repo.diff_mode = target;
+        if target == DiffViewMode::Blame {
+            self.load_blame(cx);
+        }
         cx.notify();
     }
 
@@ -1693,6 +1749,8 @@ impl GitHedgehogApp {
             return;
         }
         draft.original = content;
+        repo.file_request = uuid::Uuid::new_v4();
+        repo.loading_blame = false;
         repo.active_blame.clear();
         if let Ok(diff) = repo
             .engine
@@ -1879,6 +1937,10 @@ impl GitHedgehogApp {
                     );
                 }
                 repo.amend_commit = false;
+                repo.file_request = uuid::Uuid::new_v4();
+                repo.loading_file = false;
+                repo.loading_blame = false;
+                repo.active_blame.clear();
                 repo.active_file_diff = None;
                 self.commit_summary_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
