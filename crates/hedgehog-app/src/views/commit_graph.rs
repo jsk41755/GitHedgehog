@@ -1,7 +1,7 @@
 use crate::i18n::AppLanguage;
 use crate::state::{DiffViewMode, GitHedgehogApp, ModalKind, WorkspaceView};
 use crate::theme::{format_relative_time, lane_color};
-use crate::views::diff_viewer::{render_inline_diff_readonly, render_split_diff_readonly};
+use crate::views::diff_viewer::render_diff_rows;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::theme::Theme;
@@ -932,10 +932,11 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
             .into_any_element();
     };
 
-    let diffs = repo.active_commit_diffs.clone();
+    let file_view = cx.entity().clone();
+    let diffs = &repo.active_commit_diffs;
     let is_loading_diff = repo.is_loading_diff;
     let sel_file_idx = repo.selected_commit_file_idx;
-    let active_diff = diffs.get(sel_file_idx).cloned();
+    let active_diff = diffs.get(sel_file_idx);
     let is_split = repo.diff_mode == DiffViewMode::Split;
     let mono_font = cx.global::<Theme>().mono_font_family.clone();
     let anim_epoch = app.anim_epoch;
@@ -1091,67 +1092,75 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                 )
                 // Changed Files List
                 .child(
-                    div()
-                        .id("hist-files-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_y_scroll()
-                        .child(v_flex().w_full().p_1p5().gap_0p5().children(
-                            diffs.into_iter().enumerate().map(|(i, fd)| {
+                    uniform_list("hist-files-scroll", diffs.len(), move |range, _, cx| {
+                        let Some(repo) = file_view.read(cx).active_repo() else {
+                            return Vec::new();
+                        };
+                        range
+                            .filter_map(|i| {
+                                let fd = repo.active_commit_diffs.get(i)?;
+                                let view = file_view.clone();
                                 let active = i == sel_file_idx;
-                                h_flex()
-                                    .id(("hist-f", i))
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .h(px(24.))
-                                    .px_2()
-                                    .gap_2()
-                                    .rounded_sm()
-                                    .items_center()
-                                    .justify_between()
-                                    .bg(if active {
-                                        p.bg_selected
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(p.bg_hover))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(r) = this.active_repo_mut() {
-                                            r.selected_commit_file_idx = i;
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(p.text_primary)
-                                            .child(fd.path),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .flex_shrink_0()
-                                            .gap_1()
-                                            .text_xs()
-                                            .child(
-                                                div()
-                                                    .text_color(p.accent_green)
-                                                    .child(format!("+{}", fd.additions)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(p.accent_red)
-                                                    .child(format!("-{}", fd.deletions)),
-                                            ),
-                                    )
-                            }),
-                        )),
+                                Some(
+                                    h_flex()
+                                        .id(("hist-f", i))
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .h(px(24.))
+                                        .px_2()
+                                        .gap_2()
+                                        .rounded_sm()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(if active {
+                                            p.bg_selected
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(p.bg_hover))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            view.update(cx, |this, cx| {
+                                                if let Some(r) = this.active_repo_mut() {
+                                                    r.selected_commit_file_idx = i;
+                                                }
+                                                cx.notify();
+                                            })
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(p.text_primary)
+                                                .child(fd.path.clone()),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .gap_1()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .text_color(p.accent_green)
+                                                        .child(format!("+{}", fd.additions)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(p.accent_red)
+                                                        .child(format!("-{}", fd.deletions)),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .collect()
+                    })
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
                 ),
         )
         // BOTTOM-RIGHT: Live File Diff Preview
@@ -1255,12 +1264,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .into_any_element()
                         } else {
                             match active_diff {
-                                Some(ref d) if is_split => {
-                                    render_split_diff_readonly(d, p, &mono_font).into_any_element()
-                                }
-                                Some(ref d) => {
-                                    render_inline_diff_readonly(d, p, &mono_font).into_any_element()
-                                }
+                                Some(d) => render_diff_rows(d, false, is_split, p, &mono_font, cx),
                                 None => v_flex()
                                     .size_full()
                                     .items_center()

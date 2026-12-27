@@ -2,12 +2,11 @@ use crate::state::{DiffViewMode, GitHedgehogApp};
 use crate::theme::format_relative_time;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hedgehog_core::{DiffHunk, DiffLineKind, FileDiff};
+use hedgehog_core::{DiffHunk, DiffLine, DiffLineKind, FileDiff};
 
 /// Interactive Diff Viewer (Inline & Split + Hunk/Line Stage/Discard + Built-in File Editor + Git Blame)
 /// embedded directly inside the File Status workspace.
@@ -16,7 +15,14 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
     let Some(repo) = app.active_repo() else {
         return div().into_any_element();
     };
-    let Some(diff) = repo.active_file_diff.clone() else {
+    if repo.loading_file {
+        return div()
+            .p_3()
+            .text_color(p.text_muted)
+            .child(app.language.t("Loading changes...", "변경 사항을 불러오는 중..."))
+            .into_any_element();
+    }
+    let Some(diff) = repo.active_file_diff.as_ref() else {
         return v_flex()
             .size_full()
             .items_center()
@@ -38,8 +44,6 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
 
     let mode = repo.diff_mode;
     let staged = repo.active_diff_staged;
-    let untracked = repo.active_diff_untracked;
-    let blame = repo.active_blame.clone();
     let mono_font = cx.global::<Theme>().mono_font_family.clone();
 
     v_flex()
@@ -132,15 +136,18 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                 .w_full()
                 .overflow_hidden()
                 .child(match mode {
-                    DiffViewMode::Inline => {
-                        render_inline_diff_interactive(&diff, staged, untracked, p, &mono_font, cx)
-                            .into_any_element()
-                    }
-                    DiffViewMode::Split => {
-                        render_split_diff_readonly(&diff, p, &mono_font).into_any_element()
+                    DiffViewMode::Inline | DiffViewMode::Split => {
+                        render_diff_rows(diff, true, mode == DiffViewMode::Split, p, &mono_font, cx)
                     }
                     DiffViewMode::Editor => render_file_editor(app, cx).into_any_element(),
-                    DiffViewMode::Blame => render_blame_view(&blame, p, &mono_font).into_any_element(),
+                    DiffViewMode::Blame if repo.loading_blame => div()
+                        .p_3()
+                        .text_color(p.text_muted)
+                        .child(app.language.t("Loading blame...", "기여 기록을 불러오는 중..."))
+                        .into_any_element(),
+                    DiffViewMode::Blame => {
+                        render_blame_view(&repo.active_blame, p, &mono_font, cx).into_any_element()
+                    }
                 }),
         )
         .into_any_element()
@@ -160,223 +167,109 @@ fn mode_btn(
     }))
 }
 
-fn render_inline_diff_interactive(
-    diff: &FileDiff,
-    staged: bool,
-    untracked: bool,
-    p: crate::theme::HedgehogPalette,
-    mono_font: &SharedString,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
-    if diff.is_binary {
-        return v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .text_xs()
-            .text_color(p.text_muted)
-            .child("Binary file changed — text diff unavailable.")
-            .into_any_element();
+const MAX_PREVIEW_BYTES: usize = 8192;
+
+fn preview_text(text: &str) -> String {
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    if text.len() > MAX_PREVIEW_BYTES {
+        format!("{} …", &text[..text.floor_char_boundary(MAX_PREVIEW_BYTES)])
+    } else {
+        text.to_owned()
     }
-
-    let hunk_els: Vec<AnyElement> = diff
-        .hunks
-        .iter()
-        .map(|hunk| render_hunk_block(hunk, staged, untracked, p, mono_font, cx))
-        .collect();
-
-    v_flex()
-        .p_3()
-        .gap_3()
-        .children(hunk_els)
-        .overflow_scrollbar()
-        .id("inline-diff-scroll")
-        .into_any_element()
 }
 
-fn render_hunk_block(
-    hunk: &DiffHunk,
-    staged: bool,
-    untracked: bool,
+// One row per header and per source line. Index only the hunk boundaries.
+// Virtualization keeps buttons and text allocations proportional to the viewport.
+fn hunk_rows(hunks: &[DiffHunk]) -> (Vec<usize>, usize, usize, usize) {
+    let mut starts = Vec::with_capacity(hunks.len());
+    let (mut count, mut widest, mut width) = (0, 0, 0);
+    for hunk in hunks {
+        starts.push(count);
+        for text in std::iter::once(&hunk.header).chain(hunk.lines.iter().map(|l| &l.content)) {
+            let size = text.len().min(MAX_PREVIEW_BYTES);
+            if size > width {
+                width = size;
+                widest = count;
+            }
+            count += 1;
+        }
+    }
+    (starts, count, widest, width)
+}
+
+pub fn render_diff_rows(
+    diff: &FileDiff,
+    working: bool,
+    split: bool,
     p: crate::theme::HedgehogPalette,
     mono_font: &SharedString,
     cx: &mut Context<GitHedgehogApp>,
 ) -> AnyElement {
-    let hunk_idx = hunk.index;
-    v_flex()
-        .min_w_full()
-        .flex_shrink_0()
-        .rounded_md()
-        .border_1()
-        .border_color(p.border)
-        .child(
-            h_flex()
-                .min_w_full()
-                .flex_shrink_0()
-                .h(px(28.))
-                .px_3()
-                .gap_3()
-                .items_center()
-                .bg(p.bg_surface)
-                .border_b_1()
-                .border_color(p.border)
-                .when(!untracked, |el| {
-                    el.child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .child(
-                                Button::new(("hunk-stage", hunk_idx))
-                                    .secondary()
-                                    .xsmall()
-                                    .label(if staged { "Unstage Hunk" } else { "Stage Hunk" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.stage_or_unstage_hunk(hunk_idx, cx);
-                                    })),
-                            )
-                            .when(!staged, |row| {
-                                row.child(
-                                    Button::new(("hunk-disc", hunk_idx))
-                                        .danger()
-                                        .xsmall()
-                                        .label("Discard Hunk")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.discard_hunk(hunk_idx, cx);
-                                        })),
-                                )
-                            }),
-                    )
-                })
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .pr_4()
-                        .font_family(mono_font.clone())
-                        .text_xs()
-                        .text_color(p.accent_blue)
-                        .child(hunk.header.clone()),
-                ),
-        )
-        .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
-            let (bg, sign, sign_col) = match line.kind {
-                DiffLineKind::Added => (p.diff_add_bg, "+", p.accent_green),
-                DiffLineKind::Removed => (p.diff_del_bg, "-", p.accent_red),
-                DiffLineKind::Context => (p.bg_base, " ", p.text_muted),
-            };
-            let actionable = !untracked && line.kind != DiffLineKind::Context;
-
-            h_flex()
-                .min_w_full()
-                .flex_shrink_0()
-                .h(px(21.))
-                .px_2()
-                .items_center()
-                .bg(bg)
-                .font_family(mono_font.clone())
-                .text_xs()
-                .child(
-                    div()
-                        .w(px(38.))
-                        .flex_shrink_0()
-                        .text_right()
-                        .pr_2()
-                        .text_color(p.text_muted)
-                        .child(line.old_line.map(|n| n.to_string()).unwrap_or_default()),
-                )
-                .child(
-                    div()
-                        .w(px(38.))
-                        .flex_shrink_0()
-                        .text_right()
-                        .pr_2()
-                        .text_color(p.text_muted)
-                        .child(line.new_line.map(|n| n.to_string()).unwrap_or_default()),
-                )
-                .when(!untracked, |row| {
-                    row.child(div().w(px(58.)).flex_shrink_0().flex().items_center().when(
-                        actionable,
-                        |slot| {
-                            slot.child(
-                                Button::new(("line-act", hunk_idx * 100_000 + line_idx))
-                                    .ghost()
-                                    .xsmall()
-                                    .label(if staged { "− Line" } else { "+ Line" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.stage_or_unstage_line(hunk_idx, line_idx, cx);
-                                    })),
-                            )
-                        },
-                    ))
-                })
-                .child(
-                    div()
-                        .w(px(14.))
-                        .flex_shrink_0()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(sign_col)
-                        .child(sign),
-                )
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .pr_6()
-                        .text_color(p.text_primary)
-                        .child(line.content.clone()),
-                )
-        }))
-        .into_any_element()
-}
-
-pub fn render_inline_diff_readonly(
-    diff: &FileDiff,
-    p: crate::theme::HedgehogPalette,
-    mono_font: &SharedString,
-) -> impl IntoElement {
     if diff.is_binary {
-        return v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
+        return div()
+            .p_3()
             .text_xs()
             .text_color(p.text_muted)
             .child("Binary file changed.")
             .into_any_element();
     }
-    v_flex()
-        .p_2()
-        .gap_2()
-        .children(diff.hunks.iter().map(|hunk| {
-            v_flex()
-                .min_w_full()
-                .flex_shrink_0()
-                .rounded_md()
-                .border_1()
-                .border_color(p.border)
-                .child(
-                    div()
-                        .min_w_full()
-                        .flex_shrink_0()
-                        .px_2p5()
-                        .py_1()
-                        .bg(p.bg_surface)
-                        .border_b_1()
-                        .border_color(p.border_subtle)
-                        .whitespace_nowrap()
-                        .font_family(mono_font.clone())
-                        .text_xs()
-                        .text_color(p.accent_blue)
-                        .child(hunk.header.clone()),
-                )
-                .children(hunk.lines.iter().map(|line| {
-                    let (bg, sign, sign_col) = match line.kind {
-                        DiffLineKind::Added => (p.diff_add_bg, "+", p.accent_green),
-                        DiffLineKind::Removed => (p.diff_del_bg, "-", p.accent_red),
-                        DiffLineKind::Context => (p.bg_base, " ", p.text_muted),
-                    };
+    let (starts, count, widest, width) = hunk_rows(&diff.hunks);
+    let side_min_w = (width as f32 * 8.0 + 68.).max(460.);
+    let view = cx.entity().clone();
+    let mono_font = mono_font.clone();
+    let id = match (working, split) {
+        (true, true) => "working-split",
+        (true, false) => "working-inline",
+        (false, true) => "history-split",
+        (false, false) => "history-inline",
+    };
+    uniform_list(id, count, move |range, _, cx| {
+        let Some(repo) = view.read(cx).active_repo() else {
+            return Vec::new();
+        };
+        let Some(diff) = (if working {
+            repo.active_file_diff.as_ref()
+        } else {
+            repo.active_commit_diffs.get(repo.selected_commit_file_idx)
+        }) else {
+            return Vec::new();
+        };
+        let readonly = !working || split || repo.active_diff_untracked;
+        range
+            .filter_map(|row| {
+                let hunk_idx = starts.partition_point(|start| *start <= row).checked_sub(1)?;
+                let hunk = diff.hunks.get(hunk_idx)?;
+                let offset = row - starts[hunk_idx];
+                if offset == 0 {
+                    return Some(render_header(
+                        hunk,
+                        repo.active_diff_staged,
+                        readonly,
+                        p,
+                        &mono_font,
+                        &view,
+                    ));
+                }
+                let line_idx = offset - 1;
+                let row_index = row;
+                let line = hunk.lines.get(line_idx)?;
+                if split {
+                    return Some(render_split_line(line, p, &mono_font, side_min_w));
+                }
+                let untracked = readonly;
+                let staged = repo.active_diff_staged;
+                let mono_font = &mono_font;
+                let (bg, sign, sign_col) = match line.kind {
+                    DiffLineKind::Added => (p.diff_add_bg, "+", p.accent_green),
+                    DiffLineKind::Removed => (p.diff_del_bg, "-", p.accent_red),
+                    DiffLineKind::Context => (p.bg_base, " ", p.text_muted),
+                };
+                let actionable = !untracked && line.kind != DiffLineKind::Context;
+
+                Some(
                     h_flex()
-                        .min_w_full()
                         .flex_shrink_0()
-                        .h(px(20.))
+                        .h(px(24.))
                         .px_2()
                         .items_center()
                         .bg(bg)
@@ -384,7 +277,7 @@ pub fn render_inline_diff_readonly(
                         .text_xs()
                         .child(
                             div()
-                                .w(px(36.))
+                                .w(px(38.))
                                 .flex_shrink_0()
                                 .text_right()
                                 .pr_2()
@@ -393,13 +286,34 @@ pub fn render_inline_diff_readonly(
                         )
                         .child(
                             div()
-                                .w(px(36.))
+                                .w(px(38.))
                                 .flex_shrink_0()
                                 .text_right()
                                 .pr_2()
                                 .text_color(p.text_muted)
                                 .child(line.new_line.map(|n| n.to_string()).unwrap_or_default()),
                         )
+                        .when(!untracked, |row| {
+                            row.child(div().w(px(58.)).flex_shrink_0().flex().items_center().when(
+                                actionable,
+                                |slot| {
+                                    slot.child(
+                                        Button::new(("line-act", row_index))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if staged { "− Line" } else { "+ Line" })
+                                            .on_click({
+                                                let app = view.clone();
+                                                move |_, _, cx| {
+                                                    app.update(cx, |this, cx| {
+                                                        this.stage_or_unstage_line(hunk_idx, line_idx, cx)
+                                                    })
+                                                }
+                                            }),
+                                    )
+                                },
+                            ))
+                        })
                         .child(
                             div()
                                 .w(px(14.))
@@ -413,156 +327,170 @@ pub fn render_inline_diff_readonly(
                                 .whitespace_nowrap()
                                 .pr_6()
                                 .text_color(p.text_primary)
-                                .child(line.content.clone()),
+                                .child(preview_text(&line.content)),
                         )
-                }))
-        }))
-        .overflow_scrollbar()
-        .id("ro-inline-diff-scroll")
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    })
+    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+    .with_width_from_item(Some(widest))
+    .size_full()
+    .into_any_element()
+}
+
+fn render_header(
+    hunk: &DiffHunk,
+    staged: bool,
+    untracked: bool,
+    p: crate::theme::HedgehogPalette,
+    mono_font: &SharedString,
+    view: &Entity<GitHedgehogApp>,
+) -> AnyElement {
+    let hunk_idx = hunk.index;
+    h_flex()
+        .flex_shrink_0()
+        .h(px(24.))
+        .px_3()
+        .gap_3()
+        .items_center()
+        .bg(p.bg_surface)
+        .border_b_1()
+        .border_color(p.border)
+        .when(!untracked, |el| {
+            el.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(
+                        Button::new(("hunk-stage", hunk_idx))
+                            .secondary()
+                            .xsmall()
+                            .label(if staged { "Unstage Hunk" } else { "Stage Hunk" })
+                            .on_click({
+                                let app = view.clone();
+                                move |_, _, cx| {
+                                    app.update(cx, |this, cx| this.stage_or_unstage_hunk(hunk_idx, cx))
+                                }
+                            }),
+                    )
+                    .when(!staged, |row| {
+                        row.child(
+                            Button::new(("hunk-disc", hunk_idx))
+                                .danger()
+                                .xsmall()
+                                .label("Discard Hunk")
+                                .on_click({
+                                    let app = view.clone();
+                                    move |_, _, cx| app.update(cx, |this, cx| this.discard_hunk(hunk_idx, cx))
+                                }),
+                        )
+                    }),
+            )
+        })
+        .child(
+            div()
+                .whitespace_nowrap()
+                .pr_4()
+                .font_family(mono_font.clone())
+                .text_xs()
+                .text_color(p.accent_blue)
+                .child(preview_text(&hunk.header)),
+        )
         .into_any_element()
 }
 
-pub fn render_split_diff_readonly(
-    diff: &FileDiff,
+fn render_split_line(
+    line: &DiffLine,
     p: crate::theme::HedgehogPalette,
     mono_font: &SharedString,
-) -> impl IntoElement {
-    if diff.is_binary {
-        return v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .text_xs()
-            .text_color(p.text_muted)
-            .child("Binary file changed.")
-            .into_any_element();
-    }
-    // Compute a consistent column width wide enough for the longest line so side-by-side
-    // panes never truncate with `...` and scroll smoothly horizontally.
-    let max_chars = diff
-        .hunks
-        .iter()
-        .flat_map(|h| h.lines.iter())
-        .map(|l| l.content.chars().count())
-        .max()
-        .unwrap_or(60);
-    let side_min_w = (max_chars as f32 * 7.6 + 68.0).max(460.0);
+    side_min_w: f32,
+) -> AnyElement {
+    let (left_num, left_txt, left_bg, right_num, right_txt, right_bg) = match line.kind {
+        DiffLineKind::Context => (
+            line.old_line.map(|n| n.to_string()).unwrap_or_default(),
+            preview_text(&line.content),
+            p.bg_base,
+            line.new_line.map(|n| n.to_string()).unwrap_or_default(),
+            preview_text(&line.content),
+            p.bg_base,
+        ),
+        DiffLineKind::Removed => (
+            line.old_line.map(|n| n.to_string()).unwrap_or_default(),
+            preview_text(&line.content),
+            p.diff_del_bg,
+            String::new(),
+            String::new(),
+            p.bg_surface,
+        ),
+        DiffLineKind::Added => (
+            String::new(),
+            String::new(),
+            p.bg_surface,
+            line.new_line.map(|n| n.to_string()).unwrap_or_default(),
+            preview_text(&line.content),
+            p.diff_add_bg,
+        ),
+    };
 
-    v_flex()
-        .p_2()
-        .gap_2()
-        .children(diff.hunks.iter().map(|hunk| {
-            v_flex()
-                .min_w_full()
-                .flex_shrink_0()
-                .rounded_md()
-                .border_1()
-                .border_color(p.border)
+    h_flex()
+        .flex_shrink_0()
+        .h(px(24.))
+        .font_family(mono_font.clone())
+        .text_xs()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w(px(side_min_w))
+                .h_full()
+                .px_2()
+                .items_center()
+                .bg(left_bg)
+                .border_r_1()
+                .border_color(p.border_subtle)
                 .child(
                     div()
-                        .min_w_full()
+                        .w(px(36.))
                         .flex_shrink_0()
-                        .px_2p5()
-                        .py_1()
-                        .bg(p.bg_surface)
-                        .border_b_1()
-                        .border_color(p.border_subtle)
-                        .whitespace_nowrap()
-                        .font_family(mono_font.clone())
-                        .text_xs()
-                        .text_color(p.accent_blue)
-                        .child(hunk.header.clone()),
+                        .text_right()
+                        .pr_2()
+                        .text_color(p.text_muted)
+                        .child(left_num),
                 )
-                .children(hunk.lines.iter().map(|line| {
-                    let (left_num, left_txt, left_bg, right_num, right_txt, right_bg) = match line.kind {
-                        DiffLineKind::Context => (
-                            line.old_line.map(|n| n.to_string()).unwrap_or_default(),
-                            line.content.clone(),
-                            p.bg_base,
-                            line.new_line.map(|n| n.to_string()).unwrap_or_default(),
-                            line.content.clone(),
-                            p.bg_base,
-                        ),
-                        DiffLineKind::Removed => (
-                            line.old_line.map(|n| n.to_string()).unwrap_or_default(),
-                            line.content.clone(),
-                            p.diff_del_bg,
-                            String::new(),
-                            String::new(),
-                            p.bg_surface,
-                        ),
-                        DiffLineKind::Added => (
-                            String::new(),
-                            String::new(),
-                            p.bg_surface,
-                            line.new_line.map(|n| n.to_string()).unwrap_or_default(),
-                            line.content.clone(),
-                            p.diff_add_bg,
-                        ),
-                    };
-
-                    h_flex()
-                        .min_w_full()
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .pr_4()
+                        .text_color(p.text_primary)
+                        .child(left_txt),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w(px(side_min_w))
+                .h_full()
+                .px_2()
+                .items_center()
+                .bg(right_bg)
+                .child(
+                    div()
+                        .w(px(36.))
                         .flex_shrink_0()
-                        .h(px(20.))
-                        .font_family(mono_font.clone())
-                        .text_xs()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w(px(side_min_w))
-                                .h_full()
-                                .px_2()
-                                .items_center()
-                                .bg(left_bg)
-                                .border_r_1()
-                                .border_color(p.border_subtle)
-                                .child(
-                                    div()
-                                        .w(px(36.))
-                                        .flex_shrink_0()
-                                        .text_right()
-                                        .pr_2()
-                                        .text_color(p.text_muted)
-                                        .child(left_num),
-                                )
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .pr_4()
-                                        .text_color(p.text_primary)
-                                        .child(left_txt),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w(px(side_min_w))
-                                .h_full()
-                                .px_2()
-                                .items_center()
-                                .bg(right_bg)
-                                .child(
-                                    div()
-                                        .w(px(36.))
-                                        .flex_shrink_0()
-                                        .text_right()
-                                        .pr_2()
-                                        .text_color(p.text_muted)
-                                        .child(right_num),
-                                )
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .pr_4()
-                                        .text_color(p.text_primary)
-                                        .child(right_txt),
-                                ),
-                        )
-                }))
-        }))
-        .overflow_scrollbar()
-        .id("split-diff-scroll")
+                        .text_right()
+                        .pr_2()
+                        .text_color(p.text_muted)
+                        .child(right_num),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .pr_4()
+                        .text_color(p.text_primary)
+                        .child(right_txt),
+                ),
+        )
         .into_any_element()
 }
 
@@ -601,6 +529,7 @@ fn render_blame_view(
     blame: &[hedgehog_core::BlameLine],
     p: crate::theme::HedgehogPalette,
     mono_font: &SharedString,
+    cx: &mut Context<GitHedgehogApp>,
 ) -> impl IntoElement {
     if blame.is_empty() {
         return v_flex()
@@ -613,63 +542,95 @@ fn render_blame_view(
             .into_any_element();
     }
 
-    v_flex()
-        .p_2()
-        .children(blame.iter().map(|b| {
-            h_flex()
-                .min_w_full()
-                .flex_shrink_0()
-                .h(px(21.))
-                .px_2()
-                .gap_2()
-                .items_center()
-                .border_b_1()
-                .border_color(p.border_subtle)
-                .text_xs()
-                .child(
-                    div()
-                        .w(px(62.))
+    let view = cx.entity().clone();
+    let mono_font = mono_font.clone();
+    let widest = blame
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, b)| b.content.len())
+        .map(|(i, _)| i);
+    uniform_list("blame-scroll", blame.len(), move |range, _, cx| {
+        let Some(repo) = view.read(cx).active_repo() else {
+            return Vec::new();
+        };
+        range
+            .filter_map(|i| {
+                let b = repo.active_blame.get(i)?;
+                Some(
+                    h_flex()
+                        .min_w_full()
                         .flex_shrink_0()
-                        .font_family(mono_font.clone())
-                        .text_color(p.accent_blue)
-                        .child(b.short_oid.clone()),
+                        .h(px(21.))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .text_xs()
+                        .child(
+                            div()
+                                .w(px(62.))
+                                .flex_shrink_0()
+                                .font_family(mono_font.clone())
+                                .text_color(p.accent_blue)
+                                .child(b.short_oid.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .text_color(p.accent_coral)
+                                .child(b.author.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(66.))
+                                .flex_shrink_0()
+                                .text_color(p.text_muted)
+                                .child(format_relative_time(b.timestamp)),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .flex_shrink_0()
+                                .text_right()
+                                .font_family(mono_font.clone())
+                                .text_color(p.text_muted)
+                                .child(b.line_no.to_string()),
+                        )
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .pr_6()
+                                .font_family(mono_font.clone())
+                                .text_color(p.text_primary)
+                                .child(preview_text(&b.content)),
+                        ),
                 )
-                .child(
-                    div()
-                        .w(px(110.))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .text_color(p.accent_coral)
-                        .child(b.author.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(66.))
-                        .flex_shrink_0()
-                        .text_color(p.text_muted)
-                        .child(format_relative_time(b.timestamp)),
-                )
-                .child(
-                    div()
-                        .w(px(36.))
-                        .flex_shrink_0()
-                        .text_right()
-                        .font_family(mono_font.clone())
-                        .text_color(p.text_muted)
-                        .child(b.line_no.to_string()),
-                )
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .pr_6()
-                        .font_family(mono_font.clone())
-                        .text_color(p.text_primary)
-                        .child(b.content.clone()),
-                )
-        }))
-        .overflow_scrollbar()
-        .id("blame-scroll")
-        .into_any_element()
+            })
+            .collect()
+    })
+    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+    .with_width_from_item(widest)
+    .size_full()
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hunk_rows, preview_text};
+    use hedgehog_core::diff::parse_unified_diff;
+    #[test]
+    fn indexes_hunk_headers_and_source_rows() {
+        let files = parse_unified_diff(
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n@@ -9 +9 @@\n-text\n+this is a longer line\n",
+        );
+        let (starts, count, widest, _) = hunk_rows(&files[0].hunks);
+        assert_eq!(starts, [0, 3]);
+        assert_eq!((count, widest), (6, 5));
+        assert!(preview_text(&"한".repeat(4000)).ends_with('…'));
+    }
 }
