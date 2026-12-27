@@ -53,13 +53,33 @@ pub enum DiffViewMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestructiveAction {
+    Discard {
+        path: String,
+        untracked: bool,
+    },
+    Hunk {
+        path: String,
+        index: usize,
+        request: uuid::Uuid,
+    },
+    HardReset {
+        oid: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalKind {
     None,
     LoginGate,
     CloneRepo,
-    CreateBranch { from_ref: Option<String> },
+    CreateBranch {
+        from_ref: Option<String>,
+    },
     MergeBranchPicker,
-    CreateTag { target_oid: String },
+    CreateTag {
+        target_oid: String,
+    },
     CreateStash,
     CreatePullRequest,
     GitFlowMenu,
@@ -68,6 +88,10 @@ pub enum ModalKind {
     CreateWorkspace,
     CommandPalette,
     DropNonGitFolder(PathBuf),
+    Confirm {
+        root: PathBuf,
+        action: DestructiveAction,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,6 +486,14 @@ impl OpenRepoTab {
         if let Some(ref w) = self.watcher {
             w.clear();
         }
+    }
+
+    fn clear_file_selection(&mut self) {
+        self.file_request = uuid::Uuid::new_v4();
+        self.loading_file = false;
+        self.loading_blame = false;
+        self.active_blame.clear();
+        self.active_file_diff = None;
     }
 
     pub fn editor_input(&self) -> Option<&Entity<TextareaState>> {
@@ -1809,6 +1841,48 @@ impl GitHedgehogApp {
     }
 
     pub fn discard_file(&mut self, path: &str, is_untracked: bool, cx: &mut Context<Self>) {
+        self.ask_confirmation(
+            DestructiveAction::Discard {
+                path: path.into(),
+                untracked: is_untracked,
+            },
+            cx,
+        );
+    }
+
+    fn ask_confirmation(&mut self, action: DestructiveAction, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo() {
+            self.modal = ModalKind::Confirm {
+                root: repo.engine.repo_path.clone(),
+                action,
+            };
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_action(&mut self, cx: &mut Context<Self>) {
+        let ModalKind::Confirm { root, action } = std::mem::replace(&mut self.modal, ModalKind::None) else {
+            return;
+        };
+        cx.notify();
+        let Some(repo) = self.active_repo().filter(|r| r.engine.repo_path == root) else {
+            return;
+        };
+        match action {
+            DestructiveAction::HardReset { oid } => self.run_reset(&oid, ResetMode::Hard, cx),
+            DestructiveAction::Discard { path, untracked } => self.run_discard(&path, untracked, cx),
+            DestructiveAction::Hunk { path, index, request } => {
+                if request == repo.file_request
+                    && !repo.active_diff_staged
+                    && repo.active_file_diff.as_ref().is_some_and(|d| d.path == path)
+                {
+                    self.run_discard_hunk(index, cx);
+                }
+            }
+        }
+    }
+
+    fn run_discard(&mut self, path: &str, is_untracked: bool, cx: &mut Context<Self>) {
         if let Some(repo) = self.active_repo_mut() {
             let patch = if is_untracked {
                 None
@@ -1828,8 +1902,16 @@ impl GitHedgehogApp {
                     .filter(|p| !p.is_empty() && !p.contains('\u{fffd}') && p.len() <= 2 * 1024 * 1024)
             };
             match repo.engine.discard_file(path, is_untracked) {
-                Ok(_) => {
-                    if let Some(patch) = patch {
+                Ok(recovery_id) => {
+                    if let Some(id) = recovery_id {
+                        repo.undo.push(
+                            format!("Discard {path}"),
+                            UndoActionKind::DiscardUntracked {
+                                file_path: path.to_owned(),
+                                recovery_id: id,
+                            },
+                        );
+                    } else if let Some(patch) = patch {
                         repo.undo.push(
                             format!("Discard {path}"),
                             UndoActionKind::DiscardPatch {
@@ -1837,6 +1919,9 @@ impl GitHedgehogApp {
                                 patch,
                             },
                         );
+                    }
+                    if repo.active_file_diff.as_ref().is_some_and(|d| d.path == path) {
+                        repo.clear_file_selection();
                     }
                     self.refresh_active_repo(cx);
                     self.notify_toast(
@@ -1875,6 +1960,21 @@ impl GitHedgehogApp {
     }
 
     pub fn discard_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else { return };
+        let Some(diff) = repo.active_file_diff.as_ref() else {
+            return;
+        };
+        self.ask_confirmation(
+            DestructiveAction::Hunk {
+                path: diff.path.clone(),
+                index: hunk_idx,
+                request: repo.file_request,
+            },
+            cx,
+        );
+    }
+
+    fn run_discard_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo_mut() else {
             return;
         };
@@ -1883,6 +1983,18 @@ impl GitHedgehogApp {
         };
         match repo.engine.discard_hunk(&diff, hunk_idx) {
             Ok(_) => {
+                if let Ok(patch) = hedgehog_core::diff::build_hunk_patch(&diff, hunk_idx) {
+                    repo.undo.push(
+                        format!("Discard hunk {}", hunk_idx + 1),
+                        UndoActionKind::DiscardPatch {
+                            file_path: diff.path.clone(),
+                            patch,
+                        },
+                    );
+                }
+                repo.active_blame.clear();
+                repo.file_request = uuid::Uuid::new_v4();
+                repo.loading_blame = false;
                 if let Ok(updated) = repo.engine.file_diff(&diff.path, false, false) {
                     repo.active_file_diff = Some(updated);
                 }
@@ -1959,11 +2071,7 @@ impl GitHedgehogApp {
                     );
                 }
                 repo.amend_commit = false;
-                repo.file_request = uuid::Uuid::new_v4();
-                repo.loading_file = false;
-                repo.loading_blame = false;
-                repo.active_blame.clear();
-                repo.active_file_diff = None;
+                repo.clear_file_selection();
                 self.commit_summary_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.commit_body_input
@@ -2264,6 +2372,14 @@ impl GitHedgehogApp {
     }
 
     pub fn reset_to_commit(&mut self, oid: &str, mode: ResetMode, cx: &mut Context<Self>) {
+        if mode == ResetMode::Hard {
+            self.ask_confirmation(DestructiveAction::HardReset { oid: oid.into() }, cx);
+        } else {
+            self.run_reset(oid, mode, cx);
+        }
+    }
+
+    fn run_reset(&mut self, oid: &str, mode: ResetMode, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else {
             return;
         };
@@ -2291,8 +2407,16 @@ impl GitHedgehogApp {
                 app.loading_repo_label = None;
                 match res {
                     Ok(Ok(_)) => {
-                        if mode != ResetMode::Hard
-                            && !prev_oid.is_empty()
+                        if mode == ResetMode::Hard {
+                            if let Some(repo) = app
+                                .open_repos
+                                .iter_mut()
+                                .find(|r| r.engine.repo_path == repo_path)
+                            {
+                                repo.undo = UndoManager::new();
+                                repo.clear_file_selection();
+                            }
+                        } else if !prev_oid.is_empty()
                             && let Some(repo) = app
                                 .open_repos
                                 .iter_mut()

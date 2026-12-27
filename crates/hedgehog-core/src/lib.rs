@@ -38,6 +38,36 @@ mod integration_tests {
     }
 
     #[test]
+    fn untracked_discard_is_reversible_and_never_overwrites_a_new_file() {
+        let engine = file_test_repo();
+        let name = "draft/한글.txt";
+        let path = engine.repo_path.join(name);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [0, 255]).unwrap();
+        let id = engine.discard_file(name, true).unwrap().unwrap();
+        let mut history = UndoManager::new();
+        history.push(
+            "discard",
+            UndoActionKind::DiscardUntracked {
+                file_path: name.into(),
+                recovery_id: id,
+            },
+        );
+        assert!(!path.exists());
+        std::fs::write(&path, "new").unwrap();
+        assert!(history.undo(&engine).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_file(&path).unwrap();
+        history.undo(&engine).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [0, 255]);
+        history.redo(&engine).unwrap();
+        assert!(!path.exists());
+        history.undo(&engine).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [0, 255]);
+        std::fs::remove_dir_all(&engine.repo_path).unwrap();
+    }
+
+    #[test]
     fn file_operations_preserve_unicode_whitespace_and_renames() {
         let engine = file_test_repo();
         let root = &engine.repo_path;

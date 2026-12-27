@@ -1,5 +1,5 @@
 use crate::assets::HEDGEHOG_LOGO_PNG;
-use crate::state::{GitHedgehogApp, MainTab, ModalKind};
+use crate::state::{DestructiveAction, GitHedgehogApp, MainTab, ModalKind};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -16,6 +16,68 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
 
     let body: AnyElement = match app.modal.clone() {
         ModalKind::None => return None,
+        ModalKind::Confirm { root, action } => {
+            let p = app.palette;
+            let l = app.language;
+            let (title, target, warning) = match action {
+                DestructiveAction::Discard {path, untracked: true} => (
+                    l.t("Move file to recovery folder?", "파일을 복구 폴더로 이동할까요?"), path,
+                    l.t("Use Undo to restore it. Files remain in the Git directory under hedgehog-trash until restored or removed.",
+                        "실행 취소로 복원할 수 있습니다. 복원하거나 직접 삭제하기 전까지 Git 디렉터리의 hedgehog-trash에 보관됩니다.")),
+                DestructiveAction::Discard {path, untracked: false} => (
+                    l.t("Discard unstaged changes?", "스테이징하지 않은 변경을 버릴까요?"), path,
+                    l.t("The file will be restored from the index. Some changes cannot be recovered.",
+                        "파일이 인덱스 상태로 돌아갑니다. 일부 변경은 복구할 수 없습니다.")),
+                DestructiveAction::Hunk {path, index, ..} => (
+                    l.t("Discard this hunk?", "이 변경 구간을 버릴까요?"), format!("{path} #{}", index+1),
+                    l.t("This will remove the selected changes from disk.", "선택한 변경 구간을 디스크에서 제거합니다.")),
+                DestructiveAction::HardReset {oid} => (
+                    l.t("Hard reset to this commit?", "이 커밋으로 하드 리셋할까요?"), oid,
+                    l.t("Staged and unstaged changes will be lost. This cannot be undone.",
+                        "스테이징한 변경과 작업 중인 변경이 사라집니다. 실행 취소할 수 없습니다.")),
+            };
+            v_flex()
+                .w(px(510.))
+                .p_5()
+                .gap_3()
+                .rounded_xl()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(title),
+                )
+                .child(div().text_sm().child(root.display().to_string()))
+                .child(div().text_sm().text_color(p.accent_red).child(target))
+                .child(div().text_sm().child(warning))
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-action")
+                                .secondary()
+                                .small()
+                                .label(l.t("Cancel", "취소"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal = ModalKind::None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm-action")
+                                .danger()
+                                .small()
+                                .label(l.t("Proceed", "진행"))
+                                .on_click(cx.listener(|this, _, _, cx| this.confirm_action(cx))),
+                        ),
+                )
+                .into_any_element()
+        }
         ModalKind::LoginGate => render_login_gate(app, cx).into_any_element(),
         ModalKind::CloneRepo => render_clone_modal(app, cx).into_any_element(),
         ModalKind::MergeBranchPicker => render_merge_picker_modal(app, cx).into_any_element(),

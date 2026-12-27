@@ -28,6 +28,10 @@ pub enum UndoActionKind {
         branch: Option<String>,
         mode: ResetMode,
     },
+    DiscardUntracked {
+        file_path: String,
+        recovery_id: String,
+    },
     DiscardPatch {
         file_path: String,
         patch: String,
@@ -271,6 +275,12 @@ impl UndoActionKind {
                     ResetMode::Soft => {}
                 }
                 engine.reset(target, *mode)?;
+            }
+            Self::DiscardUntracked {
+                file_path,
+                recovery_id,
+            } => {
+                engine.replay_untracked(file_path, recovery_id, redo)?;
             }
             Self::DiscardPatch { patch, .. } => {
                 // Never use --3way (writes the index) or checkout (discards

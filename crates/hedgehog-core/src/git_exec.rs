@@ -550,7 +550,7 @@ impl GitEngine {
         Ok(())
     }
 
-    pub fn discard_file(&self, path: &str, is_untracked: bool) -> Result<()> {
+    fn check_discard_target(&self, path: &str, is_untracked: bool) -> Result<()> {
         let mut args = vec!["ls-files", "-z"];
         if is_untracked {
             args.extend(["--others", "--exclude-standard"]);
@@ -561,11 +561,72 @@ impl GitEngine {
                 "File status changed or path is not a single file: {path}"
             )));
         }
-        if is_untracked {
-            std::fs::remove_file(self.working_file_path(path)?)?;
-        } else {
-            self.file_command(&["checkout", "--", path])?;
+        Ok(())
+    }
+
+    fn recovery_root(&self) -> Result<PathBuf> {
+        let git_dir = self.run_git(&["rev-parse", "--absolute-git-dir"])?;
+        let root = PathBuf::from(git_dir.trim_end_matches(['\n', '\r'])).join("hedgehog-trash");
+        if !root.try_exists()? {
+            std::fs::create_dir(&root)?;
         }
+        if !root.symlink_metadata()?.is_dir() {
+            return Err(HedgehogError::InvalidOperation(
+                "Invalid recovery directory".into(),
+            ));
+        }
+        Ok(root)
+    }
+
+    /// Keep discarded untracked files outside the index, even on unborn branches.
+    /// Each operation gets a private directory. An unsupported move fails closed.
+    pub fn discard_file(&self, path: &str, is_untracked: bool) -> Result<Option<String>> {
+        self.check_discard_target(path, is_untracked)?;
+        if !is_untracked {
+            self.file_command(&["checkout", "--", path])?;
+            return Ok(None);
+        }
+        let source = self.working_file_path(path)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = self.recovery_root()?.join(&id);
+        std::fs::create_dir(&dir)?;
+        let backup = dir.join(path);
+        if let Some(parent) = backup.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(source, backup)?;
+        Ok(Some(id))
+    }
+
+    pub(crate) fn replay_untracked(&self, path: &str, id: &str, redo: bool) -> Result<()> {
+        let id = uuid::Uuid::parse_str(id)
+            .map_err(|_| HedgehogError::InvalidOperation("Invalid recovery ID".into()))?;
+        let root = self.recovery_root()?;
+        let saved = format!("{id}/{path}");
+        let (from, to) = if redo {
+            self.check_discard_target(path, true)?;
+            (self.working_file_path(path)?, root.join(&saved))
+        } else {
+            if !self.file_command(&["ls-files", "-z", "--", path])?.is_empty() {
+                return Err(HedgehogError::InvalidOperation("File is now tracked".into()));
+            }
+            (
+                checked_working_file_path(&root, &saved)?,
+                self.repo_path.join(path),
+            )
+        };
+        let dest_root = if redo { &root } else { &self.repo_path };
+        let parent = to
+            .parent()
+            .ok_or_else(|| HedgehogError::InvalidOperation("Missing directory".into()))?;
+        if !parent.canonicalize()?.starts_with(dest_root.canonicalize()?) {
+            return Err(HedgehogError::InvalidOperation(
+                "Invalid recovery destination".into(),
+            ));
+        }
+        // hard_link refuses an existing destination, including a dangling symlink.
+        std::fs::hard_link(&from, to)?;
+        std::fs::remove_file(from)?;
         Ok(())
     }
 
