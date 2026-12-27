@@ -239,6 +239,8 @@ pub struct OpenRepoTab {
     // Worktree-aware embedded terminals
     pub terminals: Vec<TerminalSession>,
     pub active_terminal_idx: usize,
+    pub terminal_scroll_handle: UniformListScrollHandle,
+    pub last_terminal_version: u64,
 
     // Commit options
     pub amend_commit: bool,
@@ -427,6 +429,8 @@ impl OpenRepoTab {
             rebase_items: Vec::new(),
             terminals: data.terminals,
             active_terminal_idx: 0,
+            terminal_scroll_handle: UniformListScrollHandle::new(),
+            last_terminal_version: 0,
             amend_commit: false,
             sign_commit: data.sign_commit,
             scroll_handle: UniformListScrollHandle::new(),
@@ -816,13 +820,28 @@ impl GitHedgehogApp {
             loop {
                 cx.background_executor().timer(Duration::from_millis(900)).await;
                 let keep_going = this.update(cx, |app, cx| {
-                    if app.show_terminal {
-                        cx.notify();
+                    // Only re-render and auto-scroll terminal when PTY output actually changed.
+                    if app.show_terminal
+                        && app.active_main_tab == MainTab::Repository
+                        && let Some(repo) = app.active_repo_mut()
+                        && let Some(term) = repo.terminals.get(repo.active_terminal_idx)
+                    {
+                        let ver = term.output_version();
+                        if ver != repo.last_terminal_version {
+                            repo.last_terminal_version = ver;
+                            let len = term.lines().len();
+                            if len > 0 {
+                                repo.terminal_scroll_handle
+                                    .scroll_to_item(len - 1, ScrollStrategy::Bottom);
+                            }
+                            cx.notify();
+                        }
                     }
                     if app.is_refreshing
                         || app.is_busy
                         || app.loading_repo_label.is_some()
                         || app.show_startup_splash
+                        || app.active_repo().is_some_and(|r| r.loading_history)
                     {
                         return;
                     }
@@ -1657,6 +1676,9 @@ impl GitHedgehogApp {
                             snap.commits = None;
                         }
                         repo.apply_refresh_snapshot(snap);
+                        if let Some(ref w) = repo.watcher {
+                            w.clear();
+                        }
                         if let Some(idx) = scroll_to {
                             repo.scroll_handle
                                 .scroll_to_item_strict(idx, ScrollStrategy::Center);
@@ -3289,36 +3311,117 @@ impl GitHedgehogApp {
 
     // --- Embedded Terminal ---
 
+    pub fn ensure_active_terminal_if_visible(&mut self, cx: &mut Context<Self>) {
+        if !self.show_terminal {
+            return;
+        }
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        if !repo.terminals.is_empty() {
+            return;
+        }
+        let cwd = repo.engine.repo_path.clone();
+        self.spawn_terminal_session("main".into(), cwd, cx);
+    }
+
     pub fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
         self.show_terminal = !self.show_terminal;
-        if self.show_terminal
-            && let Some(repo) = self.active_repo_mut()
-            && repo.terminals.is_empty()
-            && let Ok(session) = TerminalSession::spawn("main", "main", repo.engine.repo_path.clone())
+        if self.show_terminal {
+            self.ensure_active_terminal_if_visible(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_terminal_session(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let mut hide_panel = false;
+        if let Some(repo) = self.active_repo_mut()
+            && idx < repo.terminals.len()
         {
-            repo.terminals.push(session);
-            repo.active_terminal_idx = 0;
+            // Dropping TerminalSession kills and reaps the child process asynchronously.
+            repo.terminals.remove(idx);
+            if repo.terminals.is_empty() {
+                repo.active_terminal_idx = 0;
+                hide_panel = true;
+            } else if repo.active_terminal_idx >= repo.terminals.len() {
+                repo.active_terminal_idx = repo.terminals.len() - 1;
+            }
+            repo.last_terminal_version = 0;
+        }
+        if hide_panel {
+            self.show_terminal = false;
         }
         cx.notify();
     }
 
     pub fn spawn_terminal_session(&mut self, title: String, cwd: PathBuf, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else {
+        let Some(repo_root) = self.active_repo().map(|r| r.engine.repo_path.clone()) else {
             return;
         };
         let id = uuid::Uuid::new_v4().to_string();
-        match TerminalSession::spawn(id, title, cwd) {
-            Ok(session) => {
-                repo.terminals.push(session);
-                repo.active_terminal_idx = repo.terminals.len() - 1;
-                self.show_terminal = true;
-                cx.notify();
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Failed to spawn shell: {e}"), cx),
-        }
+        self.show_terminal = true;
+        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || TerminalSession::spawn(id, title, cwd))
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(session)) => {
+                    if let Some(repo) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == repo_root)
+                    {
+                        repo.terminals.push(session);
+                        repo.active_terminal_idx = repo.terminals.len() - 1;
+                        repo.last_terminal_version = 0;
+                    }
+                    cx.notify();
+                }
+                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Failed to spawn shell: {e}"), cx),
+                Err(e) => app.notify_toast(ToastKind::Error, format!("Shell spawn task error: {e}"), cx),
+            });
+        })
+        .detach();
     }
 
     pub fn send_terminal_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo()
+            && repo.terminals.is_empty()
+        {
+            let cwd = repo.engine.repo_path.clone();
+            let repo_root = cwd.clone();
+            let cmd_owned = cmd.to_string();
+            let rt = Arc::clone(&self.runtime);
+            cx.spawn(async move |this, cx| {
+                let res = rt
+                    .spawn_blocking(move || {
+                        let session = TerminalSession::spawn("main", "main", cwd)?;
+                        session.send_command(&cmd_owned)?;
+                        anyhow::Ok(session)
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(Ok(session)) => {
+                        if let Some(r) = app
+                            .open_repos
+                            .iter_mut()
+                            .find(|r| r.engine.repo_path == repo_root)
+                        {
+                            r.terminals.push(session);
+                            r.active_terminal_idx = r.terminals.len() - 1;
+                            r.last_terminal_version = 0;
+                        }
+                        cx.notify();
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Terminal error: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Terminal task error: {e}"), cx),
+                });
+            })
+            .detach();
+            return;
+        }
         if let Some(repo) = self.active_repo_mut()
             && let Some(term) = repo.terminals.get(repo.active_terminal_idx)
             && let Err(e) = term.send_command(cmd)
