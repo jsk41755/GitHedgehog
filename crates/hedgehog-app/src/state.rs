@@ -2971,6 +2971,8 @@ impl GitHedgehogApp {
                                 UndoActionKind::Checkout {
                                     from_ref,
                                     to_ref: target_owned.clone(),
+                                    from_oid: None,
+                                    to_oid: None,
                                 },
                             );
                         }
@@ -3062,6 +3064,7 @@ impl GitHedgehogApp {
                                 UndoActionKind::DeleteBranch {
                                     branch_name: name_owned.clone(),
                                     branch_oid: oid_owned,
+                                    force,
                                 },
                             );
                         }

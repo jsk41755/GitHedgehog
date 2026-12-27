@@ -12,8 +12,8 @@ const GITHUB_HELPER: &str = r#"credential.https://github.com.helper=!hedgehog() 
     while IFS= read -r line; do
         case "$line" in
             '') break ;;
-            protocol=https) protocol=https ;;
-            host=github.com|host=github.com:443) host=github.com ;;
+            protocol=[hH][tT][tT][pP][sS]) protocol=https ;;
+            host=[gG][iI][tT][hH][uU][bB].[cC][oO][mM]|host=[gG][iI][tT][hH][uU][bB].[cC][oO][mM]:443) host=github.com ;;
             protocol=*|host=*|url=*) return 0 ;;
         esac
     done
@@ -85,8 +85,18 @@ mod tests {
 
     #[test]
     fn only_github_https_uses_the_application_helper() {
-        let github = lookup("https://github.com/org/repo.git");
-        assert!(github.lines().any(|s| s == "password=dummy-$value"));
+        for url in [
+            "https://github.com/org/repo.git",
+            "https://GitHub.com/org/repo.git",
+            "https://github.com:443/org/repo.git",
+            "https://user@github.com/org/repo.git",
+        ] {
+            let github = lookup(url);
+            assert!(
+                github.lines().any(|s| s == "password=dummy-$value"),
+                "expected app helper for {url}, got: {github}"
+            );
+        }
         for url in [
             "https://git.example.org/org/repo.git",
             "https://github.com.example.org/org/repo.git",

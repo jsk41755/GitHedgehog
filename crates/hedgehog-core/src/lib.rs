@@ -359,6 +359,8 @@ mod integration_tests {
             UndoActionKind::Checkout {
                 from_ref: "feature/demo".into(),
                 to_ref: "main".into(),
+                from_oid: None,
+                to_oid: None,
             },
         );
         engine.checkout("main").unwrap();
@@ -434,5 +436,61 @@ mod integration_tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merge_commit_diff_shows_changes_and_continue_is_noninteractive() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join("conflict.txt"), "base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        engine.create_branch("feat", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("conflict.txt"), "feat change\n").unwrap();
+        std::fs::write(engine.repo_path.join("extra.txt"), "extra\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("feat work", false, false).unwrap();
+
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("conflict.txt"), "main change\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("main work", false, false).unwrap();
+
+        assert!(engine.merge("feat", true).is_err());
+        assert_eq!(engine.detect_repo_state(), RepoState::Merging);
+
+        // Resolve conflict and continue without interactive editor hanging/failing
+        std::fs::write(engine.repo_path.join("conflict.txt"), "resolved\n").unwrap();
+        engine.stage_file("conflict.txt").unwrap();
+        engine.merge_continue().unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+
+        let merge_diffs = engine.commit_diff("HEAD").unwrap();
+        assert!(
+            merge_diffs.iter().any(|d| d.path == "extra.txt"),
+            "merge commit_diff must include changes from merged branch, got: {:?}",
+            merge_diffs.iter().map(|d| &d.path).collect::<Vec<_>>()
+        );
+
+        // Verify stash_diff returns changes cleanly
+        std::fs::write(engine.repo_path.join("extra.txt"), "stashed edit\n").unwrap();
+        engine.stash_push(Some("test stash"), true).unwrap();
+        let stash_diffs = engine.stash_diff(0).unwrap();
+        assert!(stash_diffs.iter().any(|d| d.path == "extra.txt"));
+
+        // Verify partial line staging after a file without a trailing newline
+        std::fs::write(engine.repo_path.join("no_nl.txt"), "first").unwrap();
+        engine.stage_file("no_nl.txt").unwrap();
+        engine.commit("add no_nl", false, false).unwrap();
+        std::fs::write(engine.repo_path.join("no_nl.txt"), "first\nsecond\n").unwrap();
+        let diff = engine.file_diff("no_nl.txt", false, false).unwrap();
+        // Stage only `+second` (index 2: -first, +first, +second)
+        engine.stage_lines(&diff, 0, &[2]).unwrap();
+        assert_eq!(
+            engine.run_git(&["show", ":no_nl.txt"]).unwrap(),
+            "first\nsecond\n"
+        );
+
+        std::fs::remove_dir_all(&engine.repo_path).unwrap();
     }
 }

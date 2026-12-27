@@ -2,14 +2,17 @@ use crate::diff::{build_hunk_patch, build_line_patch, parse_unified_diff};
 use crate::error::{HedgehogError, Result};
 use crate::graph::compute_commit_graph_layout;
 use crate::models::{
-    BlameLine, CommitNode, FileChange, FileChangeKind, FileDiff, GitRef, HookInfo, LfsFileInfo, PullMode,
-    RefKind, RemoteInfo, RepoState, RepoSummary, ResetMode, StashEntry, SubmoduleInfo, WorkingTreeStatus,
-    WorktreeInfo,
+    BlameLine, CommitNode, FileChange, FileChangeKind, FileDiff, GitFlowConfig, GitRef, HookInfo,
+    LfsFileInfo, PullMode, RefKind, RemoteInfo, RepoState, RepoSummary, ResetMode, StashEntry, SubmoduleInfo,
+    WorkingTreeStatus, WorktreeInfo,
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+static LFS_INSTALLED: OnceLock<bool> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -23,6 +26,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Clone)]
 pub struct GitEngine {
     pub repo_path: PathBuf,
+    git_dir: PathBuf,
+    git_common_dir: PathBuf,
     git_binary: PathBuf,
     auth_token: Option<String>,
     auth_username: Option<String>,
@@ -33,9 +38,12 @@ impl GitEngine {
         let git_binary = detect_git_binary()?;
         let raw = path.as_ref().to_path_buf();
         let mut cmd = base_command(&git_binary);
-        cmd.current_dir(&raw)
-            .env("LC_ALL", "C")
-            .args(["rev-parse", "--show-toplevel"]);
+        cmd.current_dir(&raw).args([
+            "rev-parse",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ]);
         // Only ordinary non-repositories may offer Init. Propagate bare repos,
         // dubious ownership, damaged metadata and I/O failures to the caller.
         let toplevel = match exec_checked(cmd, "git rev-parse --show-toplevel") {
@@ -50,13 +58,49 @@ impl GitEngine {
             }
             result => result?,
         };
-        let root = PathBuf::from(toplevel.trim_end_matches(['\r', '\n']));
+        let mut lines = toplevel.lines();
+        let root = PathBuf::from(lines.next().unwrap_or("").trim_end_matches('\r'));
+        let git_dir = lines
+            .next()
+            .map(|s| PathBuf::from(s.trim_end_matches('\r')))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| root.join(".git"));
+        let git_common_dir = lines
+            .next()
+            .map(|s| {
+                let p = PathBuf::from(s.trim_end_matches('\r'));
+                if p.is_absolute() {
+                    p
+                } else {
+                    let joined = raw.join(&p);
+                    if std::fs::canonicalize(&joined).ok() == std::fs::canonicalize(&git_dir).ok() {
+                        git_dir.clone()
+                    } else {
+                        joined
+                    }
+                }
+            })
+            .unwrap_or_else(|| git_dir.clone());
         Ok(Self {
             repo_path: root,
+            git_dir,
+            git_common_dir,
             git_binary,
             auth_token: None,
             auth_username: None,
         })
+    }
+
+    pub fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
+    pub fn git_common_dir(&self) -> &Path {
+        &self.git_common_dir
+    }
+
+    pub(crate) fn git_binary(&self) -> &Path {
+        &self.git_binary
     }
 
     pub fn with_github_token(mut self, username: impl Into<String>, token: impl Into<String>) -> Self {
@@ -106,30 +150,85 @@ impl GitEngine {
     }
 
     pub fn run_git_network(&self, args: &[&str]) -> Result<String> {
-        self.run_git_with_auth(args, true)
+        self.run_git_network_for(args, self.has_github_https_remote())
+    }
+
+    fn run_git_network_for(&self, args: &[&str], inject_github_auth: bool) -> Result<String> {
+        self.run_git_with_auth(args, inject_github_auth)
+    }
+
+    fn remote_uses_github_https(&self, remote: &str, for_push: bool) -> bool {
+        let args: &[&str] = if for_push {
+            &["remote", "get-url", "--push", "--", remote]
+        } else {
+            &["remote", "get-url", "--", remote]
+        };
+        self.run_git(args)
+            .map(|out| out.lines().any(is_github_https_url))
+            .unwrap_or(false)
     }
 
     fn has_github_https_remote(&self) -> bool {
         self.list_remotes()
             .map(|remotes| {
-                remotes
-                    .iter()
-                    .any(|r| is_github_https_url(&r.fetch_url) || is_github_https_url(&r.push_url))
+                remotes.iter().any(|r| {
+                    is_github_https_url(&r.fetch_url)
+                        || is_github_https_url(&r.push_url)
+                        || self.remote_uses_github_https(&r.name, false)
+                        || self.remote_uses_github_https(&r.name, true)
+                })
             })
             .unwrap_or(false)
     }
 
+    fn has_github_https_submodule(&self) -> bool {
+        self.run_git(&[
+            "config",
+            "--file",
+            ".gitmodules",
+            "--get-regexp",
+            "^submodule\\..*\\.url$",
+        ])
+        .map(|out| {
+            out.lines().any(|line| {
+                line.split_once(' ')
+                    .map(|(_, url)| is_github_https_url(url))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    fn has_github_https_lfs(&self) -> bool {
+        let cfg_url = self
+            .run_git(&["config", "--get", "lfs.url"])
+            .ok()
+            .is_some_and(|u| is_github_https_url(&u));
+        let file_url = self
+            .run_git(&["config", "--file", ".lfsconfig", "--get", "lfs.url"])
+            .ok()
+            .is_some_and(|u| is_github_https_url(&u));
+        cfg_url || file_url
+    }
+
     fn run_git_with_auth(&self, args: &[&str], use_auth: bool) -> Result<String> {
         let mut cmd = base_command(&self.git_binary);
-        if use_auth
-            && let Some(token) = &self.auth_token
-            && self.has_github_https_remote()
-        {
+        if use_auth && let Some(token) = &self.auth_token {
             let user = self.auth_username.as_deref().unwrap_or("x-access-token");
             crate::credentials::configure_github(&mut cmd, user, token);
         }
         cmd.current_dir(&self.repo_path)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .args(args);
+        exec_checked(cmd, &format!("git {}", args.join(" ")))
+    }
+
+    fn run_git_noninteractive_editor(&self, args: &[&str]) -> Result<String> {
+        let mut cmd = base_command(&self.git_binary);
+        cmd.current_dir(&self.repo_path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_EDITOR", "true")
+            .args(["-c", "core.editor=true"])
             .args(args);
         exec_checked(cmd, &format!("git {}", args.join(" ")))
     }
@@ -200,11 +299,16 @@ impl GitEngine {
 
         let is_detached = sym_branch.is_none() && head_oid.is_some();
 
-        let (ahead, behind) = self.head_ahead_behind().unwrap_or((0, 0));
+        let (ahead, behind) = if sym_branch.is_some() {
+            self.head_ahead_behind().unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
         let state = self.detect_repo_state();
 
         // Batch all repo config reads into a single `git config --list` spawn
         let mut gitflow_initialized = false;
+        let mut gitflow_config = GitFlowConfig::default();
         let mut user_name = String::new();
         let mut user_email = String::new();
         let mut signing_enabled = false;
@@ -212,22 +316,34 @@ impl GitEngine {
         if let Ok(cfg_out) = self.run_git(&["config", "--list"]) {
             for line in cfg_out.lines() {
                 if let Some((key, val)) = line.split_once('=') {
+                    let v = val.trim();
                     match key {
-                        "gitflow.branch.master" if !val.trim().is_empty() => {
+                        "gitflow.branch.master" if !v.is_empty() => {
                             gitflow_initialized = true;
+                            gitflow_config.master_branch = v.to_string();
                         }
-                        "user.name" => user_name = val.trim().to_string(),
-                        "user.email" => user_email = val.trim().to_string(),
-                        "commit.gpgsign" => signing_enabled = val.trim().eq_ignore_ascii_case("true"),
-                        "gpg.format" if !val.trim().is_empty() => {
-                            signing_format = val.trim().to_string();
+                        "gitflow.branch.develop" if !v.is_empty() => {
+                            gitflow_config.develop_branch = v.to_string();
+                        }
+                        "gitflow.prefix.feature" => gitflow_config.feature_prefix = v.to_string(),
+                        "gitflow.prefix.release" => gitflow_config.release_prefix = v.to_string(),
+                        "gitflow.prefix.hotfix" => gitflow_config.hotfix_prefix = v.to_string(),
+                        "gitflow.prefix.versiontag" => gitflow_config.version_tag_prefix = v.to_string(),
+                        "user.name" => user_name = v.to_string(),
+                        "user.email" => user_email = v.to_string(),
+                        "commit.gpgsign" => {
+                            signing_enabled =
+                                matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
+                        }
+                        "gpg.format" if !v.is_empty() => {
+                            signing_format = v.to_string();
                         }
                         _ => {}
                     }
                 }
             }
         }
-        let lfs_installed = self.run_git(&["lfs", "version"]).is_ok();
+        let lfs_installed = is_git_lfs_installed(&self.git_binary);
 
         Ok(RepoSummary {
             path: self.repo_path.clone(),
@@ -239,6 +355,7 @@ impl GitEngine {
             ahead,
             behind,
             gitflow_initialized,
+            gitflow_config,
             lfs_installed,
             user_name,
             user_email,
@@ -256,17 +373,7 @@ impl GitEngine {
     }
 
     pub fn detect_repo_state(&self) -> RepoState {
-        let git_dir = self
-            .run_git(&["rev-parse", "--git-dir"])
-            .map(|s| {
-                let p = PathBuf::from(s.trim_end_matches(['\r', '\n']));
-                if p.is_absolute() {
-                    p
-                } else {
-                    self.repo_path.join(p)
-                }
-            })
-            .unwrap_or_else(|_| self.repo_path.join(".git"));
+        let git_dir = &self.git_dir;
 
         if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
             RepoState::Rebasing
@@ -387,25 +494,19 @@ impl GitEngine {
     }
 
     pub fn add_remote(&self, name: &str, url: &str) -> Result<()> {
-        let embedded_credentials = url.split_once("://").is_some_and(|(scheme, rest)| {
-            let host = rest.split('/').next().unwrap_or_default();
-            host.split_once('@').is_some_and(|(user, _)| {
-                user.contains(':')
-                    || scheme.eq_ignore_ascii_case("https")
-                    || scheme.eq_ignore_ascii_case("http")
-            })
-        });
-        if [name, url]
-            .iter()
-            .any(|v| v.is_empty() || v.starts_with('-') || v.chars().any(char::is_control))
-            || name == "."
-            || embedded_credentials
-        {
-            return Err(HedgehogError::InvalidOperation(
-                "Enter a remote name and a URL without embedded credentials".into(),
-            ));
-        }
+        validate_remote_inputs(name, url)?;
         self.run_git(&["remote", "add", "--", name, url])?;
+        Ok(())
+    }
+
+    pub fn set_remote_url(&self, name: &str, url: &str) -> Result<()> {
+        validate_remote_inputs(name, url)?;
+        if !self.list_remotes()?.iter().any(|r| r.name == name) {
+            return Err(HedgehogError::InvalidOperation(format!(
+                "Remote '{name}' does not exist"
+            )));
+        }
+        self.run_git(&["remote", "set-url", "--", name, url])?;
         Ok(())
     }
 
@@ -427,14 +528,36 @@ impl GitEngine {
         skip: usize,
         search_query: Option<&str>,
     ) -> Result<Vec<CommitNode>> {
-        let all_refs = self.list_refs().unwrap_or_default();
-        let mut refs_by_oid: HashMap<String, Vec<GitRef>> = HashMap::new();
+        self.load_commit_graph_with_refs(limit, skip, search_query, None)
+    }
+
+    /// Variant of [`Self::load_commit_graph`] that reuses an already-loaded ref list
+    /// instead of spawning a redundant `git for-each-ref`, and skips bulk `%G?` GPG
+    /// verification (which would otherwise spawn `gpg --verify` up to `limit` times).
+    pub fn load_commit_graph_with_refs(
+        &self,
+        limit: usize,
+        skip: usize,
+        search_query: Option<&str>,
+        preloaded_refs: Option<&[GitRef]>,
+    ) -> Result<Vec<CommitNode>> {
+        let owned_refs;
+        let all_refs: &[GitRef] = match preloaded_refs {
+            Some(r) => r,
+            None => {
+                owned_refs = self.list_refs().unwrap_or_default();
+                &owned_refs
+            }
+        };
+        let mut refs_by_oid: HashMap<&str, Vec<GitRef>> = HashMap::new();
         for r in all_refs {
-            refs_by_oid.entry(r.oid.clone()).or_default().push(r);
+            refs_by_oid.entry(r.oid.as_str()).or_default().push(r.clone());
         }
 
-        // Format fields separated by Unit Separator (\x1f) and records by Record Separator (\x1e)
-        let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s%x1f%b%x1f%G?%x1e";
+        // Format fields separated by Unit Separator (\x1f) and records by Record Separator (\x1e).
+        // Deliberately omit `%G?` and pass `--no-show-signature` to prevent N synchronous
+        // GPG/SSH signature verifications on every history load; inspect single commits lazily.
+        let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s%x1f%b%x1e";
         let limit_str = limit.to_string();
         let skip_str = skip.to_string();
 
@@ -442,6 +565,7 @@ impl GitEngine {
             "log",
             "--all",
             "--topo-order",
+            "--no-show-signature",
             "-n",
             &limit_str,
             "--skip",
@@ -486,7 +610,7 @@ impl GitEngine {
                 continue;
             }
             let fields: Vec<&str> = trimmed.split('\x1f').collect();
-            if fields.len() < 9 {
+            if fields.len() < 8 {
                 continue;
             }
             let oid = fields[0].trim().to_string();
@@ -497,10 +621,8 @@ impl GitEngine {
             let timestamp = fields[5].trim().parse::<i64>().unwrap_or(0);
             let subject = fields[6].to_string();
             let body = fields[7].trim().to_string();
-            let sig_status = fields[8].trim();
-            let is_signed = matches!(sig_status, "G" | "U" | "X" | "Y" | "R");
 
-            let refs = refs_by_oid.remove(&oid).unwrap_or_default();
+            let refs = refs_by_oid.remove(oid.as_str()).unwrap_or_default();
 
             commits.push(CommitNode {
                 oid,
@@ -512,7 +634,7 @@ impl GitEngine {
                 subject,
                 body,
                 refs,
-                is_signed,
+                is_signed: false,
                 lane: 0,
                 color_idx: 0,
                 incoming_edges: Vec::new(),
@@ -523,6 +645,16 @@ impl GitEngine {
 
         compute_commit_graph_layout(&mut commits);
         Ok(commits)
+    }
+
+    /// Lazily verifies whether a single commit has a valid cryptographic signature.
+    pub fn check_commit_signed(&self, oid: &str) -> bool {
+        if validate_non_flag(oid, "commit OID").is_err() {
+            return false;
+        }
+        self.run_git(&["log", "-n", "1", "--format=%G?", oid, "--"])
+            .map(|s| matches!(s.trim(), "G" | "U" | "X" | "Y" | "R"))
+            .unwrap_or(false)
     }
 
     /// File paths from status must never be reconstructed from lossy UTF-8
@@ -700,8 +832,7 @@ impl GitEngine {
     }
 
     fn recovery_root(&self) -> Result<PathBuf> {
-        let git_dir = self.run_git(&["rev-parse", "--absolute-git-dir"])?;
-        let root = PathBuf::from(git_dir.trim_end_matches(['\n', '\r'])).join("hedgehog-trash");
+        let root = self.git_dir.join("hedgehog-trash");
         if !root.try_exists()? {
             std::fs::create_dir(&root)?;
         }
@@ -711,6 +842,27 @@ impl GitEngine {
             ));
         }
         Ok(root)
+    }
+
+    /// Generates an exact binary-safe unified diff of an unstaged tracked file
+    /// with canonical `a/`/`b/` prefixes so Undo (`DiscardPatch`) works regardless of user diff config.
+    pub fn discard_patch(&self, path: &str) -> Result<String> {
+        let bytes = self.file_command(&[
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--",
+            path,
+        ])?;
+        String::from_utf8(bytes).map_err(|_| {
+            HedgehogError::InvalidOperation("Cannot capture undo patch for non-UTF-8 diff".into())
+        })
     }
 
     // Hash the exact working bytes without writing them to the Git object store.
@@ -777,13 +929,43 @@ impl GitEngine {
         let parent = to
             .parent()
             .ok_or_else(|| HedgehogError::InvalidOperation("Missing directory".into()))?;
-        if !parent.canonicalize()?.starts_with(dest_root.canonicalize()?) {
+        let canon_dest = dest_root.canonicalize()?;
+        let canon_parent = parent.canonicalize()?;
+        let Ok(canon_rel) = canon_parent.strip_prefix(&canon_dest) else {
             return Err(HedgehogError::InvalidOperation(
                 "Invalid recovery destination".into(),
             ));
+        };
+        for comp in canon_rel.components() {
+            if let std::path::Component::Normal(name) = comp
+                && is_git_dir_component(name)
+            {
+                return Err(HedgehogError::InvalidOperation(
+                    "Invalid recovery destination".into(),
+                ));
+            }
         }
-        // hard_link refuses an existing destination, including a dangling symlink.
-        std::fs::hard_link(&from, &to)?;
+        // Prefer atomic hard_link (refuses existing destinations including dangling symlinks);
+        // fall back to exclusive-create copy on filesystems/mounts that forbid hard links (FAT32/SMB/EXDEV).
+        match std::fs::hard_link(&from, &to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            Err(_) => {
+                let mut src = std::fs::File::open(&from)?;
+                let mut dst = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&to)?;
+                if let Err(copy_err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+                    drop(dst);
+                    let _ = std::fs::remove_file(&to);
+                    return Err(copy_err.into());
+                }
+                if let Ok(meta) = std::fs::metadata(&from) {
+                    let _ = dst.set_permissions(meta.permissions());
+                }
+            }
+        }
         if let Err(e) = std::fs::remove_file(&from) {
             // Windows rejects remove_file on read-only files; temporarily clear readonly to finish move.
             #[cfg(target_os = "windows")]
@@ -805,6 +987,14 @@ impl GitEngine {
                         return Ok(());
                     }
                 }
+            }
+            #[cfg(target_os = "windows")]
+            #[allow(clippy::permissions_set_readonly_false)]
+            if let Ok(mut to_perms) = std::fs::metadata(&to).map(|m| m.permissions())
+                && to_perms.readonly()
+            {
+                to_perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&to, to_perms);
             }
             let _ = std::fs::remove_file(&to);
             return Err(e.into());
@@ -936,6 +1126,7 @@ impl GitEngine {
     }
 
     /// Loads diff files for a specific commit (lazy-loaded only when selected).
+    /// Includes `-m --first-parent` so merge commits show their real changes against the mainline parent.
     pub fn commit_diff(&self, oid: &str) -> Result<Vec<FileDiff>> {
         validate_non_flag(oid, "commit OID")?;
         let raw = self.preview_command(&[
@@ -946,6 +1137,8 @@ impl GitEngine {
             "-c",
             "diff.mnemonicPrefix=false",
             "show",
+            "-m",
+            "--first-parent",
             "--format=",
             "--no-ext-diff",
             "--no-textconv",
@@ -954,6 +1147,29 @@ impl GitEngine {
             "-U3",
             oid,
             "--",
+        ])?;
+        Ok(parse_unified_diff(&String::from_utf8_lossy(&raw)))
+    }
+
+    /// Loads diff files for a specific stash entry (for sidebar Stash preview).
+    pub fn stash_diff(&self, index: usize) -> Result<Vec<FileDiff>> {
+        let r = format!("stash@{{{index}}}");
+        let raw = self.preview_command(&[
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "stash",
+            "show",
+            "-p",
+            "--include-untracked",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-U3",
+            &r,
         ])?;
         Ok(parse_unified_diff(&String::from_utf8_lossy(&raw)))
     }
@@ -1000,6 +1216,8 @@ impl GitEngine {
         }
         if sign {
             args.push("-S");
+        } else {
+            args.push("--no-gpg-sign");
         }
         self.run_git(&args)
     }
@@ -1078,7 +1296,7 @@ impl GitEngine {
     }
 
     pub fn merge_continue(&self) -> Result<String> {
-        self.run_git(&["merge", "--continue", "--no-edit"])
+        self.run_git_noninteractive_editor(&["merge", "--continue"])
     }
 
     pub fn cherry_pick(&self, oid: &str) -> Result<String> {
@@ -1092,7 +1310,7 @@ impl GitEngine {
     }
 
     pub fn cherry_pick_continue(&self) -> Result<String> {
-        self.run_git(&["cherry-pick", "--continue"])
+        self.run_git_noninteractive_editor(&["cherry-pick", "--continue"])
     }
 
     pub fn revert_commit(&self, oid: &str) -> Result<String> {
@@ -1106,7 +1324,7 @@ impl GitEngine {
     }
 
     pub fn revert_continue(&self) -> Result<String> {
-        self.run_git(&["revert", "--continue"])
+        self.run_git_noninteractive_editor(&["revert", "--continue"])
     }
 
     pub fn reset(&self, oid: &str, mode: ResetMode) -> Result<()> {
@@ -1120,16 +1338,39 @@ impl GitEngine {
     }
 
     pub fn pull(&self, mode: PullMode) -> Result<String> {
+        let tracking_remote = self
+            .run_git(&["symbolic-ref", "--short", "HEAD"])
+            .ok()
+            .and_then(|br| {
+                let br = br.trim();
+                self.run_git(&["config", "--get", &format!("branch.{br}.remote")])
+                    .ok()
+            })
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "origin".to_string());
+        let use_github_auth = self.remote_uses_github_https(&tracking_remote, false);
         match mode {
-            PullMode::Merge => self.run_git_network(&["pull"]),
-            PullMode::Rebase => self.run_git_network(&["pull", "--rebase"]),
-            PullMode::FastForwardOnly => self.run_git_network(&["pull", "--ff-only"]),
+            PullMode::Merge => self.run_git_network_for(&["pull"], use_github_auth),
+            PullMode::Rebase => self.run_git_network_for(&["pull", "--rebase"], use_github_auth),
+            PullMode::FastForwardOnly => self.run_git_network_for(&["pull", "--ff-only"], use_github_auth),
         }
     }
 
     /// Publish only the explicitly chosen branch. A new tracking relationship
     /// is opt-in and must not replace one configured while the dialog was open.
     pub fn push_branch(&self, remote: &str, source: &str, target: &str, track: bool) -> Result<String> {
+        self.push_branch_with_options(remote, source, target, track, false)
+    }
+
+    pub fn push_branch_with_options(
+        &self,
+        remote: &str,
+        source: &str,
+        target: &str,
+        track: bool,
+        force_with_lease: bool,
+    ) -> Result<String> {
         let head = self.run_git(&["symbolic-ref", "HEAD"])?;
         if head.trim() != format!("refs/heads/{source}")
             || remote.starts_with('-')
@@ -1143,6 +1384,9 @@ impl GitEngine {
         self.run_git(&["check-ref-format", &destination])?;
         let spec = format!("refs/heads/{source}:{destination}");
         let mut args = vec!["push"];
+        if force_with_lease {
+            args.push("--force-with-lease");
+        }
         if track {
             if self
                 .run_git(&["config", "--get", &format!("branch.{source}.merge")])
@@ -1155,7 +1399,8 @@ impl GitEngine {
             args.push("--set-upstream");
         }
         args.extend(["--", remote, &spec]);
-        self.run_git_network(&args)
+        let use_github_auth = self.remote_uses_github_https(remote, true);
+        self.run_git_network_for(&args, use_github_auth)
     }
 
     pub fn push(
@@ -1168,7 +1413,7 @@ impl GitEngine {
         validate_non_flag(remote, "remote name")?;
         if let Some(b) = branch {
             validate_non_flag(b, "branch name")?;
-            if b.starts_with(':') {
+            if b.trim().trim_start_matches('+').starts_with(':') {
                 return Err(HedgehogError::InvalidOperation(
                     "Deletion refspecs are not permitted here".into(),
                 ));
@@ -1186,7 +1431,8 @@ impl GitEngine {
         if let Some(b) = branch {
             args.push(b);
         }
-        self.run_git_network(&args)
+        let use_github_auth = self.remote_uses_github_https(remote, true);
+        self.run_git_network_for(&args, use_github_auth)
     }
 
     // --- Stashes ---
@@ -1293,7 +1539,8 @@ impl GitEngine {
     }
 
     pub fn submodule_update_init(&self) -> Result<String> {
-        self.run_git_network(&["submodule", "update", "--init", "--recursive"])
+        let use_auth = self.has_github_https_remote() || self.has_github_https_submodule();
+        self.run_git_network_for(&["submodule", "update", "--init", "--recursive"], use_auth)
     }
 
     pub fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>> {
@@ -1378,7 +1625,8 @@ impl GitEngine {
     }
 
     pub fn lfs_pull(&self) -> Result<String> {
-        self.run_git_network(&["lfs", "pull"])
+        let use_auth = self.has_github_https_remote() || self.has_github_https_lfs();
+        self.run_git_network_for(&["lfs", "pull"], use_auth)
     }
 
     pub fn lfs_track(&self, pattern: &str) -> Result<String> {
@@ -1488,6 +1736,10 @@ impl GitEngine {
 
     pub fn write_working_file(&self, rel_path: &str, content: &str) -> Result<()> {
         let target = self.working_file_path(rel_path)?;
+        let target_perms = target.metadata()?.permissions();
+        if target_perms.readonly() {
+            return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
+        }
         // Validate existing target is readable UTF-8 and non-binary before atomic replacement.
         let bytes = read_preview(std::fs::File::open(&target)?)?;
         let existing = String::from_utf8(bytes)
@@ -1506,14 +1758,20 @@ impl GitEngine {
                 .open(&tmp)?;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
-            if let Ok(meta) = std::fs::metadata(&target) {
-                let _ = std::fs::set_permissions(&tmp, meta.permissions());
-            }
+            let _ = std::fs::set_permissions(&tmp, target_perms);
             drop(file);
             std::fs::rename(&tmp, &target)?;
             Ok(())
         })();
         if let Err(e) = write_res {
+            #[cfg(target_os = "windows")]
+            #[allow(clippy::permissions_set_readonly_false)]
+            if let Ok(mut perms) = std::fs::metadata(&tmp).map(|m| m.permissions())
+                && perms.readonly()
+            {
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&tmp, perms);
+            }
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
@@ -1563,10 +1821,26 @@ impl GitEngine {
     }
 
     pub fn configure_signing(&self, enable: bool, format: &str, key: Option<&str>) -> Result<()> {
-        self.run_git(&["config", "commit.gpgsign", if enable { "true" } else { "false" }])?;
-        self.run_git(&["config", "gpg.format", format])?;
-        if let Some(k) = key.filter(|s| !s.trim().is_empty()) {
-            self.run_git(&["config", "user.signingkey", k])?;
+        let fmt = format.trim().to_ascii_lowercase();
+        if !matches!(fmt.as_str(), "openpgp" | "ssh" | "x509") {
+            return Err(HedgehogError::InvalidOperation(
+                "Signing format must be openpgp, ssh, or x509".into(),
+            ));
+        }
+        if let Some(k) = key.filter(|s| !s.trim().is_empty())
+            && k.chars().any(char::is_control)
+        {
+            return Err(HedgehogError::InvalidOperation("Invalid signing key".into()));
+        }
+        self.run_git(&[
+            "config",
+            "--local",
+            "commit.gpgsign",
+            if enable { "true" } else { "false" },
+        ])?;
+        self.run_git(&["config", "--local", "gpg.format", &fmt])?;
+        if let Some(k) = key.map(str::trim).filter(|s| !s.is_empty()) {
+            self.run_git(&["config", "--local", "user.signingkey", k])?;
         }
         Ok(())
     }
@@ -1599,17 +1873,68 @@ fn is_git_dir_component(name: &std::ffi::OsStr) -> bool {
     trimmed.eq_ignore_ascii_case(".git")
 }
 
+fn validate_remote_inputs(name: &str, url: &str) -> Result<()> {
+    let embedded_credentials = url.split_once("://").is_some_and(|(scheme, rest)| {
+        let host = rest.split('/').next().unwrap_or_default();
+        host.split_once('@').is_some_and(|(user, _)| {
+            user.contains(':') || scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+        })
+    });
+    if [name, url]
+        .iter()
+        .any(|v| v.is_empty() || v.starts_with('-') || v.chars().any(char::is_control))
+        || name == "."
+        || embedded_credentials
+    {
+        return Err(HedgehogError::InvalidOperation(
+            "Enter a remote name and a URL without embedded credentials".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_non_flag(value: &str, label: &str) -> Result<()> {
+    if value.contains(['\0', '\r', '\n']) {
+        return Err(HedgehogError::InvalidOperation(format!("Invalid {label}")));
+    }
     let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains(['\0', '\r', '\n']) {
+    if trimmed.is_empty() || trimmed.starts_with('-') {
         return Err(HedgehogError::InvalidOperation(format!("Invalid {label}")));
     }
     Ok(())
 }
 
 fn is_github_https_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("https://github.com/") || lower.starts_with("https://github.com:443/")
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = if let Some((userinfo, hp)) = authority.rsplit_once('@') {
+        if userinfo.is_empty() || userinfo.contains(':') {
+            return false;
+        }
+        hp
+    } else {
+        authority
+    };
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    host.eq_ignore_ascii_case("github.com") && matches!(port, None | Some("443"))
+}
+
+fn is_git_lfs_installed(git_binary: &Path) -> bool {
+    *LFS_INSTALLED.get_or_init(|| {
+        let mut cmd = base_command(git_binary);
+        cmd.args(["lfs", "version"]);
+        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+    })
 }
 
 fn ensure_safe_destination_parent(root: &Path, rel_path: &str) -> Result<()> {
@@ -1690,8 +2015,11 @@ pub(crate) fn checked_working_file_path(root: &Path, rel_path: &str) -> Result<P
 
 fn base_command(git_binary: &Path) -> Command {
     let mut cmd = Command::new(git_binary);
-    // Ensure machine-readable Git output across all OS locales (e.g. ko_KR.UTF-8)
-    cmd.env("LC_ALL", "C");
+    // Keep Git's messages in English across all OS locales without forcing `LC_CTYPE=C`
+    // (which would break UTF-8 hooks, GPG/pinentry, and Unicode `--regexp-ignore-case` search).
+    cmd.env_remove("LC_ALL")
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C");
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd

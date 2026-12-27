@@ -35,6 +35,8 @@ pub struct RepoSummary {
     pub ahead: usize,
     pub behind: usize,
     pub gitflow_initialized: bool,
+    #[serde(default)]
+    pub gitflow_config: GitFlowConfig,
     pub lfs_installed: bool,
     pub user_name: String,
     pub user_email: String,

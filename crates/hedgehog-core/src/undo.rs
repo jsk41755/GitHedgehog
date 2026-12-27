@@ -11,6 +11,10 @@ pub enum UndoActionKind {
     Checkout {
         from_ref: String,
         to_ref: String,
+        #[serde(default)]
+        from_oid: Option<String>,
+        #[serde(default)]
+        to_oid: Option<String>,
     },
     Commit {
         prev_oid: String,
@@ -21,6 +25,8 @@ pub enum UndoActionKind {
     DeleteBranch {
         branch_name: String,
         branch_oid: String,
+        #[serde(default)]
+        force: bool,
     },
     Reset {
         prev_oid: String,
@@ -86,6 +92,47 @@ impl UndoManager {
         self.redo_stack.back().map(|e| e.label.as_str())
     }
 
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    pub fn clear_redo(&mut self) {
+        self.redo_stack.clear();
+    }
+
+    pub fn discard_top(&mut self, redo: bool) -> bool {
+        if redo {
+            self.redo_stack.pop_back().is_some()
+        } else {
+            self.undo_stack.pop_back().is_some()
+        }
+    }
+
+    pub fn peek(&self, redo: bool) -> Option<UndoEntry> {
+        if redo {
+            self.redo_stack.back().cloned()
+        } else {
+            self.undo_stack.back().cloned()
+        }
+    }
+
+    pub fn commit_replayed(&mut self, redo: bool, expected_timestamp: i64) -> Option<String> {
+        let (source, destination, verb) = if redo {
+            (&mut self.redo_stack, &mut self.undo_stack, "Redone")
+        } else {
+            (&mut self.undo_stack, &mut self.redo_stack, "Undone")
+        };
+        if source.back().is_some_and(|e| e.timestamp == expected_timestamp) {
+            let entry = source.pop_back().expect("entry checked above");
+            let report = format!("{verb}: {}", entry.label);
+            destination.push_back(entry);
+            Some(report)
+        } else {
+            None
+        }
+    }
+
     pub fn undo(&mut self, engine: &GitEngine) -> Result<String> {
         self.replay(engine, false)
     }
@@ -120,8 +167,14 @@ impl UndoManager {
 }
 
 fn current_branch(engine: &GitEngine) -> Result<Option<String>> {
-    let name = engine.run_git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
-    Ok((name.trim() != "HEAD").then(|| name.trim().to_owned()))
+    match engine.run_git(&["symbolic-ref", "--short", "HEAD"]) {
+        Ok(name) => {
+            let trimmed = name.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Err(HedgehogError::GitCommandFailed { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn verify_head(engine: &GitEngine, oid: &str, branch: &Option<String>) -> Result<()> {
@@ -151,7 +204,13 @@ fn verify_index(engine: &GitEngine, oid: &str) -> Result<()> {
     Ok(())
 }
 
-fn checkout(engine: &GitEngine, expected: &str, target: &str) -> Result<()> {
+fn checkout(
+    engine: &GitEngine,
+    expected: &str,
+    expected_oid: Option<&str>,
+    target: &str,
+    target_oid: Option<&str>,
+) -> Result<()> {
     let is_branch = |name: &str| {
         engine
             .run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")])
@@ -167,7 +226,14 @@ fn checkout(engine: &GitEngine, expected: &str, target: &str) -> Result<()> {
     };
     let matches = match current_branch(engine)? {
         Some(branch) => branch == expected,
-        None => !is_branch(expected) && resolve("HEAD")? == resolve(expected)?,
+        None => {
+            let head_oid = resolve("HEAD")?;
+            if let Some(exp_oid) = expected_oid {
+                head_oid.trim() == exp_oid.trim()
+            } else {
+                !is_branch(expected) && head_oid == resolve(expected)?
+            }
+        }
     };
     if !matches {
         return Err(HedgehogError::InvalidOperation(
@@ -178,6 +244,8 @@ fn checkout(engine: &GitEngine, expected: &str, target: &str) -> Result<()> {
     // if the recorded branch was deleted outside the app.
     if is_branch(target) {
         engine.run_git(&["switch", "--no-guess", "--", target])?;
+    } else if let Some(oid) = target_oid {
+        engine.run_git(&["switch", "--detach", "--", oid.trim()])?;
     } else {
         engine.run_git(&["switch", "--detach", "--", resolve(target)?.trim()])?;
     }
@@ -199,18 +267,23 @@ impl GitEngine {
 }
 
 impl UndoActionKind {
-    fn replay(&self, engine: &GitEngine, redo: bool) -> Result<()> {
+    pub fn replay(&self, engine: &GitEngine, redo: bool) -> Result<()> {
         if engine.detect_repo_state() != RepoState::Clean {
             return Err(HedgehogError::InvalidOperation(
                 "Finish the current Git operation first".into(),
             ));
         }
         match self {
-            Self::Checkout { from_ref, to_ref } => {
+            Self::Checkout {
+                from_ref,
+                to_ref,
+                from_oid,
+                to_oid,
+            } => {
                 if redo {
-                    checkout(engine, from_ref, to_ref)?;
+                    checkout(engine, from_ref, from_oid.as_deref(), to_ref, to_oid.as_deref())?;
                 } else {
-                    checkout(engine, to_ref, from_ref)?;
+                    checkout(engine, to_ref, to_oid.as_deref(), from_ref, from_oid.as_deref())?;
                 }
             }
             Self::Commit {
@@ -250,6 +323,7 @@ impl UndoActionKind {
             Self::DeleteBranch {
                 branch_name,
                 branch_oid,
+                force,
             } => {
                 if redo {
                     let tip = engine.run_git(&[
@@ -263,7 +337,8 @@ impl UndoActionKind {
                             "The restored branch has moved".into(),
                         ));
                     }
-                    engine.run_git(&["branch", "-d", "--", branch_name])?;
+                    let flag = if *force { "-D" } else { "-d" };
+                    engine.run_git(&["branch", flag, "--", branch_name])?;
                 } else {
                     engine.run_git(&["branch", "--", branch_name, branch_oid])?;
                 }
@@ -448,6 +523,7 @@ mod tests {
             UndoActionKind::DeleteBranch {
                 branch_name: "restored".into(),
                 branch_oid,
+                force: false,
             },
         );
         history.undo(&engine).unwrap();

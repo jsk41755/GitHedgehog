@@ -99,12 +99,16 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
                 last.no_newline = true;
             }
         } else {
-            if let Some(p) = line.strip_prefix("+++ b/") {
-                file.path = p.trim_end_matches('\t').to_string();
-            } else if let Some(p) = line.strip_prefix("--- a/")
-                && p.trim_end_matches('\t') != file.path
+            if let Some(p) = parse_file_header_path(line, "+++ ", "b/") {
+                file.path = p;
+            } else if let Some(p) = parse_file_header_path(line, "--- ", "a/")
+                && p != file.path
             {
-                file.old_path = Some(p.trim_end_matches('\t').to_string());
+                file.old_path = Some(p);
+            } else if let Some(p) = line.strip_prefix("rename from ") {
+                file.old_path = Some(unescape_git_c_quoted(p.trim_end_matches('\r')));
+            } else if let Some(p) = line.strip_prefix("rename to ") {
+                file.path = unescape_git_c_quoted(p.trim_end_matches('\r'));
             }
             file.header_lines.push(line.to_string());
         }
@@ -120,12 +124,129 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
     files
 }
 
+fn unescape_git_c_quoted(s: &str) -> String {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return s.to_string();
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            let next = inner[i + 1];
+            match next {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b'a' => {
+                    out.push(0x07);
+                    i += 2;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 2;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 2;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 2;
+                }
+                b'0'..=b'7' if i + 3 < inner.len() => {
+                    let b1 = inner[i + 1] - b'0';
+                    let b2 = inner[i + 2].wrapping_sub(b'0');
+                    let b3 = inner[i + 3].wrapping_sub(b'0');
+                    if b2 < 8 && b3 < 8 {
+                        let val = (b1 as u16) * 64 + (b2 as u16) * 8 + (b3 as u16);
+                        out.push((val & 0xff) as u8);
+                        i += 4;
+                    } else {
+                        out.push(next);
+                        i += 2;
+                    }
+                }
+                _ => {
+                    out.push(next);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(inner[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_file_header_path(line: &str, marker: &str, prefix: &str) -> Option<String> {
+    let rest = line.strip_prefix(marker)?.trim_end_matches('\r');
+    let without_tab = rest.trim_end_matches('\t');
+    let unescaped = unescape_git_c_quoted(without_tab);
+    unescaped.strip_prefix(prefix).map(str::to_owned)
+}
+
+fn split_quoted_header_token(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first().copied() != Some(b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some((&s[..=i], &s[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
 fn parse_diff_git_header(line: &str) -> (String, String) {
-    let rest = line.strip_prefix("diff --git ").unwrap_or(line);
+    let rest = line
+        .strip_prefix("diff --git ")
+        .unwrap_or(line)
+        .trim_end_matches('\r');
+    if let Some((a_tok, after_a)) = split_quoted_header_token(rest) {
+        let b_tok = after_a.trim_start();
+        let a = unescape_git_c_quoted(a_tok);
+        let b = unescape_git_c_quoted(b_tok);
+        let a_clean = a.strip_prefix("a/").unwrap_or(&a).to_string();
+        let b_clean = b.strip_prefix("b/").unwrap_or(&b).to_string();
+        return (a_clean, b_clean);
+    }
+    if let Some(pos) = rest.rfind(" \"b/") {
+        let a = rest[..pos].strip_prefix("a/").unwrap_or(&rest[..pos]);
+        let b = unescape_git_c_quoted(&rest[pos + 1..]);
+        let b_clean = b.strip_prefix("b/").unwrap_or(&b).to_string();
+        return (a.to_string(), b_clean);
+    }
     if let Some(pos) = rest.rfind(" b/") {
         let a = rest[..pos].strip_prefix("a/").unwrap_or(&rest[..pos]);
         let b = &rest[pos + 3..];
-        (a.trim_matches('"').to_string(), b.trim_matches('"').to_string())
+        (a.to_string(), b.to_string())
     } else {
         let parts: Vec<&str> = rest.split_whitespace().collect();
         let a_raw = parts.first().copied().unwrap_or("");
@@ -133,6 +254,23 @@ fn parse_diff_git_header(line: &str) -> (String, String) {
         let b_raw = parts.get(1).copied().unwrap_or(a);
         let b = b_raw.strip_prefix("b/").unwrap_or(b_raw);
         (a.to_string(), b.to_string())
+    }
+}
+
+fn swap_diff_header_prefix(
+    line: &str,
+    from_marker: &str,
+    from_prefix: &str,
+    to_marker: &str,
+    to_prefix: &str,
+) -> Option<String> {
+    let rest = line.strip_prefix(from_marker)?;
+    if let Some(quoted_rest) = rest.strip_prefix('"') {
+        let inner = quoted_rest.strip_prefix(from_prefix)?;
+        Some(format!("{to_marker}\"{to_prefix}{inner}"))
+    } else {
+        let inner = rest.strip_prefix(from_prefix)?;
+        Some(format!("{to_marker}{to_prefix}{inner}"))
     }
 }
 
@@ -254,17 +392,35 @@ pub fn build_line_patch(
         reverse && old_count > 0 && file.header_lines.iter().any(|h| h == "--- /dev/null");
     let is_partial_deleted_file =
         !reverse && new_count > 0 && file.header_lines.iter().any(|h| h == "+++ /dev/null");
+    let derived_old_header = is_partial_new_file.then(|| {
+        file.header_lines
+            .iter()
+            .find_map(|h| swap_diff_header_prefix(h, "+++ ", "b/", "--- ", "a/"))
+            .unwrap_or_else(|| format!("--- a/{}", file.path))
+    });
+    let derived_new_header = is_partial_deleted_file.then(|| {
+        file.header_lines
+            .iter()
+            .find_map(|h| swap_diff_header_prefix(h, "--- ", "a/", "+++ ", "b/"))
+            .unwrap_or_else(|| format!("+++ b/{}", file.path))
+    });
 
     for h in &file.header_lines {
         if is_partial_new_file && (h.starts_with("new file mode ") || h == "--- /dev/null") {
-            if h == "--- /dev/null" {
-                patch.push_str(&format!("--- a/{}\n", file.path));
+            if h == "--- /dev/null"
+                && let Some(ref hdr) = derived_old_header
+            {
+                patch.push_str(hdr);
+                patch.push('\n');
             }
             continue;
         }
         if is_partial_deleted_file && (h.starts_with("deleted file mode ") || h == "+++ /dev/null") {
-            if h == "+++ /dev/null" {
-                patch.push_str(&format!("+++ b/{}\n", file.path));
+            if h == "+++ /dev/null"
+                && let Some(ref hdr) = derived_new_header
+            {
+                patch.push_str(hdr);
+                patch.push('\n');
             }
             continue;
         }
@@ -288,6 +444,29 @@ pub fn build_line_patch(
     let last_old_idx = out_lines.iter().rposition(|(p, _)| *p == ' ' || *p == '-');
     let last_new_idx = out_lines.iter().rposition(|(p, _)| *p == ' ' || *p == '+');
     for (pos, (prefix, line)) in out_lines.into_iter().enumerate() {
+        // When a converted context line ends without a trailing newline on ONLY ONE side
+        // (e.g., staging a `+` line appended after a no-newline file's last line),
+        // emitting it as `' '` breaks `git apply` because context implies matching EOF newlines.
+        // Emit `-` + `+` with the marker on whichever side actually terminates at `pos`.
+        if prefix == ' ' && line.no_newline {
+            let ends_old = last_old_idx == Some(pos);
+            let ends_new = last_new_idx == Some(pos);
+            if ends_old != ends_new {
+                patch.push('-');
+                patch.push_str(&line.content);
+                patch.push('\n');
+                if ends_old {
+                    patch.push_str("\\ No newline at end of file\n");
+                }
+                patch.push('+');
+                patch.push_str(&line.content);
+                patch.push('\n');
+                if ends_new {
+                    patch.push_str("\\ No newline at end of file\n");
+                }
+                continue;
+            }
+        }
         patch.push(prefix);
         patch.push_str(&line.content);
         patch.push('\n');
@@ -334,5 +513,25 @@ index 1111111..2222222 100644
         assert!(patch.contains("+fn new1() {}"));
         assert!(!patch.contains("+fn new2() {}"));
         assert!(patch.contains(" fn old() {}"));
+    }
+
+    #[test]
+    fn parses_c_quoted_paths_and_splits_no_newline_context() {
+        let quoted = "\
+diff --git \"a/\\355\\225\\234\\352\\270\\200.txt\" \"b/\\355\\225\\234\\352\\270\\200.txt\"
+--- \"a/\\355\\225\\234\\352\\270\\200.txt\"
++++ \"b/\\355\\225\\234\\352\\270\\200.txt\"
+@@ -1 +1,2 @@
+-old
+\\ No newline at end of file
++old
++added
+";
+        let diffs = parse_unified_diff(quoted);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "한글.txt");
+        // Stage only `+added` (index 2) while `-old` had no trailing newline.
+        let patch = build_line_patch(&diffs[0], 0, &[2], false).unwrap();
+        assert!(patch.contains("-old\n\\ No newline at end of file\n+old\n+added\n"));
     }
 }

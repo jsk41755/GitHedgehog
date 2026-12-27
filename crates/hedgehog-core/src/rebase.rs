@@ -96,6 +96,9 @@ const SEQUENCE_EDITOR: &str = r#"sh -c '
 set -eu
 dir=$(dirname "$1")
 cp -R "$HEDGEHOG_PLAN/messages" "$dir/hedgehog-messages"
+if [ -f "$HEDGEHOG_PLAN/comment_char" ]; then
+    cp "$HEDGEHOG_PLAN/comment_char" "$dir/hedgehog-comment-char"
+fi
 cp "$HEDGEHOG_PLAN/todo" "$1"
 ' --"#;
 
@@ -148,6 +151,7 @@ pub fn execute_interactive_rebase(
     let messages = plan.0.join("messages");
     std::fs::create_dir(&messages)?;
     let mut todo = String::new();
+    let mut reword_contents: Vec<(String, String)> = Vec::new();
     for item in items {
         // A validated OID and a fixed keyword suffice. Commit text does not
         // belong in executable rebase instructions.
@@ -162,28 +166,73 @@ pub fn execute_interactive_rebase(
                 "--format=format:%b",
                 &item.oid,
             ])?;
-            std::fs::write(messages.join(&item.oid), format!("{subject}\n\n{body}"))?;
+            let content = if body.trim().is_empty() {
+                format!("{subject}\n")
+            } else {
+                format!("{subject}\n\n{body}")
+            };
+            std::fs::write(messages.join(&item.oid), &content)?;
+            reword_contents.push((item.oid.clone(), content));
         }
     }
+    // Keep Git's default comment stripping (so squash/conflict `#` templates are cleaned up),
+    // and pick an alternate `core.commentChar` only when a reword message starts with `#`.
+    let custom_comment_char = pick_safe_comment_char(&reword_contents);
+    if let Some(ch) = custom_comment_char {
+        std::fs::write(plan.0.join("comment_char"), ch.to_string())?;
+    }
     std::fs::write(plan.0.join("todo"), todo)?;
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(engine.git_binary());
     cmd.env("HEDGEHOG_PLAN", &plan.0)
-        .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
-        .args([
-            "-c",
-            "commit.cleanup=verbatim",
-            "-c",
-            "rebase.abbreviateCommands=false",
-            "-c",
-            "rebase.updateRefs=false",
-            "-c",
-            "rebase.rebaseMerges=false",
-            "rebase",
-            "-i",
-            "--no-autosquash",
-            onto,
-        ]);
+        .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR);
+    if let Some(ch) = custom_comment_char {
+        cmd.args(["-c", &format!("core.commentChar={ch}")]);
+    }
+    cmd.args([
+        "-c",
+        "rebase.abbreviateCommands=false",
+        "-c",
+        "rebase.updateRefs=false",
+        "-c",
+        "rebase.rebaseMerges=false",
+        "rebase",
+        "-i",
+        "--no-autosquash",
+        onto,
+    ]);
     run_rebase(engine, cmd)
+}
+
+fn pick_safe_comment_char(messages: &[(String, String)]) -> Option<char> {
+    let needs_override = messages
+        .iter()
+        .any(|(_, msg)| msg.lines().any(|line| line.starts_with('#')));
+    if !needs_override {
+        return None;
+    }
+    [';', '@', '!', '$', '%', '^', '&', '|', ':']
+        .into_iter()
+        .find(|&candidate| {
+            !messages
+                .iter()
+                .any(|(_, msg)| msg.lines().any(|line| line.starts_with(candidate)))
+        })
+}
+
+fn saved_comment_char(engine: &GitEngine) -> Option<char> {
+    let raw = std::fs::read_to_string(
+        engine
+            .git_dir()
+            .join("rebase-merge")
+            .join("hedgehog-comment-char"),
+    )
+    .ok()?;
+    let ch = raw.trim().chars().next()?;
+    if raw.trim().chars().count() == 1 && !ch.is_control() && !ch.is_whitespace() {
+        Some(ch)
+    } else {
+        None
+    }
 }
 
 fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
@@ -191,7 +240,9 @@ fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
     cmd.creation_flags(0x0800_0000);
     let output = cmd
         .current_dir(&engine.repo_path)
-        .env("LC_ALL", "C")
+        .env_remove("LC_ALL")
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", MESSAGE_EDITOR)
         .output()?;
@@ -205,13 +256,19 @@ fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
 }
 
 pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.args(["-c", "commit.cleanup=verbatim", "rebase", "--continue"]);
+    let mut cmd = Command::new(engine.git_binary());
+    if let Some(ch) = saved_comment_char(engine) {
+        cmd.args(["-c", &format!("core.commentChar={ch}")]);
+    }
+    cmd.args(["rebase", "--continue"]);
     run_rebase(engine, cmd)
 }
 
 pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(engine.git_binary());
+    if let Some(ch) = saved_comment_char(engine) {
+        cmd.args(["-c", &format!("core.commentChar={ch}")]);
+    }
     cmd.args(["rebase", "--skip"]);
     run_rebase(engine, cmd)
 }
@@ -294,6 +351,24 @@ mod tests {
             .run_git(&["merge", "--no-ff", "--no-edit", "side"])
             .unwrap();
         assert!(plan_interactive_rebase(&engine, "HEAD~2").is_err());
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn squash_strips_git_comments_and_hash_reword_preserves_subject() {
+        let engine = repo();
+        let mut items = plan_interactive_rebase(&engine, "HEAD~3").unwrap();
+        items[0].action = RebaseAction::Reword;
+        items[0].new_message = Some("#42 keep hash subject".into());
+        items[1].action = RebaseAction::Squash;
+        execute_interactive_rebase(&engine, "HEAD~3", &items).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+        let msg = engine.run_git(&["log", "-1", "--format=%B", "HEAD~1"]).unwrap();
+        assert!(msg.starts_with("#42 keep hash subject"), "got: {msg:?}");
+        assert!(
+            !msg.contains("This is a combination") && !msg.contains("Please enter the commit message"),
+            "Git template comments leaked into squashed commit: {msg:?}"
+        );
         std::fs::remove_dir_all(engine.repo_path).unwrap();
     }
 }

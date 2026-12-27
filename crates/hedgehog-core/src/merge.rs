@@ -18,19 +18,39 @@ pub fn parse_conflict_file(path: &str, content: &str) -> ConflictFile {
     }
 }
 
-fn marker_label<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
-    let suffix = line.strip_prefix(marker)?;
+fn opening_marker_label(line: &str) -> Option<(usize, &str)> {
+    let len = line.bytes().take_while(|&b| b == b'<').count();
+    if len < 7 {
+        return None;
+    }
+    let suffix = &line[len..];
+    (suffix.is_empty() || suffix.starts_with([' ', '\t'])).then(|| (len, suffix.trim()))
+}
+
+fn marker_label_exact(line: &str, ch: u8, len: usize) -> Option<&str> {
+    let actual = line.bytes().take_while(|&b| b == ch).count();
+    if actual != len {
+        return None;
+    }
+    let suffix = &line[len..];
     (suffix.is_empty() || suffix.starts_with([' ', '\t'])).then(|| suffix.trim())
 }
 
-fn is_outer_marker(line: &str) -> bool {
-    ["<<<<<<<", "|||||||", ">>>>>>>"]
-        .iter()
-        .any(|marker| marker_label(line, marker).is_some())
+fn is_any_outer_marker(line: &str) -> bool {
+    for ch in *b"<|>" {
+        let len = line.bytes().take_while(|&b| b == ch).count();
+        if len >= 7 {
+            let suffix = &line[len..];
+            if suffix.is_empty() || suffix.starts_with([' ', '\t']) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-fn is_inner_marker(line: &str) -> bool {
-    line == "=======" || is_outer_marker(line)
+fn is_any_inner_marker(line: &str, len: usize) -> bool {
+    (line.len() == len && line.bytes().all(|b| b == b'=')) || is_any_outer_marker(line)
 }
 
 fn parse_segments(content: &str) -> Option<Vec<ConflictSegment>> {
@@ -40,7 +60,7 @@ fn parse_segments(content: &str) -> Option<Vec<ConflictSegment>> {
     let mut conflict_id = 0usize;
 
     while let Some(line) = lines.next() {
-        if let Some(curr_label) = marker_label(line, "<<<<<<<") {
+        if let Some((marker_len, curr_label)) = opening_marker_label(line) {
             if !clean_buf.is_empty() {
                 segments.push(ConflictSegment::Clean(std::mem::take(&mut clean_buf)));
             }
@@ -50,13 +70,14 @@ fn parse_segments(content: &str) -> Option<Vec<ConflictSegment>> {
             let mut incoming = false;
             let incoming_label = loop {
                 let cline = lines.next()?;
-                if !incoming && base_lines.is_none() && marker_label(cline, "|||||||").is_some() {
+                if !incoming && base_lines.is_none() && marker_label_exact(cline, b'|', marker_len).is_some()
+                {
                     base_lines = Some(Vec::new());
-                } else if !incoming && cline == "=======" {
+                } else if !incoming && cline.len() == marker_len && cline.bytes().all(|b| b == b'=') {
                     incoming = true;
-                } else if incoming && let Some(label) = marker_label(cline, ">>>>>>>") {
+                } else if incoming && let Some(label) = marker_label_exact(cline, b'>', marker_len) {
                     break label.to_string();
-                } else if is_inner_marker(cline) {
+                } else if is_any_inner_marker(cline, marker_len) {
                     return None;
                 } else if incoming {
                     incoming_lines.push(cline.to_string());
@@ -78,7 +99,7 @@ fn parse_segments(content: &str) -> Option<Vec<ConflictSegment>> {
                 custom_text: None,
             }));
             conflict_id += 1;
-        } else if is_outer_marker(line) {
+        } else if is_any_outer_marker(line) {
             return None;
         } else {
             clean_buf.push(line.to_string());
@@ -147,6 +168,46 @@ impl ConflictFile {
 
     /// Use the source ranges for output, keeping the UI's displayed lines free of CR/LF.
     pub fn render_output(&self) -> String {
+        if self.original.is_empty() && !self.segments.is_empty() {
+            let mut fallback = String::new();
+            for seg in &self.segments {
+                match seg {
+                    ConflictSegment::Clean(lines) => {
+                        for l in lines {
+                            fallback.push_str(l);
+                            fallback.push('\n');
+                        }
+                    }
+                    ConflictSegment::Conflict(h) => {
+                        let chosen: Vec<&str> = match h.choice {
+                            ConflictChoice::Current => h.current_lines.iter().map(String::as_str).collect(),
+                            ConflictChoice::Incoming => h.incoming_lines.iter().map(String::as_str).collect(),
+                            ConflictChoice::BothCurrentFirst => h
+                                .current_lines
+                                .iter()
+                                .chain(h.incoming_lines.iter())
+                                .map(String::as_str)
+                                .collect(),
+                            ConflictChoice::BothIncomingFirst => h
+                                .incoming_lines
+                                .iter()
+                                .chain(h.current_lines.iter())
+                                .map(String::as_str)
+                                .collect(),
+                            ConflictChoice::Custom => {
+                                h.custom_text.as_deref().unwrap_or_default().lines().collect()
+                            }
+                            ConflictChoice::Unresolved => Vec::new(),
+                        };
+                        for l in chosen {
+                            fallback.push_str(l);
+                            fallback.push('\n');
+                        }
+                    }
+                }
+            }
+            return fallback;
+        }
         let mut out = String::with_capacity(self.original.len());
         let mut source = self.original.as_ref();
         for seg in &self.segments {
@@ -245,6 +306,17 @@ mod tests {
         cf.set_choice(0, ConflictChoice::BothCurrentFirst, None);
         assert_eq!(cf.unresolved_count(), 0);
         assert_eq!(cf.render_output(), "line1\nours\ntheirs\nline2\n");
+    }
+
+    #[test]
+    fn supports_custom_conflict_marker_lengths() {
+        let sample =
+            "top\n<<<<<<<<< HEAD\nours\n||||||||| base\nbase\n=========\ntheirs\n>>>>>>>>> feat\nend\n";
+        let mut cf = parse_conflict_file("doc.md", sample);
+        assert_eq!(cf.total_conflicts(), 1);
+        cf.set_choice(0, ConflictChoice::Custom, Some("merged line".into()));
+        assert_eq!(cf.unresolved_count(), 0);
+        assert_eq!(cf.render_output(), "top\nmerged line\nend\n");
     }
 
     #[test]

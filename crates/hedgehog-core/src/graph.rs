@@ -14,9 +14,14 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
 
     // A filtered or paged history can omit parents. Never leave a lane waiting
     // for a row we won't render. Keep original parents for commit details.
-    let visible: HashSet<_> = commits.iter().map(|commit| commit.oid.clone()).collect();
+    let mut visible: HashSet<_> = commits.iter().map(|commit| commit.oid.clone()).collect();
     for commit in commits {
-        let mut parents = commit.parents.iter().filter(|oid| visible.contains(*oid));
+        visible.remove(&commit.oid);
+        let mut seen_parents = HashSet::new();
+        let mut parents = commit
+            .parents
+            .iter()
+            .filter(|oid| visible.contains(*oid) && seen_parents.insert(*oid));
         // 1. Find all lanes currently pointing to this commit's OID
         let matching_lanes: Vec<usize> = active_lanes
             .iter()
@@ -134,12 +139,14 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
                             .map(|(_, c)| (i, *c))
                     })
                 {
-                    outgoing_edges.push(GraphEdge {
-                        from_lane: commit_lane,
-                        to_lane: existing_lane,
-                        color_idx: existing_color,
-                        kind: EdgeKind::BranchOut,
-                    });
+                    if existing_lane != commit_lane {
+                        outgoing_edges.push(GraphEdge {
+                            from_lane: commit_lane,
+                            to_lane: existing_lane,
+                            color_idx: existing_color,
+                            kind: EdgeKind::BranchOut,
+                        });
+                    }
                 } else {
                     let color = next_color % LANE_COLOR_COUNT;
                     next_color = next_color.wrapping_add(1);
@@ -283,5 +290,17 @@ mod tests {
             "stray vertical stub emitted on converging duplicate lane: {:?}",
             base.incoming_edges
         );
+    }
+
+    #[test]
+    fn duplicate_and_already_visited_parents_do_not_leak_lanes() {
+        let mut commits = vec![
+            stub_commit("top", &["base", "base"]),
+            stub_commit("base", &["top"]),
+        ];
+        compute_commit_graph_layout(&mut commits);
+        assert_eq!(commits[0].outgoing_edges.len(), 1);
+        assert!(commits[1].outgoing_edges.is_empty());
+        assert_eq!(commits[1].max_lanes, 1);
     }
 }
