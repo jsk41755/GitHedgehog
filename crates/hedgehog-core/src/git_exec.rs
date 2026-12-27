@@ -70,25 +70,20 @@ impl GitEngine {
     }
 
     /// Clones a public or private Git repository (supports GitHub OAuth token injection
-    /// via ephemeral GIT_ASKPASS without ever storing secrets in `.git/config`).
+    /// via a GitHub HTTPS credential helper without ever storing secrets in `.git/config`).
     pub fn clone_repo<P: AsRef<Path>>(url: &str, dest: P, github_token: Option<&str>) -> Result<Self> {
         let git_binary = detect_git_binary()?;
         if let Some(parent) = dest.as_ref().parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let askpass = if let Some(tok) = github_token {
-            Some(EphemeralAskpass::create("x-access-token", tok)?)
-        } else {
-            None
-        };
-
         let mut cmd = base_command(&git_binary);
-        cmd.args(["clone", "--progress", url]).arg(dest.as_ref());
-        if let Some(ref ap) = askpass {
-            ap.apply(&mut cmd);
+        if let Some(token) = github_token {
+            crate::credentials::configure_github(&mut cmd, "x-access-token", token);
         }
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .args(["clone", "--progress", "--", url])
+            .arg(dest.as_ref());
         exec_checked(cmd, "git clone")?;
-        drop(askpass);
         Self::open(dest)
     }
 
@@ -102,28 +97,15 @@ impl GitEngine {
     }
 
     fn run_git_with_auth(&self, args: &[&str], use_auth: bool) -> Result<String> {
-        let askpass = if use_auth {
-            if let Some(ref token) = self.auth_token {
-                let user = self.auth_username.as_deref().unwrap_or("x-access-token");
-                Some(EphemeralAskpass::create(user, token)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         let mut cmd = base_command(&self.git_binary);
+        if use_auth && let Some(token) = &self.auth_token {
+            let user = self.auth_username.as_deref().unwrap_or("x-access-token");
+            crate::credentials::configure_github(&mut cmd, user, token);
+        }
         cmd.current_dir(&self.repo_path)
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(args);
-        if let Some(ref ap) = askpass {
-            ap.apply(&mut cmd);
-        }
-        let label = format!("git {}", args.join(" "));
-        let out = exec_checked(cmd, &label);
-        drop(askpass);
-        out
+        exec_checked(cmd, &format!("git {}", args.join(" ")))
     }
 
     pub fn run_git_with_stdin(&self, args: &[&str], stdin_data: &str) -> Result<String> {
@@ -1108,60 +1090,6 @@ impl GitEngine {
             self.run_git(&["config", "user.signingkey", k])?;
         }
         Ok(())
-    }
-}
-
-/// Ephemeral cross-platform `GIT_ASKPASS` script deleted immediately on Drop.
-struct EphemeralAskpass {
-    script_path: PathBuf,
-    username: String,
-    token: String,
-}
-
-impl EphemeralAskpass {
-    fn create(username: &str, token: &str) -> Result<Self> {
-        let dir = std::env::temp_dir();
-        let id = uuid::Uuid::new_v4();
-        #[cfg(target_os = "windows")]
-        let (script_path, body) = (
-            dir.join(format!("hedgehog_askpass_{id}.cmd")),
-            "@echo off\r\necho %~1 | findstr /I \"Username\" >nul\r\nif %errorlevel%==0 (\r\n  echo %HEDGEHOG_GIT_USER%\r\n) else (\r\n  echo %HEDGEHOG_GIT_PASS%\r\n)\r\n",
-        );
-
-        #[cfg(not(target_os = "windows"))]
-        let (script_path, body) = (
-            dir.join(format!("hedgehog_askpass_{id}.sh")),
-            "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' \"$HEDGEHOG_GIT_USER\" ;;\n  *) printf '%s\\n' \"$HEDGEHOG_GIT_PASS\" ;;\nesac\n",
-        );
-
-        std::fs::write(&script_path, body)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&script_path)?.permissions();
-            perms.set_mode(0o700);
-            std::fs::set_permissions(&script_path, perms)?;
-        }
-
-        Ok(Self {
-            script_path,
-            username: username.to_string(),
-            token: token.to_string(),
-        })
-    }
-
-    fn apply(&self, cmd: &mut Command) {
-        cmd.env("GIT_ASKPASS", &self.script_path)
-            .env("HEDGEHOG_GIT_USER", &self.username)
-            .env("HEDGEHOG_GIT_PASS", &self.token)
-            .env("GCM_INTERACTIVE", "never");
-    }
-}
-
-impl Drop for EphemeralAskpass {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.script_path);
     }
 }
 

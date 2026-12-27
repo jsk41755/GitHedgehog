@@ -1,3 +1,4 @@
+mod credentials;
 pub mod diff;
 pub mod error;
 pub mod git_exec;
