@@ -7,7 +7,7 @@ use crate::models::{
     WorktreeInfo,
 };
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -475,6 +475,47 @@ impl GitEngine {
         exec_checked_bytes(cmd, &format!("git {}", args.join(" ")))
     }
 
+    /// Bound stdout before parsing. Returning a partial patch would make
+    /// line and hunk staging unsafe, so fail the whole preview on overflow.
+    fn preview_command(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let mut cmd = base_command(&self.git_binary);
+        let mut child = cmd
+            .current_dir(&self.repo_path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("--literal-pathspecs")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        // Drain stderr concurrently, but retain only the first 8 KiB.
+        std::thread::scope(|scope| {
+            let errors = scope.spawn(move || {
+                let mut prefix = Vec::new();
+                let _ = stderr.by_ref().take(8192).read_to_end(&mut prefix);
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                prefix
+            });
+            let output = read_preview(stdout);
+            if output.is_err() {
+                let _ = child.kill();
+            }
+            let status = child.wait()?;
+            let bytes = output?;
+            if !status.success() {
+                return Err(HedgehogError::GitCommandFailed {
+                    command: format!("git {}", args.join(" ")),
+                    stderr: String::from_utf8_lossy(&errors.join().expect("stderr reader"))
+                        .trim()
+                        .to_owned(),
+                });
+            }
+            Ok(bytes)
+        })
+    }
+
     /// NUL-separated paths are unquoted and preserve whitespace. Git emits
     /// the destination first and the source in a second field for renames.
     pub fn working_tree_status(&self) -> Result<WorkingTreeStatus> {
@@ -681,7 +722,7 @@ impl GitEngine {
     /// Returns the diff of a single working tree file (staged or unstaged).
     pub fn file_diff(&self, path: &str, staged: bool, is_untracked: bool) -> Result<FileDiff> {
         if is_untracked {
-            let bytes = std::fs::read(self.working_file_path(path)?)?;
+            let bytes = read_preview(std::fs::File::open(self.working_file_path(path)?)?)?;
             let content = std::str::from_utf8(&bytes).ok().filter(|s| !s.contains('\0'));
             let mut lines: Vec<_> = content
                 .unwrap_or_default()
@@ -728,7 +769,7 @@ impl GitEngine {
             args.push("--cached");
         }
         args.extend(["--", path]);
-        let bytes = self.file_command(&args)?;
+        let bytes = self.preview_command(&args)?;
         // A lossy conversion could stage replacement characters into an
         // otherwise valid patch. Treat non-UTF-8 as binary instead.
         let raw = std::str::from_utf8(&bytes).ok().filter(|s| !s.contains('\0'));
@@ -785,16 +826,19 @@ impl GitEngine {
 
     /// Loads diff files for a specific commit (lazy-loaded only when selected).
     pub fn commit_diff(&self, oid: &str) -> Result<Vec<FileDiff>> {
-        let raw = self.run_git(&[
+        let raw = self.preview_command(&[
             "-c",
             "core.quotePath=false",
             "show",
             "--format=",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-show-signature",
             "--no-color",
             "-U3",
             oid,
         ])?;
-        Ok(parse_unified_diff(&raw))
+        Ok(parse_unified_diff(&String::from_utf8_lossy(&raw)))
     }
 
     /// Creates a raw unified patch of all current working changes (for Cloud Patches / Undo).
@@ -1157,7 +1201,11 @@ impl GitEngine {
     }
 
     pub fn blame_file(&self, path: &str) -> Result<Vec<BlameLine>> {
-        let out = self.run_git(&["blame", "--line-porcelain", "--", path])?;
+        // Porcelain sends author metadata just once per commit, even if
+        // its lines reappear after another commit in the same file.
+        let bytes = self.preview_command(&["blame", "--porcelain", "--", path])?;
+        let out = String::from_utf8_lossy(&bytes);
+        let mut authors = HashMap::<String, (String, i64)>::new();
         let mut result = Vec::new();
         let mut oid = String::new();
         let mut author = String::new();
@@ -1166,6 +1214,9 @@ impl GitEngine {
 
         for line in out.lines() {
             if let Some(content) = line.strip_prefix('\t') {
+                if !authors.contains_key(&oid) {
+                    authors.insert(oid.clone(), (author.clone(), timestamp));
+                }
                 result.push(BlameLine {
                     short_oid: oid.chars().take(7).collect(),
                     oid: oid.clone(),
@@ -1181,6 +1232,7 @@ impl GitEngine {
             } else if line.len() >= 40 && line.as_bytes()[..40].iter().all(|b| b.is_ascii_hexdigit()) {
                 let mut parts = line.split_whitespace();
                 oid = parts.next().unwrap_or("").to_string();
+                (author, timestamp) = authors.get(&oid).cloned().unwrap_or_default();
                 let _orig_ln = parts.next();
                 line_no = parts
                     .next()
@@ -1198,7 +1250,9 @@ impl GitEngine {
     }
 
     pub fn read_working_file(&self, rel_path: &str) -> Result<String> {
-        let content = std::fs::read_to_string(self.working_file_path(rel_path)?)?;
+        let bytes = read_preview(std::fs::File::open(self.working_file_path(rel_path)?)?)?;
+        let content = String::from_utf8(bytes)
+            .map_err(|_| HedgehogError::InvalidOperation("File is not UTF-8".into()))?;
         if content.contains('\0') {
             return Err(HedgehogError::InvalidOperation("Binary file".into()));
         }
@@ -1219,6 +1273,26 @@ impl GitEngine {
         }
         Ok(())
     }
+}
+
+const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PREVIEW_LINES: usize = 250_000;
+
+fn read_preview(reader: impl Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES
+        || bytes
+            .split_inclusive(|b| *b == b'\n')
+            .nth(MAX_PREVIEW_LINES)
+            .is_some()
+    {
+        return Err(HedgehogError::InvalidOperation(
+            "Preview exceeds 16 MiB or 250,000 lines of output. Use Git in the terminal to inspect it."
+                .into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn checked_working_file_path(root: &Path, rel_path: &str) -> Result<PathBuf> {

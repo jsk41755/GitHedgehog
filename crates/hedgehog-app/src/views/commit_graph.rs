@@ -933,7 +933,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
     };
 
     let file_view = cx.entity().clone();
-    let diffs = &repo.active_commit_diffs;
+    let diffs = &repo.commit_preview.files;
     let is_loading_diff = repo.is_loading_diff;
     let sel_file_idx = repo.selected_commit_file_idx;
     let active_diff = diffs.get(sel_file_idx);
@@ -1098,7 +1098,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                         };
                         range
                             .filter_map(|i| {
-                                let fd = repo.active_commit_diffs.get(i)?;
+                                let fd = repo.commit_preview.files.get(i)?;
                                 let view = file_view.clone();
                                 let active = i == sel_file_idx;
                                 Some(
@@ -1191,12 +1191,15 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
-                                .child(
-                                    active_diff
-                                        .as_ref()
-                                        .map(|d| d.path.clone())
-                                        .unwrap_or_else(|| "No changed files".into()),
-                                ),
+                                .child(active_diff.as_ref().map(|d| d.path.clone()).unwrap_or_else(|| {
+                                    if repo.commit_preview.error.is_some() {
+                                        app.language.t("Preview unavailable", "미리보기 불가").into()
+                                    } else if is_loading_diff {
+                                        app.language.t("Loading...", "불러오는 중...").into()
+                                    } else {
+                                        "No changed files".into()
+                                    }
+                                })),
                         )
                         .child(
                             h_flex()
@@ -1261,6 +1264,13 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                         .text_color(p.text_muted)
                                         .child(app.language.t("Loading diff...", "Diff를 불러오는 중...")),
                                 )
+                                .into_any_element()
+                        } else if let Some(error) = &repo.commit_preview.error {
+                            div()
+                                .p_3()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(error.clone())
                                 .into_any_element()
                         } else {
                             match active_diff {

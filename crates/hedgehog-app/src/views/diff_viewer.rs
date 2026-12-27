@@ -230,7 +230,7 @@ pub fn render_diff_rows(
         let Some(diff) = (if working {
             repo.active_file_diff.as_ref()
         } else {
-            repo.active_commit_diffs.get(repo.selected_commit_file_idx)
+            repo.commit_preview.files.get(repo.selected_commit_file_idx)
         }) else {
             return Vec::new();
         };

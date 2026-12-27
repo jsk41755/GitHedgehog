@@ -195,7 +195,7 @@ pub struct OpenRepoTab {
     pub workspace_view: WorkspaceView,
     pub selected_commit_idx: Option<usize>,
     pub selected_commit_file_idx: usize,
-    pub active_commit_diffs: Vec<FileDiff>,
+    pub commit_preview: CommitPreview,
     pub is_loading_diff: bool,
 
     pub diff_mode: DiffViewMode,
@@ -223,6 +223,31 @@ pub struct OpenRepoTab {
     pub scroll_handle: UniformListScrollHandle,
 }
 
+#[derive(Clone, Default)]
+pub struct CommitPreview {
+    pub files: Arc<[FileDiff]>,
+    pub error: Option<String>,
+}
+
+impl CommitPreview {
+    fn load(engine: &GitEngine, oid: &str) -> Self {
+        match engine.commit_diff(oid) {
+            Ok(files) => Self {
+                files: files.into(),
+                error: None,
+            },
+            Err(e) => Self::failed(e),
+        }
+    }
+
+    fn failed(error: impl std::fmt::Display) -> Self {
+        Self {
+            error: Some(error.to_string()),
+            ..Self::default()
+        }
+    }
+}
+
 /// Send-safe repository snapshot loaded on a background thread so opening a repo
 /// never blocks the UI thread or freezes loading animations.
 pub struct LoadedRepoData {
@@ -241,7 +266,7 @@ pub struct LoadedRepoData {
     sign_commit: bool,
     terminals: Vec<TerminalSession>,
     selected_commit_idx: Option<usize>,
-    active_commit_diffs: Vec<FileDiff>,
+    commit_preview: CommitPreview,
     workspace_view: WorkspaceView,
 }
 
@@ -259,7 +284,7 @@ pub struct RefreshSnapshot {
     lfs_files: Option<Vec<LfsFileInfo>>,
     hooks: Option<Vec<HookInfo>>,
     selected_idx: Option<usize>,
-    active_commit_diffs: Option<Vec<FileDiff>>,
+    commit_preview: Option<CommitPreview>,
 }
 
 impl OpenRepoTab {
@@ -304,11 +329,11 @@ impl OpenRepoTab {
         // (saves ~400ms startup latency and ~25MB RAM per tab).
         let terminals = Vec::new();
 
-        let (selected_commit_idx, active_commit_diffs) = if let Some(first) = commits.first() {
-            let diffs = engine.commit_diff(&first.oid).unwrap_or_default();
+        let (selected_commit_idx, commit_preview) = if let Some(first) = commits.first() {
+            let diffs = CommitPreview::load(&engine, &first.oid);
             (Some(0), diffs)
         } else {
-            (None, Vec::new())
+            (None, CommitPreview::default())
         };
 
         let workspace_view = if commits.is_empty() && status.total_changes() > 0 {
@@ -333,7 +358,7 @@ impl OpenRepoTab {
             sign_commit,
             terminals,
             selected_commit_idx,
-            active_commit_diffs,
+            commit_preview,
             workspace_view,
         })
     }
@@ -362,7 +387,7 @@ impl OpenRepoTab {
             workspace_view: data.workspace_view,
             selected_commit_idx: data.selected_commit_idx,
             selected_commit_file_idx: 0,
-            active_commit_diffs: data.active_commit_diffs,
+            commit_preview: data.commit_preview,
             is_loading_diff: false,
             diff_mode: DiffViewMode::Inline,
             active_file_diff: None,
@@ -392,6 +417,7 @@ impl OpenRepoTab {
         commit_limit: usize,
         search_query: Option<String>,
         target_oid: Option<String>,
+        cached: Option<(String, CommitPreview)>,
     ) -> hedgehog_core::Result<RefreshSnapshot> {
         let q = search_query.as_deref();
         let (summary, refs, remotes, commits, status, stashes, submodules, worktrees, lfs_files, hooks) =
@@ -431,10 +457,13 @@ impl OpenRepoTab {
             if list.is_empty() { None } else { Some(0) }
         });
 
-        let active_commit_diffs = commits
+        let commit_preview = commits
             .as_ref()
             .and_then(|list| selected_idx.and_then(|i| list.get(i)))
-            .map(|c| engine.commit_diff(&c.oid).unwrap_or_default());
+            .map(|c| match cached {
+                Some((oid, preview)) if oid == c.oid => preview,
+                _ => CommitPreview::load(&engine, &c.oid),
+            });
 
         Ok(RefreshSnapshot {
             repo_path: engine.repo_path,
@@ -449,7 +478,7 @@ impl OpenRepoTab {
             lfs_files,
             hooks,
             selected_idx,
-            active_commit_diffs,
+            commit_preview,
         })
     }
 
@@ -484,8 +513,8 @@ impl OpenRepoTab {
             self.commits = c;
             self.diff_request = uuid::Uuid::new_v4();
             self.selected_commit_idx = snap.selected_idx;
-            self.active_commit_diffs = snap.active_commit_diffs.unwrap_or_default();
-            if self.selected_commit_file_idx >= self.active_commit_diffs.len() {
+            self.commit_preview = snap.commit_preview.unwrap_or_default();
+            if self.selected_commit_file_idx >= self.commit_preview.files.len() {
                 self.selected_commit_file_idx = 0;
             }
             self.is_loading_diff = false;
@@ -937,6 +966,7 @@ impl GitHedgehogApp {
         repo.selected_commit_idx = Some(idx);
         repo.selected_commit_file_idx = 0;
         repo.is_loading_diff = true;
+        repo.commit_preview = CommitPreview::default();
 
         let req_id = uuid::Uuid::new_v4();
         repo.diff_request = req_id;
@@ -945,9 +975,9 @@ impl GitHedgehogApp {
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let diffs = rt
-                .spawn_blocking(move || engine.commit_diff(&oid).unwrap_or_default())
+                .spawn_blocking(move || CommitPreview::load(&engine, &oid))
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(CommitPreview::failed);
 
             let _ = this.update(cx, |app, cx| {
                 if let Some(repo) = app
@@ -955,7 +985,7 @@ impl GitHedgehogApp {
                     .iter_mut()
                     .find(|r| r.engine.repo_path == repo_path && r.diff_request == req_id)
                 {
-                    repo.active_commit_diffs = diffs;
+                    repo.commit_preview = diffs;
                     repo.selected_commit_file_idx = 0;
                     repo.is_loading_diff = false;
                 }
@@ -1030,7 +1060,7 @@ impl GitHedgehogApp {
                         .position(|c| c.oid == oid_search || c.oid.starts_with(&oid_search));
                     let diffs = found
                         .and_then(|i| commits.get(i))
-                        .map(|c| engine.commit_diff(&c.oid).unwrap_or_default())
+                        .map(|c| CommitPreview::load(&engine, &c.oid))
                         .unwrap_or_default();
                     (commits, found, diffs)
                 })
@@ -1056,7 +1086,7 @@ impl GitHedgehogApp {
                         repo.commits = commits;
                         repo.selected_commit_idx = Some(idx);
                         repo.selected_commit_file_idx = 0;
-                        repo.active_commit_diffs = diffs;
+                        repo.commit_preview = diffs;
                         repo.is_loading_diff = false;
                         repo.scroll_handle
                             .scroll_to_item_strict(idx, ScrollStrategy::Center);
@@ -1538,6 +1568,11 @@ impl GitHedgehogApp {
         let current_oid = focus_oid
             .clone()
             .or_else(|| repo.selected_commit().map(|c| c.oid.clone()));
+        // A worktree event doesn't change the selected commit's contents.
+        let cached = repo
+            .selected_commit()
+            .filter(|_| !repo.is_loading_diff && repo.commit_preview.error.is_none())
+            .map(|c| (c.oid.clone(), repo.commit_preview.clone()));
         let search_query = Some(repo.history_query.clone());
 
         self.is_refreshing = true;
@@ -1563,6 +1598,7 @@ impl GitHedgehogApp {
                         commit_limit,
                         search_query,
                         current_oid,
+                        cached,
                     )
                 })
                 .await;
@@ -1652,12 +1688,11 @@ impl GitHedgehogApp {
                             previous.iter().map(|c| c.oid.clone()).collect();
                         previous.extend(page.into_iter().filter(|c| !known.contains(&c.oid)));
                         hedgehog_core::graph::compute_commit_graph_layout(&mut previous);
-                        return anyhow::Ok((previous, Vec::new()));
+                        return anyhow::Ok((previous, CommitPreview::default()));
                     }
                     let diffs = page
                         .first()
-                        .map(|c| engine.commit_diff(&c.oid))
-                        .transpose()?
+                        .map(|c| CommitPreview::load(&engine, &c.oid))
                         .unwrap_or_default();
                     Ok((page, diffs))
                 })
@@ -1673,7 +1708,7 @@ impl GitHedgehogApp {
                         repo.commits = commits;
                         if !append {
                             repo.diff_request = uuid::Uuid::new_v4();
-                            repo.active_commit_diffs = diffs;
+                            repo.commit_preview = diffs;
                             repo.is_loading_diff = false;
                             repo.selected_commit_idx = (!repo.commits.is_empty()).then_some(0);
                             repo.selected_commit_file_idx = 0;
@@ -1784,17 +1819,23 @@ impl GitHedgehogApp {
             return;
         };
         if target == DiffViewMode::Editor && !repo.drafts.contains_key(&diff.path) {
-            let text = repo.engine.read_working_file(&diff.path);
-            let Some(original) = text.ok().filter(|s| !diff.is_binary && !s.contains('\0')) else {
-                self.notify_toast(
-                    ToastKind::Error,
-                    l.t(
-                        "Only readable UTF-8 text files can be edited.",
-                        "읽을 수 있는 UTF-8 텍스트 파일만 편집할 수 있습니다.",
-                    ),
-                    cx,
-                );
-                return;
+            let original = match repo.engine.read_working_file(&diff.path) {
+                Ok(text) if !diff.is_binary => text,
+                Err(e) => {
+                    self.notify_toast(ToastKind::Error, format!("Editor: {e}"), cx);
+                    return;
+                }
+                _ => {
+                    self.notify_toast(
+                        ToastKind::Error,
+                        l.t(
+                            "Only readable UTF-8 text files can be edited.",
+                            "읽을 수 있는 UTF-8 텍스트 파일만 편집할 수 있습니다.",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
             };
             let input = cx.new(|cx| {
                 TextareaState::new(window, cx)

@@ -38,6 +38,49 @@ mod integration_tests {
     }
 
     #[test]
+    fn preview_limits_reject_partial_working_and_commit_patches() {
+        let engine = file_test_repo();
+        let path = engine.repo_path.join("large");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(16 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(engine.file_diff("large", false, true).is_err());
+        assert!(engine.read_working_file("large").is_err());
+        std::fs::write(&path, "\n".repeat(250_001)).unwrap();
+        assert!(engine.file_diff("large", false, true).is_err());
+        engine.stage_file("large").unwrap();
+        assert!(engine.file_diff("large", true, false).is_err());
+        engine.commit("large", false, false).unwrap();
+        assert!(engine.commit_diff("HEAD").is_err());
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 250_001);
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn preview_blame_reuses_metadata_for_noncontiguous_lines() {
+        let engine = file_test_repo();
+        let path = engine.repo_path.join("test");
+        std::fs::write(&path, "a\nb\nc\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("first", false, false).unwrap();
+        engine
+            .run_git(&["config", "user.name", "Another author"])
+            .unwrap();
+        std::fs::write(&path, "a\nchanged\nc\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("second", false, false).unwrap();
+        let lines = engine.blame_file("test").unwrap();
+        assert_eq!(
+            lines.iter().map(|l| l.author.as_str()).collect::<Vec<_>>(),
+            ["Hedgehog CI", "Another author", "Hedgehog CI"]
+        );
+        assert_eq!(lines[2].line_no, 3);
+        assert_eq!(lines[0].oid, lines[2].oid);
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
     fn only_plain_directories_are_candidates_for_git_init() {
         let dir = std::env::temp_dir().join(format!("hedgehog_open_{}", uuid::Uuid::new_v4()));
         assert!(matches!(GitEngine::open(&dir), Err(HedgehogError::Io(_))));
