@@ -4,7 +4,7 @@ Cloud Patches are private to the GitHub account that created them. The legacy `s
 
 ## Before releasing a client
 
-1. Confirm the intended Supabase project runs PostgreSQL 15 or newer. The patch view uses `security_invoker` to enforce the caller's row policies.
+1. Confirm the intended cloud sync database runs PostgreSQL 15 or newer. The patch view uses `security_invoker` to enforce the caller's row policies.
 2. For a new project, run [schema.sql](schema.sql) in that project's SQL editor. For an existing GitHub-backed project with `public.is_github_oauth_user()`, run section 3 from `begin;` through `commit;` together. It updates the read policy for existing and future patches without deleting rows. Check for additional custom SELECT or ALL policies that may also grant access.
 3. In staging, save a harmless patch as account A and sign in as account B. Confirm B cannot see or apply A's patch. Verify A can still view the patch after restarting. Test through authenticated sessions because administrative access can bypass row policies.
 

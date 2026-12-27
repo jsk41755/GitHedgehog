@@ -2,7 +2,7 @@
 -- GitHedgehog PostgreSQL Schema & Row Level Security (RLS)
 -- Strictly enforces GitHub OAuth2 (`provider = 'github'`) for all DB access.
 -- Idempotent: safely upgrades from earlier schema versions.
--- Run this in the SQL editor for your Supabase project (PostgreSQL 15+).
+-- Run this in the SQL editor for your PostgreSQL 15+ cloud sync database.
 -- On an existing GitHub-backed deployment, apply section 3 before updating clients.
 -- =============================================================================
 

@@ -180,8 +180,9 @@ git-hedgehog/
 │   ├── icons/              # Flat Hedgehog PNG/ICO app icons
 │   ├── packaging/          # Windows Inno Setup (.iss), Linux .desktop entry & macOS Info.plist
 │   └── screenshots/        # Documentation screenshots
-├── supabase/
-│   └── schema.sql          # Optional PostgreSQL schema & RLS policies for Workspaces and Cloud Patches
+├── docs/
+│   └── database/
+│       └── schema.sql      # Optional PostgreSQL schema & RLS policies for Workspaces and Cloud Patches
 └── .github/workflows/
     ├── ci.yml              # Cross-platform CI tests, formatting & Clippy checks (push/PR)
     ├── pr-checks.yml       # PR commit signature verification & Conventional Commits title checks
@@ -194,7 +195,7 @@ git-hedgehog/
 
 GitHedgehog ships with a complete tag-driven release pipeline in [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
-If your deployment uses Supabase, follow the [private patch migration guide](supabase/README.md) before release. Existing GitHub-backed projects require section 3 of [schema.sql](supabase/schema.sql) on PostgreSQL 15 or newer. Updating the client alone leaves existing server policies in effect.
+If your deployment uses optional cloud sync, follow the [private patch migration guide](docs/database/README.md) before release. Existing GitHub-backed deployments require section 3 of [schema.sql](docs/database/schema.sql) on PostgreSQL 15 or newer. Updating the client alone leaves existing server policies in effect.
 
 Update the workspace version in `Cargo.toml`, run `cargo check --workspace` to refresh `Cargo.lock`, and commit both files. Push a matching tag such as `v0.1.0` to publish. The workflow rejects mismatched versions.
 ```bash
@@ -204,7 +205,7 @@ git push origin v0.1.0
 
 GitHub Actions automatically:
 1. Runs the full workspace test suite using `Cargo.lock`.
-2. Builds and packages release artifacts for **Windows (`x86_64` Inno Setup installer + portable `.zip`)**, **Ubuntu 22.04 & 24.04 LTS (`.deb` + `.tar.gz`)**, and **macOS (`arm64` + `x86_64` `.app.zip`)**.
+2. Builds and packages release artifacts for **Windows (`x86_64` Inno Setup installer)**, **Ubuntu 22.04 & 24.04 LTS (`.deb` + `.tar.gz`)**, and **macOS (`arm64` + `x86_64` `.app.zip`)**.
 3. Checks each archive, tests `.deb` installation in clean Ubuntu containers, and runs packaged binaries with `--version` on the host architecture. Both macOS bundles are checked for architecture and code signatures.
 4. Attaches cryptographic **GitHub Artifact Build Provenance Attestations** to every release binary.
 5. Generates `SHA256SUMS.txt` and publishes a **GitHub Release** with auto-generated release notes (any tag containing `-`, such as `v0.2.0-beta.1` or `v0.2.0-rc.1`, is automatically marked as a Pre-release).

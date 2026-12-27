@@ -141,7 +141,7 @@ cargo test --locked --workspace
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml)에 멀티 OS 빌드, 빌드 증명(Attestation), 선택적 OS 코드 서명 및 릴리스 자동화 파이프라인이 구성되어 있습니다.
 
-Supabase를 사용한다면 릴리스 전에 [비공개 패치 마이그레이션 안내](supabase/README.md)를 확인하세요. 기존 GitHub 연동 프로젝트는 PostgreSQL 15 이상에서 [schema.sql](supabase/schema.sql)의 3절을 적용해야 합니다. 클라이언트 업데이트만으로 서버의 기존 접근 정책이 바뀌지 않습니다.
+클라우드 동기화 백엔드를 사용한다면 릴리스 전에 [비공개 패치 마이그레이션 안내](docs/database/README.md)를 확인하세요. 기존 GitHub 연동 배포 환경은 PostgreSQL 15 이상에서 [schema.sql](docs/database/schema.sql)의 3절을 적용해야 합니다. 클라이언트 업데이트만으로 서버의 기존 접근 정책이 바뀌지 않습니다.
 
 `Cargo.toml`의 워크스페이스 버전을 변경한 뒤 `cargo check --workspace`로 `Cargo.lock`을 갱신하고 두 파일을 커밋하세요. 릴리스 태그는 이 버전에 `v`를 붙인 값과 일치해야 합니다. 배포 전에 전체 워크스페이스 테스트, 압축 파일 검사, 깨끗한 Ubuntu 컨테이너에서 `.deb` 설치, 호스트 아키텍처에서 `--version` 실행을 확인합니다.
 
