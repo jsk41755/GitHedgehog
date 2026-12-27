@@ -18,11 +18,19 @@ pub struct AppBackendConfig {
 
 impl AppBackendConfig {
     pub fn load_from_code() -> Self {
-        let _ = dotenvy::dotenv();
+        // Only inspect a local `.env` in debug builds, without mutating process `environ`
+        // (avoids multi-threaded `setenv` UB and untrusted-repo `.env` env-injection RCE).
+        #[cfg(debug_assertions)]
+        let debug_env = read_debug_dotenv_allowlist();
+        #[cfg(not(debug_assertions))]
+        let debug_env = std::collections::HashMap::<String, String>::new();
+
+        let lookup =
+            |key: &str| -> Option<String> { std::env::var(key).ok().or_else(|| debug_env.get(key).cloned()) };
 
         let supabase_url = option_env!("SUPABASE_URL")
             .map(str::to_string)
-            .or_else(|| std::env::var("SUPABASE_URL").ok())
+            .or_else(|| lookup("SUPABASE_URL"))
             .unwrap_or_else(|| DEFAULT_SUPABASE_URL.to_string())
             .trim()
             .trim_end_matches('/')
@@ -30,12 +38,12 @@ impl AppBackendConfig {
 
         let supabase_anon_key = option_env!("SUPABASE_ANON_KEY")
             .map(str::to_string)
-            .or_else(|| std::env::var("SUPABASE_ANON_KEY").ok())
+            .or_else(|| lookup("SUPABASE_ANON_KEY"))
             .unwrap_or_else(|| DEFAULT_SUPABASE_ANON_KEY.to_string())
             .trim()
             .to_string();
 
-        let allow_offline_local = std::env::var("HEDGEHOG_ALLOW_OFFLINE")
+        let allow_offline_local = lookup("HEDGEHOG_ALLOW_OFFLINE")
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or(true);
 
@@ -47,10 +55,27 @@ impl AppBackendConfig {
     }
 
     pub fn is_backend_configured(&self) -> bool {
-        !self.supabase_url.is_empty()
-            && !self.supabase_url.contains("your-project-ref")
-            && !self.supabase_anon_key.is_empty()
-            && !self.supabase_anon_key.contains("your-supabase")
+        if self.supabase_url.is_empty()
+            || self.supabase_url.contains("your-project-ref")
+            || self.supabase_anon_key.is_empty()
+            || self.supabase_anon_key.contains("your-supabase")
+        {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(&self.supabase_url) else {
+            return false;
+        };
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return false;
+        }
+        if parsed.scheme() == "https" && parsed.host_str().is_some() {
+            return true;
+        }
+        #[cfg(any(debug_assertions, test))]
+        if parsed.scheme() == "http" && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
+            return true;
+        }
+        false
     }
 
     pub fn data_dir() -> PathBuf {
@@ -58,4 +83,21 @@ impl AppBackendConfig {
             .map(|d| d.data_local_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from(".git-hedgehog"))
     }
+}
+
+#[cfg(debug_assertions)]
+fn read_debug_dotenv_allowlist() -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(iter) = dotenvy::from_path_iter(".env") else {
+        return map;
+    };
+    for item in iter.flatten() {
+        if matches!(
+            item.0.as_str(),
+            "SUPABASE_URL" | "SUPABASE_ANON_KEY" | "HEDGEHOG_ALLOW_OFFLINE"
+        ) {
+            map.insert(item.0, item.1);
+        }
+    }
+    map
 }

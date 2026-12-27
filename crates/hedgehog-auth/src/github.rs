@@ -295,19 +295,54 @@ impl GitHubClient {
 
 fn parse_next_link(link_header: Option<&str>) -> Option<url::Url> {
     let header = link_header?;
-    for part in header.split(',') {
-        let mut pieces = part.split(';');
-        let url_part = pieces.next()?.trim();
-        let is_next = pieces.any(|p| p.trim().eq_ignore_ascii_case("rel=\"next\""));
-        if is_next {
-            let inner = url_part.strip_prefix('<')?.strip_suffix('>')?;
-            let parsed = url::Url::parse(inner).ok()?;
-            if parsed
+    let mut rest = header;
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        let gt = rest.find('>')?;
+        let url_str = rest[..gt].trim();
+        rest = &rest[gt + 1..];
+
+        // Scan parameters up to the next unquoted comma (RFC 8288).
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut split_at = rest.len();
+        for (idx, ch) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' if in_quotes => escaped = true,
+                '"' => in_quotes = !in_quotes,
+                ',' if !in_quotes => {
+                    split_at = idx;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let params = &rest[..split_at];
+        rest = if split_at < rest.len() {
+            &rest[split_at + 1..]
+        } else {
+            ""
+        };
+
+        let is_next = params.split(';').any(|p| {
+            let p = p.trim();
+            p.eq_ignore_ascii_case("rel=\"next\"") || p.eq_ignore_ascii_case("rel=next")
+        });
+        if is_next
+            && let Ok(parsed) = url::Url::parse(url_str)
+            && parsed.scheme() == "https"
+            && parsed.port().is_none()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed
                 .host_str()
                 .is_some_and(|h| h.eq_ignore_ascii_case("api.github.com"))
-            {
-                return Some(parsed);
-            }
+        {
+            return Some(parsed);
         }
     }
     None
@@ -343,4 +378,30 @@ pub fn parse_github_owner_repo(remote_url: &str) -> Option<(String, String)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_next_link_requires_https_and_handles_commas() {
+        assert_eq!(
+            parse_next_link(Some(r#"<http://api.github.com/user/repos?page=2>; rel="next""#)),
+            None
+        );
+        assert_eq!(
+            parse_next_link(Some(
+                r#"<https://evil.example.com/user/repos?page=2>; rel="next""#
+            )),
+            None
+        );
+        let ok = parse_next_link(Some(
+            r#"<https://api.github.com/user/repos?affiliation=owner,collaborator&page=2>; rel="next", <https://api.github.com/user/repos?page=5>; rel="last""#,
+        ));
+        assert_eq!(
+            ok.as_ref().map(|u| u.as_str()),
+            Some("https://api.github.com/user/repos?affiliation=owner,collaborator&page=2")
+        );
+    }
 }

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -21,9 +22,15 @@ struct ActiveOAuthServer {
 }
 
 static ACTIVE_OAUTH_SERVER: OnceLock<AsyncMutex<Option<ActiveOAuthServer>>> = OnceLock::new();
+static SESSION_REFRESH_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static OAUTH_FLOW_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn active_oauth_slot() -> &'static AsyncMutex<Option<ActiveOAuthServer>> {
     ACTIVE_OAUTH_SERVER.get_or_init(|| AsyncMutex::new(None))
+}
+
+fn session_refresh_lock() -> &'static AsyncMutex<()> {
+    SESSION_REFRESH_LOCK.get_or_init(|| AsyncMutex::new(()))
 }
 
 async fn stop_active_oauth_server() {
@@ -252,6 +259,7 @@ impl CloudClient {
 
     /// Cancels any active OAuth callback or post-login `/focus` loopback server so port 54329 is freed immediately.
     pub async fn cancel_active_oauth() {
+        OAUTH_FLOW_GEN.fetch_add(1, Ordering::AcqRel);
         stop_active_oauth_server().await;
     }
 
@@ -265,6 +273,7 @@ impl CloudClient {
             return Err(anyhow!("Authentication service is not configured."));
         }
 
+        let flow_gen = OAUTH_FLOW_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         // Release any previous OAuth callback or post-login `/focus` listener on port 54329 first.
         stop_active_oauth_server().await;
 
@@ -273,6 +282,7 @@ impl CloudClient {
         let redirect_to = format!("http://127.0.0.1:{port}/callback");
 
         let (verifier, challenge) = generate_pkce();
+        let focus_token = generate_random_token();
 
         // Provider hardcoded strictly to `github` with `repo` scope for Private Repos
         let mut auth_url = Url::parse(&format!("{}/auth/v1/authorize", self.config.supabase_url))?;
@@ -284,14 +294,13 @@ impl CloudClient {
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "s256");
 
-        open::that(auth_url.as_str()).context("Failed to open browser for GitHub sign-in")?;
-
         let (session_tx, session_rx) = oneshot::channel::<anyhow::Result<AuthSession>>();
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let ui_task = ui.clone();
         let http = self.http.clone();
         let backend_url = self.config.supabase_url.clone();
         let backend_key = self.config.supabase_anon_key.clone();
+        let focus_token_task = focus_token.clone();
 
         let handle = tokio::spawn(async move {
             let outcome = tokio::select! {
@@ -308,6 +317,7 @@ impl CloudClient {
                         &backend_url,
                         &backend_key,
                         &verifier,
+                        &focus_token_task,
                     ),
                 ) => res,
             };
@@ -321,7 +331,7 @@ impl CloudClient {
                             _ = &mut shutdown_rx => {}
                             _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(90),
-                                serve_focus_requests(listener, focus_cb),
+                                serve_focus_requests(listener, focus_cb, focus_token_task),
                             ) => {}
                         }
                     }
@@ -335,6 +345,7 @@ impl CloudClient {
             }
         });
 
+        // Register server handle BEFORE opening the browser so cancellation immediately releases port 54329.
         {
             let mut guard = active_oauth_slot().lock().await;
             *guard = Some(ActiveOAuthServer {
@@ -343,9 +354,19 @@ impl CloudClient {
             });
         }
 
+        if let Err(err) = open::that(auth_url.as_str()).context("Failed to open browser for GitHub sign-in") {
+            stop_active_oauth_server().await;
+            return Err(err);
+        }
+
         let session = session_rx
             .await
             .map_err(|_| anyhow!("GitHub sign-in cancelled"))??;
+
+        // Never persist a cancelled or superseded sign-in attempt to OS Keyring.
+        if OAUTH_FLOW_GEN.load(Ordering::Acquire) != flow_gen {
+            return Err(anyhow!("GitHub sign-in cancelled"));
+        }
 
         if let Err(err) = self.persist_session(&session) {
             tracing::warn!("Failed to persist session to OS Keyring (continuing in memory): {err}");
@@ -373,22 +394,18 @@ impl CloudClient {
         if !resp.status().is_success() {
             return Err(anyhow!("Session refresh failed: {}", resp.status()));
         }
-        parse_auth_response(resp.json().await?)
+        let refreshed = parse_auth_response(resp.json().await?)?;
+        ensure!(
+            refreshed.provider == "github",
+            "Refreshed session provider mismatch (expected github, got '{}')",
+            refreshed.provider
+        );
+        Ok(refreshed)
     }
 
     pub fn persist_session(&self, session: &AuthSession) -> anyhow::Result<()> {
-        let meta = PersistedSessionMeta {
-            user_id: session.user_id.clone(),
-            github_username: session.github_username.clone(),
-            email: session.email.clone(),
-            display_name: session.display_name.clone(),
-            avatar_url: session.avatar_url.clone(),
-            expires_at: session.expires_at,
-            provider: session.provider.clone(),
-            is_offline_local: session.is_offline_local,
-        };
-        let meta_raw = serde_json::to_string(&meta)?;
-        KeyringStore::set_secret(KeyringStore::KEY_AUTH_META, &meta_raw)?;
+        // Write secret tokens BEFORE committing metadata so a partial failure never leaves
+        // updated user metadata paired with an earlier account's tokens.
         if !session.access_token.is_empty() {
             KeyringStore::set_secret(KeyringStore::KEY_ACCESS_TOKEN, &session.access_token)?;
         } else {
@@ -411,6 +428,18 @@ impl CloudClient {
         } else {
             KeyringStore::delete_secret(KeyringStore::KEY_GITHUB_USER);
         }
+        let meta = PersistedSessionMeta {
+            user_id: session.user_id.clone(),
+            github_username: session.github_username.clone(),
+            email: session.email.clone(),
+            display_name: session.display_name.clone(),
+            avatar_url: session.avatar_url.clone(),
+            expires_at: session.expires_at,
+            provider: session.provider.clone(),
+            is_offline_local: session.is_offline_local,
+        };
+        let meta_raw = serde_json::to_string(&meta)?;
+        KeyringStore::set_secret(KeyringStore::KEY_AUTH_META, &meta_raw)?;
         // Clean up legacy monolithic entry if present
         KeyringStore::delete_secret(KeyringStore::KEY_AUTH_SESSION_JSON);
         Ok(())
@@ -425,13 +454,13 @@ impl CloudClient {
         KeyringStore::delete_secret(KeyringStore::KEY_GITHUB_USER);
     }
 
-    /// Best-effort server-side token revocation plus local keyring & OAuth listener cleanup.
-    pub async fn sign_out_with_revoke(&self, access_token: Option<&str>) {
-        stop_active_oauth_server().await;
+    /// Revokes ONLY the current device's remote session (`scope=local`) without touching
+    /// local keyring state or any newly-started OAuth listener (call `sign_out()` synchronously first).
+    pub async fn revoke_remote_session(&self, access_token: Option<&str>) {
         if let Some(tok) = access_token.filter(|t| !t.is_empty())
             && self.config.is_backend_configured()
         {
-            let url = format!("{}/auth/v1/logout", self.config.supabase_url);
+            let url = format!("{}/auth/v1/logout?scope=local", self.config.supabase_url);
             let _ = self
                 .http
                 .post(&url)
@@ -440,23 +469,59 @@ impl CloudClient {
                 .send()
                 .await;
         }
+    }
+
+    /// Best-effort local keyring cleanup followed by remote `scope=local` token revocation.
+    pub async fn sign_out_with_revoke(&self, access_token: Option<&str>) {
         self.sign_out();
+        Self::cancel_active_oauth().await;
+        self.revoke_remote_session(access_token).await;
+    }
+
+    /// Ensures a valid, non-expired `AuthSession`, serializing refreshes across concurrent
+    /// callers so Supabase GoTrue refresh-token reuse detection is never triggered.
+    pub async fn ensure_fresh_session(&self, session: &AuthSession) -> anyhow::Result<AuthSession> {
+        if session.is_offline_local {
+            return Ok(session.clone());
+        }
+        if !session.is_expired() && !session.access_token.is_empty() {
+            return Ok(session.clone());
+        }
+
+        let _refresh_guard = session_refresh_lock().lock().await;
+        // Re-check OS Keyring first: a sibling task or earlier request may have already rotated tokens.
+        if let Some(persisted) = self.load_persisted_session()
+            && !persisted.is_offline_local
+            && persisted.user_id == session.user_id
+            && persisted.provider == "github"
+            && !persisted.is_expired()
+            && !persisted.access_token.is_empty()
+        {
+            return Ok(persisted);
+        }
+
+        let source = self
+            .load_persisted_session()
+            .filter(|p| !p.is_offline_local && p.user_id == session.user_id && !p.refresh_token.is_empty())
+            .unwrap_or_else(|| session.clone());
+        ensure!(
+            !source.refresh_token.is_empty(),
+            "Session expired and cannot be refreshed. Please sign in with GitHub again."
+        );
+        let mut refreshed = self.refresh_session(&source).await?;
+        if refreshed.github_provider_token.is_none() {
+            refreshed.github_provider_token = source
+                .github_provider_token
+                .clone()
+                .or_else(|| session.github_provider_token.clone());
+        }
+        let _ = self.persist_session(&refreshed);
+        Ok(refreshed)
     }
 
     /// Resolves a fresh cloud access token, transparently refreshing expired JWTs (>1 hour).
     async fn resolve_access_token(&self, session: &AuthSession) -> anyhow::Result<String> {
-        if !session.is_expired() && !session.access_token.is_empty() {
-            return Ok(session.access_token.clone());
-        }
-        if !session.refresh_token.is_empty() {
-            let mut refreshed = self.refresh_session(session).await?;
-            if refreshed.github_provider_token.is_none() {
-                refreshed.github_provider_token = session.github_provider_token.clone();
-            }
-            let _ = self.persist_session(&refreshed);
-            return Ok(refreshed.access_token);
-        }
-        Ok(session.access_token.clone())
+        Ok(self.ensure_fresh_session(session).await?.access_token)
     }
 
     // --- Cloud Sync DB Operations ---
@@ -714,6 +779,12 @@ fn generate_pkce() -> (String, String) {
     (verifier, challenge)
 }
 
+fn generate_random_token() -> String {
+    let mut bytes = [0u8; 24];
+    rand::rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
 async fn read_http_head(socket: &mut tokio::net::TcpStream) -> Option<String> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
@@ -761,6 +832,7 @@ async fn wait_for_oauth_callback_and_exchange(
     backend_url: &str,
     backend_key: &str,
     verifier: &str,
+    focus_token: &str,
 ) -> anyhow::Result<(AuthSession, TcpListener)> {
     loop {
         let (mut socket, _) = listener.accept().await?;
@@ -768,42 +840,57 @@ async fn wait_for_oauth_callback_and_exchange(
             continue;
         };
         let first_line = req.lines().next().unwrap_or("");
-        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+        let mut req_parts = first_line.split_whitespace();
+        let method = req_parts.next().unwrap_or("");
+        let path = req_parts.next().unwrap_or("/");
 
-        if !path.starts_with("/callback") {
+        if method != "GET" {
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            continue;
+        }
+
+        if path != "/callback" && !path.starts_with("/callback?") {
             let _ = socket
                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
             continue;
         }
 
-        let parsed = Url::parse(&format!("http://127.0.0.1{path}"))?;
+        let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{path}")) else {
+            let _ = socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        };
         let mut code: Option<String> = None;
-        let mut error_desc: Option<String> = None;
+        let mut error_description: Option<String> = None;
+        let mut error_code: Option<String> = None;
 
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
                 "code" => code = Some(v.into_owned()),
-                "error_description" | "error" => error_desc = Some(v.into_owned()),
+                "error_description" => error_description = Some(v.into_owned()),
+                "error" => error_code = Some(v.into_owned()),
                 _ => {}
             }
         }
 
-        if let Some(err) = error_desc {
-            let html = render_callback_html(ui, Some(&err), false);
+        if let Some(err) = error_description.or(error_code) {
+            let html = render_callback_html(ui, Some(&err), None);
             write_html_response(&mut socket, "200 OK", &html).await;
             return Err(anyhow!("GitHub sign-in error: {err}"));
         }
 
         let Some(auth_code) = code.filter(|c| !c.trim().is_empty()) else {
-            let msg = if ui.is_korean {
-                "인증 코드를 받지 못했습니다. GitHedgehog 앱에서 다시 로그인해 주세요."
-            } else {
-                "No authorization code was received. Please try signing in again from GitHedgehog."
-            };
-            let html = render_callback_html(ui, Some(msg), false);
-            write_html_response(&mut socket, "400 Bad Request", &html).await;
-            return Err(anyhow!("No authorization code returned"));
+            // Ignore stray empty `/callback` probes so a local browser pre-fetch cannot DoS an active login.
+            let _ = socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
         };
 
         // Perform PKCE token exchange before replying to browser so UI & browser stay synchronized.
@@ -823,7 +910,7 @@ async fn wait_for_oauth_callback_and_exchange(
             Ok(r) => r,
             Err(e) => {
                 let msg = format!("Failed contacting authentication server: {e}");
-                let html = render_callback_html(ui, Some(&msg), false);
+                let html = render_callback_html(ui, Some(&msg), None);
                 write_html_response(&mut socket, "502 Bad Gateway", &html).await;
                 return Err(anyhow!(msg));
             }
@@ -833,7 +920,7 @@ async fn wait_for_oauth_callback_and_exchange(
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             let msg = format!("GitHub sign-in failed ({status}): {body}");
-            let html = render_callback_html(ui, Some(&msg), false);
+            let html = render_callback_html(ui, Some(&msg), None);
             write_html_response(&mut socket, "401 Unauthorized", &html).await;
             return Err(anyhow!(msg));
         }
@@ -855,26 +942,30 @@ async fn wait_for_oauth_callback_and_exchange(
                         &s.provider
                     }
                 );
-                let html = render_callback_html(ui, Some(&msg), false);
+                let html = render_callback_html(ui, Some(&msg), None);
                 write_html_response(&mut socket, "403 Forbidden", &html).await;
                 return Err(anyhow!(msg));
             }
             Err(e) => {
                 let msg = format!("Authentication response error: {e}");
-                let html = render_callback_html(ui, Some(&msg), false);
+                let html = render_callback_html(ui, Some(&msg), None);
                 write_html_response(&mut socket, "500 Internal Server Error", &html).await;
                 return Err(e);
             }
         };
 
-        let html = render_callback_html(ui, None, true);
+        let html = render_callback_html(ui, None, Some(focus_token));
         write_html_response(&mut socket, "200 OK", &html).await;
 
         return Ok((session, listener));
     }
 }
 
-fn render_callback_html(ui: &OAuthCallbackUiOptions, error: Option<&str>, auto_open: bool) -> String {
+fn render_callback_html(
+    ui: &OAuthCallbackUiOptions,
+    error: Option<&str>,
+    focus_token: Option<&str>,
+) -> String {
     let logo_data_uri = ui.logo_png_bytes.map(|bytes| {
         format!(
             "data:image/png;base64,{}",
@@ -1017,7 +1108,21 @@ fn render_callback_html(ui: &OAuthCallbackUiOptions, error: Option<&str>, auto_o
         .as_ref()
         .map(|u| format!(r#"<img class="logo" src="{u}" alt="GitHedgehog" width="76" height="76" />"#))
         .unwrap_or_default();
-    let auto_script = if auto_open {
+    let has_focus = error.is_none() && focus_token.is_some();
+    let focus_token_js = focus_token.unwrap_or("");
+    let focus_button_html = if has_focus {
+        format!(
+            r#"<button id="open-app" class="btn-primary" type="button" onclick="openApp()">{btn_open}</button>"#
+        )
+    } else {
+        String::new()
+    };
+    let hint_html = if has_focus {
+        format!(r#"<div id="status" class="hint">{hint_default}</div>"#)
+    } else {
+        String::new()
+    };
+    let auto_script = if has_focus {
         "window.addEventListener('load', function () { triggerFocus(); });"
     } else {
         ""
@@ -1161,15 +1266,21 @@ fn render_callback_html(ui: &OAuthCallbackUiOptions, error: Option<&str>, auto_o
       <h1>{heading}</h1>
       <p>{body_msg}</p>
       <div class="actions">
-        <button id="open-app" class="btn-primary" type="button" onclick="openApp()">{btn_open}</button>
+        {focus_button_html}
         <button class="btn-secondary" type="button" onclick="window.close()">{btn_close}</button>
       </div>
-      <div id="status" class="hint">{hint_default}</div>
+      {hint_html}
     </section>
   </main>
   <script>
     function triggerFocus() {{
-      try {{ fetch('/focus', {{ method: 'POST', keepalive: true }}).catch(function () {{}}); }} catch (_) {{}}
+      try {{
+        fetch('/focus', {{
+          method: 'POST',
+          headers: {{ 'X-Hedgehog-Focus': '{focus_token_js}' }},
+          keepalive: true
+        }}).catch(function () {{}});
+      }} catch (_) {{}}
     }}
     function openApp() {{
       triggerFocus();
@@ -1183,20 +1294,33 @@ fn render_callback_html(ui: &OAuthCallbackUiOptions, error: Option<&str>, auto_o
     )
 }
 
-async fn serve_focus_requests(listener: TcpListener, on_focus: std::sync::Arc<dyn Fn() + Send + Sync>) {
+async fn serve_focus_requests(
+    listener: TcpListener,
+    on_focus: std::sync::Arc<dyn Fn() + Send + Sync>,
+    expected_token: String,
+) {
     while let Ok((mut socket, _)) = listener.accept().await {
         let Some(req) = read_http_head(&mut socket).await else {
             continue;
         };
-        let first_line = req.lines().next().unwrap_or("");
-        if first_line.contains("/focus") {
+        let mut lines = req.lines();
+        let first_line = lines.next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+        let token_matches = lines.any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("x-hedgehog-focus") && v.trim() == expected_token
+            })
+        });
+        if method == "POST" && path == "/focus" && token_matches {
             on_focus();
             let _ = socket
-                .write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
         } else {
             let _ = socket
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
         }
     }

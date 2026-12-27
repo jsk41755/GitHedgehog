@@ -35,7 +35,7 @@ alter table public.profiles alter column auth_provider set default 'github';
 alter table public.profiles add constraint profiles_auth_provider_check check (auth_provider = 'github') not valid;
 
 alter table public.profiles enable row level security;
-revoke all on table public.profiles from anon;
+revoke all on table public.profiles from public, anon;
 revoke delete on table public.profiles from authenticated;
 grant select, insert, update on table public.profiles to authenticated;
 
@@ -72,11 +72,15 @@ create table if not exists public.workspaces (
   updated_at bigint not null
 );
 
+alter table public.workspaces drop constraint if exists workspaces_repo_paths_array_check;
+alter table public.workspaces add constraint workspaces_repo_paths_array_check
+  check (jsonb_typeof(repo_paths) = 'array') not valid;
+
 create index if not exists idx_workspaces_user_updated
   on public.workspaces (user_id, updated_at desc);
 
 alter table public.workspaces enable row level security;
-revoke all on table public.workspaces from anon;
+revoke all on table public.workspaces from public, anon;
 grant select, insert, update, delete on table public.workspaces to authenticated;
 
 drop policy if exists "workspaces_google_owner_select" on public.workspaces;
@@ -130,13 +134,14 @@ alter table public.cloud_patches drop constraint if exists cloud_patches_share_c
 create unique index if not exists idx_cloud_patches_author_share_code
   on public.cloud_patches (author_id, share_code);
 
-create index if not exists idx_cloud_patches_created
-  on public.cloud_patches (created_at desc);
-create index if not exists idx_cloud_patches_author
-  on public.cloud_patches (author_id);
+-- Composite index matches `WHERE author_id = $1 ORDER BY created_at DESC LIMIT 50`
+drop index if exists public.idx_cloud_patches_created;
+drop index if exists public.idx_cloud_patches_author;
+create index if not exists idx_cloud_patches_author_created
+  on public.cloud_patches (author_id, created_at desc);
 
 alter table public.cloud_patches enable row level security;
-revoke all on table public.cloud_patches from anon;
+revoke all on table public.cloud_patches from public, anon;
 grant select, insert, update, delete on table public.cloud_patches to authenticated;
 
 drop policy if exists "cloud_patches_google_read" on public.cloud_patches;

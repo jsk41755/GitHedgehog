@@ -4615,16 +4615,27 @@ impl GitHedgehogApp {
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
         self.is_signing_in = false;
-        let token_to_revoke = self
-            .auth_session
-            .as_ref()
-            .filter(|s| !s.is_offline_local)
-            .map(|s| s.access_token.clone());
         let cfg = self.backend_config.clone();
+        let cloud = CloudClient::new(cfg.clone());
+        // Resolve the latest token (which may have been rotated in OS Keyring) and clear
+        // keyring synchronously BEFORE returning to LoginGate so an immediate re-login can never race.
+        let token_to_revoke = cloud
+            .load_persisted_session()
+            .filter(|s| !s.is_offline_local && !s.access_token.is_empty())
+            .map(|s| s.access_token)
+            .or_else(|| {
+                self.auth_session
+                    .as_ref()
+                    .filter(|s| !s.is_offline_local && !s.access_token.is_empty())
+                    .map(|s| s.access_token.clone())
+            });
+        cloud.sign_out();
+
         let rt_out = Arc::clone(&self.runtime);
         rt_out.spawn(async move {
+            CloudClient::cancel_active_oauth().await;
             CloudClient::new(cfg)
-                .sign_out_with_revoke(token_to_revoke.as_deref())
+                .revoke_remote_session(token_to_revoke.as_deref())
                 .await;
         });
 
@@ -4815,8 +4826,10 @@ impl GitHedgehogApp {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    CloudClient::new(cfg).save_workspace(&session, &ws).await?;
-                    anyhow::Ok(ws)
+                    let client = CloudClient::new(cfg);
+                    let fresh = client.ensure_fresh_session(&session).await?;
+                    client.save_workspace(&fresh, &ws).await?;
+                    anyhow::Ok((ws, fresh))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -4824,7 +4837,10 @@ impl GitHedgehogApp {
                     return;
                 }
                 match res {
-                    Ok(Ok(saved)) => {
+                    Ok(Ok((saved, fresh))) => {
+                        if !local {
+                            app.auth_session = Some(fresh);
+                        }
                         app.workspaces.insert(0, saved);
                         let msg = if local {
                             app.language
@@ -4850,6 +4866,7 @@ impl GitHedgehogApp {
             return;
         };
         let paths = ws.repo_paths.clone();
+        let paths_for_refresh = paths.clone();
         let gh_u = self.github_username.clone();
         let gh_t = self.github_token.clone();
         self.begin_busy(format!("Batch fetching {} repos...", paths.len()), cx);
@@ -4873,7 +4890,17 @@ impl GitHedgehogApp {
                 .unwrap_or(0);
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                app.refresh_active_repo(cx);
+                let mut refreshed_any = false;
+                for p in &paths_for_refresh {
+                    let root = PathBuf::from(p);
+                    if app.open_repos.iter().any(|r| r.engine.repo_path == root) {
+                        app.refresh_repo_by_path(&root, cx);
+                        refreshed_any = true;
+                    }
+                }
+                if !refreshed_any {
+                    app.refresh_active_repo(cx);
+                }
                 app.notify_toast(
                     ToastKind::Success,
                     format!("Batch fetched {count} repositories"),
@@ -4886,20 +4913,17 @@ impl GitHedgehogApp {
 
     pub fn publish_cloud_patch(&mut self, title: String, desc: String, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else {
-            self.notify_toast(ToastKind::Error, "Open a repository first", cx);
+            self.notify_toast(
+                ToastKind::Error,
+                self.language
+                    .t("Open a repository first", "먼저 저장소를 열어 주세요"),
+                cx,
+            );
             return;
         };
-        let patch_content = match repo.engine.export_wip_patch() {
-            Ok(p) if !p.trim().is_empty() => p,
-            _ => {
-                self.notify_toast(
-                    ToastKind::Error,
-                    "No working-tree diff to package into a Cloud Patch",
-                    cx,
-                );
-                return;
-            }
-        };
+        let engine = repo.engine.clone();
+        let repo_name = repo.summary.name.clone();
+        let base_branch = repo.summary.head_branch.clone().unwrap_or_else(|| "HEAD".into());
 
         let id = uuid::Uuid::new_v4().to_string();
         let share_code = format!("HEDGE-{}", id[..8].to_uppercase());
@@ -4908,43 +4932,55 @@ impl GitHedgehogApp {
             .clone()
             .unwrap_or_else(AuthSession::offline_local);
 
-        let record = CloudPatchRecord {
-            id,
-            share_code,
-            title: if title.trim().is_empty() {
-                "WIP Cloud Patch".into()
-            } else {
-                title.trim().to_string()
-            },
-            description: desc,
-            repo_name: repo.summary.name.clone(),
-            base_branch: repo.summary.head_branch.clone().unwrap_or_else(|| "HEAD".into()),
-            author_id: session.user_id.clone(),
-            author_email: session.email.clone(),
-            patch_content,
-            created_at: chrono::Utc::now().timestamp(),
-        };
-
         self.modal = ModalKind::None;
         let attempt_id = self.auth_attempt_id;
         let local = session.is_offline_local;
         let cfg = self.backend_config.clone();
+        self.begin_busy(self.language.t("Saving patch...", "패치를 저장하는 중..."), cx);
         let rt = Arc::clone(&self.runtime);
+        let rt_inner = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    CloudClient::new(cfg)
-                        .create_cloud_patch(&session, &record)
-                        .await?;
-                    anyhow::Ok(record)
+                    let patch_content = rt_inner
+                        .spawn_blocking(move || engine.export_wip_patch())
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Export task error: {e}"))??;
+                    if patch_content.trim().is_empty() {
+                        anyhow::bail!("No working-tree diff to package into a Cloud Patch");
+                    }
+                    let record = CloudPatchRecord {
+                        id,
+                        share_code,
+                        title: if title.trim().is_empty() {
+                            "WIP Cloud Patch".into()
+                        } else {
+                            title.trim().to_string()
+                        },
+                        description: desc,
+                        repo_name,
+                        base_branch,
+                        author_id: session.user_id.clone(),
+                        author_email: session.email.clone(),
+                        patch_content,
+                        created_at: chrono::Utc::now().timestamp(),
+                    };
+                    let client = CloudClient::new(cfg);
+                    let fresh = client.ensure_fresh_session(&session).await?;
+                    client.create_cloud_patch(&fresh, &record).await?;
+                    anyhow::Ok((record, fresh))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                app.end_busy();
                 if app.auth_attempt_id != attempt_id {
                     return;
                 }
                 match res {
-                    Ok(Ok(saved)) => {
+                    Ok(Ok((saved, fresh))) => {
+                        if !local {
+                            app.auth_session = Some(fresh);
+                        }
                         app.cloud_patches.insert(0, saved);
                         let msg = if local {
                             app.language
@@ -5047,16 +5083,19 @@ impl GitHedgehogApp {
         let attempt_id = self.auth_attempt_id;
         let id_del = id.clone();
         self.begin_busy(self.language.t("Deleting...", "삭제 중..."), cx);
+        let local = session.is_offline_local;
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
                     let client = CloudClient::new(cfg);
+                    let fresh = client.ensure_fresh_session(&session).await?;
                     if is_workspace {
-                        client.delete_workspace(&session, &id_del).await
+                        client.delete_workspace(&fresh, &id_del).await?;
                     } else {
-                        client.delete_cloud_patch(&session, &id_del).await
+                        client.delete_cloud_patch(&fresh, &id_del).await?;
                     }
+                    anyhow::Ok(fresh)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -5065,7 +5104,10 @@ impl GitHedgehogApp {
                     return;
                 }
                 match res {
-                    Ok(Ok(())) => {
+                    Ok(Ok(fresh)) => {
+                        if !local {
+                            app.auth_session = Some(fresh);
+                        }
                         if is_workspace {
                             app.workspaces.retain(|w| w.id != id);
                             app.notify_toast(
