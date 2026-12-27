@@ -2,7 +2,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -10,22 +10,54 @@ use std::thread;
 const MAX_SCROLLBACK_LINES: usize = 2000;
 /// Cap single line length so carriage-return progress output or huge single-line dumps cannot OOM.
 const MAX_LINE_BYTES: usize = 8192;
+/// Cap OSC/DCS/APC string sequences so an unterminated escape can never swallow all future output.
+const MAX_ESCAPE_SEQ_LEN: usize = 4096;
 
 pub struct TerminalSession {
     pub id: String,
     pub title: String,
     pub cwd: PathBuf,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
+    #[cfg(unix)]
+    child_pid: Option<u32>,
+    #[cfg(target_os = "windows")]
+    job_object: Option<WindowsJobObject>,
     buffer: Arc<Mutex<TerminalBuffer>>,
     version: Arc<AtomicU64>,
+    exited: Arc<AtomicBool>,
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        // Terminate entire descendant process tree first:
+        // - Windows: closing the Job Object handle kills the shell and all child processes atomically.
+        // - Unix: sending SIGKILL to `-pgid` kills the entire PTY process group (shell + grandchildren).
+        #[cfg(target_os = "windows")]
+        {
+            self.job_object.take();
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.child_pid
+            && pid > 1
+        {
+            // SAFETY: POSIX `kill(-pgid, SIGKILL)` terminates the child's own PTY session process group.
+            unsafe {
+                unix_kill(-(pid as i32), 9);
+            }
+        }
+
+        // Release writer/master handles so the background reader thread gets EOF immediately.
+        if let Ok(mut w) = self.writer.lock() {
+            w.take();
+        }
+        if let Ok(mut m) = self.master.lock() {
+            m.take();
+        }
+
         // Kill and reap the child process on a short background thread so closing a terminal
-        // or repo tab never leaks OS shells, PTY pairs, or `<defunct>` zombies and never blocks UI.
+        // or repo tab never leaks OS shells or `<defunct>` zombies and never blocks the UI thread.
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()
         {
@@ -33,6 +65,134 @@ impl Drop for TerminalSession {
                 let _ = child.kill();
                 let _ = child.wait();
             });
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn unix_kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsJobObject {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for WindowsJobObject {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for WindowsJobObject {}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsJobObject {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                win_job::CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_job {
+    use std::ffi::c_void;
+
+    pub(super) const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    pub(super) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub(super) const PROCESS_SET_QUOTA: u32 = 0x0100;
+    pub(super) const PROCESS_TERMINATE: u32 = 0x0001;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct JobObjectBasicLimitInformation {
+        pub per_process_user_time_limit: i64,
+        pub per_job_user_time_limit: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set_size: usize,
+        pub maximum_working_set_size: usize,
+        pub active_process_limit: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct IoCounters {
+        pub read_operation_count: u64,
+        pub write_operation_count: u64,
+        pub other_operation_count: u64,
+        pub read_transfer_count: u64,
+        pub write_transfer_count: u64,
+        pub other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct JobObjectExtendedLimitInformation {
+        pub basic_limit_information: JobObjectBasicLimitInformation,
+        pub io_info: IoCounters,
+        pub process_memory_limit: usize,
+        pub job_memory_limit: usize,
+        pub peak_process_memory_used: usize,
+        pub peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub(super) fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
+        pub(super) fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        pub(super) fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        pub(super) fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        pub(super) fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) fn create_kill_on_close_job() -> Option<super::WindowsJobObject> {
+        // SAFETY: Valid Win32 Job Object creation and configuration with exact `#[repr(C)]` layout.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&raw const info).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(super::WindowsJobObject { handle: job })
+        }
+    }
+
+    pub(super) fn assign_pid(job: &super::WindowsJobObject, pid: u32) -> bool {
+        // SAFETY: Opens target PID with minimal quota/terminate rights, assigns to job, and closes handle.
+        unsafe {
+            let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc.is_null() {
+                return false;
+            }
+            let ok = AssignProcessToJobObject(job.handle, proc) != 0;
+            CloseHandle(proc);
+            ok
         }
     }
 }
@@ -56,6 +216,10 @@ struct TerminalBuffer {
     pending_cr: bool,
     pending_utf8: Vec<u8>,
     ansi: AnsiState,
+    csi_buf: String,
+    seq_len: usize,
+    last_row: Option<usize>,
+    cached_snapshot: Option<Arc<Vec<String>>>,
 }
 
 impl TerminalBuffer {
@@ -66,7 +230,15 @@ impl TerminalBuffer {
             pending_cr: false,
             pending_utf8: Vec::new(),
             ansi: AnsiState::Normal,
+            csi_buf: String::with_capacity(32),
+            seq_len: 0,
+            last_row: None,
+            cached_snapshot: None,
         }
+    }
+
+    fn invalidate(&mut self) {
+        self.cached_snapshot = None;
     }
 
     fn push_raw_bytes(&mut self, bytes: &[u8]) {
@@ -99,7 +271,8 @@ impl TerminalBuffer {
                         offset += valid_len;
                     }
                     if let Some(err_len) = err.error_len() {
-                        self.push_plain_char('\u{FFFD}');
+                        // Route replacement char through `feed_str` so it respects active ANSI state.
+                        self.feed_str("\u{FFFD}");
                         offset += err_len;
                     } else {
                         // Incomplete multi-byte UTF-8 codepoint at end of chunk: carry over to next read.
@@ -109,33 +282,171 @@ impl TerminalBuffer {
                 }
             }
         }
+        self.invalidate();
+    }
+
+    fn flush_current_line(&mut self) {
+        self.pending_cr = false;
+        let completed = std::mem::take(&mut self.current_line);
+        if self.lines.len() >= MAX_SCROLLBACK_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(completed);
+    }
+
+    fn dispatch_csi(&mut self, final_ch: char) {
+        let params = self.csi_buf.trim_start_matches(['?', '>', '!', '<', '=']);
+        let first_param = || -> usize {
+            params
+                .split(';')
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        match final_ch {
+            // Cursor Forward: Windows ConPTY encodes horizontal spacing as `ESC[nC`
+            'C' => {
+                let n = first_param().clamp(1, 200);
+                if self.pending_cr {
+                    self.current_line.clear();
+                    self.pending_cr = false;
+                }
+                let avail = MAX_LINE_BYTES.saturating_sub(self.current_line.len());
+                for _ in 0..n.min(avail) {
+                    self.current_line.push(' ');
+                }
+            }
+            // Erase in Line
+            'K' => {
+                let mode = first_param();
+                if mode == 2 || self.pending_cr {
+                    self.current_line.clear();
+                    self.pending_cr = false;
+                }
+            }
+            // Erase Display (`ESC[2J` / `ESC[3J` — e.g. `clear` / `cls`)
+            'J' => {
+                let mode = first_param();
+                if mode == 2 || mode == 3 {
+                    self.lines.clear();
+                    self.current_line.clear();
+                    self.pending_cr = false;
+                    self.last_row = None;
+                }
+            }
+            // Cursor Position (`ESC[row;colH` / `f`): emit newline when ConPTY advances rows
+            'H' | 'f' => {
+                let mut parts = params.split(';');
+                let row = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let col = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                if let Some(prev_row) = self.last_row {
+                    if row > prev_row && !self.current_line.is_empty() {
+                        self.flush_current_line();
+                    } else if row == prev_row && col == 1 && !self.current_line.is_empty() {
+                        self.pending_cr = true;
+                    }
+                }
+                self.last_row = Some(row);
+            }
+            // Cursor Down / Next Line
+            'B' | 'E' => {
+                if !self.current_line.is_empty() {
+                    self.flush_current_line();
+                }
+            }
+            // Cursor Horizontal Absolute (`ESC[nG`)
+            'G' => {
+                let col = first_param().max(1);
+                if col == 1 {
+                    self.pending_cr = true;
+                } else {
+                    if self.pending_cr {
+                        self.current_line.clear();
+                        self.pending_cr = false;
+                    }
+                    let cur_chars = self.current_line.chars().count();
+                    if col - 1 > cur_chars {
+                        let pad = (col - 1 - cur_chars).min(200);
+                        let avail = MAX_LINE_BYTES.saturating_sub(self.current_line.len());
+                        for _ in 0..pad.min(avail) {
+                            self.current_line.push(' ');
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn feed_str(&mut self, s: &str) {
         for ch in s.chars() {
+            // CAN (0x18) / SUB (0x1A) abort any active ANSI control sequence immediately.
+            if matches!(ch, '\x18' | '\x1a') && !matches!(self.ansi, AnsiState::Normal) {
+                self.ansi = AnsiState::Normal;
+                self.csi_buf.clear();
+                self.seq_len = 0;
+                continue;
+            }
             match self.ansi {
-                AnsiState::Normal => {
-                    if ch == '\x1b' {
-                        self.ansi = AnsiState::Esc;
-                    } else {
-                        self.push_plain_char(ch);
+                AnsiState::Normal => match ch {
+                    '\x1b' => self.ansi = AnsiState::Esc,
+                    '\u{009B}' => {
+                        self.csi_buf.clear();
+                        self.ansi = AnsiState::Csi;
                     }
-                }
+                    '\u{009D}' => {
+                        self.seq_len = 0;
+                        self.ansi = AnsiState::Osc;
+                    }
+                    '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
+                        self.seq_len = 0;
+                        self.ansi = AnsiState::StringSeq;
+                    }
+                    _ => self.push_plain_char(ch),
+                },
                 AnsiState::Esc => match ch {
-                    '[' => self.ansi = AnsiState::Csi,
-                    ']' => self.ansi = AnsiState::Osc,
-                    '(' | ')' | '*' | '+' => self.ansi = AnsiState::Charset,
-                    'P' | '_' | '^' => self.ansi = AnsiState::StringSeq,
+                    '[' => {
+                        self.csi_buf.clear();
+                        self.ansi = AnsiState::Csi;
+                    }
+                    ']' => {
+                        self.seq_len = 0;
+                        self.ansi = AnsiState::Osc;
+                    }
+                    '(' | ')' | '*' | '+' | '#' | '%' | '-' | '.' | '/' => {
+                        self.ansi = AnsiState::Charset;
+                    }
+                    'P' | '_' | '^' | 'X' => {
+                        self.seq_len = 0;
+                        self.ansi = AnsiState::StringSeq;
+                    }
                     _ => self.ansi = AnsiState::Normal,
                 },
                 AnsiState::Csi => {
                     if ('@'..='~').contains(&ch) {
+                        self.dispatch_csi(ch);
+                        self.csi_buf.clear();
                         self.ansi = AnsiState::Normal;
+                    } else if ch == '\x1b' {
+                        self.csi_buf.clear();
+                        self.ansi = AnsiState::Esc;
+                    } else if self.csi_buf.len() < 64 {
+                        self.csi_buf.push(ch);
                     }
                 }
                 AnsiState::Osc => {
-                    if ch == '\x07' {
+                    self.seq_len += 1;
+                    if ch == '\x07' || ch == '\u{009C}' || self.seq_len > MAX_ESCAPE_SEQ_LEN {
                         self.ansi = AnsiState::Normal;
+                        self.seq_len = 0;
                     } else if ch == '\x1b' {
                         self.ansi = AnsiState::OscEsc;
                     }
@@ -143,6 +454,7 @@ impl TerminalBuffer {
                 AnsiState::OscEsc => {
                     if ch == '\\' {
                         self.ansi = AnsiState::Normal;
+                        self.seq_len = 0;
                     } else if ch != '\x1b' {
                         self.ansi = AnsiState::Osc;
                     }
@@ -151,13 +463,18 @@ impl TerminalBuffer {
                     self.ansi = AnsiState::Normal;
                 }
                 AnsiState::StringSeq => {
-                    if ch == '\x1b' {
+                    self.seq_len += 1;
+                    if ch == '\u{009C}' || self.seq_len > MAX_ESCAPE_SEQ_LEN {
+                        self.ansi = AnsiState::Normal;
+                        self.seq_len = 0;
+                    } else if ch == '\x1b' {
                         self.ansi = AnsiState::StringEsc;
                     }
                 }
                 AnsiState::StringEsc => {
                     if ch == '\\' {
                         self.ansi = AnsiState::Normal;
+                        self.seq_len = 0;
                     } else if ch != '\x1b' {
                         self.ansi = AnsiState::StringSeq;
                     }
@@ -172,12 +489,7 @@ impl TerminalBuffer {
                 self.pending_cr = true;
             }
             '\n' => {
-                self.pending_cr = false;
-                let completed = std::mem::take(&mut self.current_line);
-                if self.lines.len() >= MAX_SCROLLBACK_LINES {
-                    self.lines.pop_front();
-                }
-                self.lines.push_back(completed);
+                self.flush_current_line();
             }
             '\u{0008}' => {
                 self.pending_cr = false;
@@ -197,18 +509,39 @@ impl TerminalBuffer {
         }
     }
 
-    fn snapshot(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.lines.iter().cloned().collect();
+    fn line_count(&self) -> usize {
+        self.lines.len() + usize::from(!self.current_line.is_empty())
+    }
+
+    fn snapshot_arc(&mut self) -> Arc<Vec<String>> {
+        if let Some(ref cached) = self.cached_snapshot {
+            return Arc::clone(cached);
+        }
+        let mut out: Vec<String> = Vec::with_capacity(self.line_count());
+        out.extend(self.lines.iter().cloned());
         if !self.current_line.is_empty() {
             out.push(self.current_line.clone());
         }
-        out
+        let arc = Arc::new(out);
+        self.cached_snapshot = Some(Arc::clone(&arc));
+        arc
+    }
+
+    #[cfg(test)]
+    fn snapshot(&mut self) -> Vec<String> {
+        (*self.snapshot_arc()).clone()
     }
 
     fn clear(&mut self) {
         self.lines.clear();
         self.current_line.clear();
         self.pending_cr = false;
+        self.pending_utf8.clear();
+        self.ansi = AnsiState::Normal;
+        self.csi_buf.clear();
+        self.seq_len = 0;
+        self.last_row = None;
+        self.cached_snapshot = None;
     }
 }
 
@@ -228,6 +561,14 @@ impl TerminalSession {
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
 
+        let child_pid_opt = child.process_id();
+        #[cfg(target_os = "windows")]
+        let job_object = child_pid_opt.and_then(|pid| {
+            let job = win_job::create_kill_on_close_job()?;
+            let _ = win_job::assign_pid(&job, pid);
+            Some(job)
+        });
+
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
 
@@ -235,8 +576,12 @@ impl TerminalSession {
         let bg_buf = Arc::clone(&buffer);
         let version = Arc::new(AtomicU64::new(1));
         let bg_ver = Arc::clone(&version);
+        let exited = Arc::new(AtomicBool::new(false));
+        let bg_exited = Arc::clone(&exited);
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let bg_child = Arc::clone(&child_arc);
 
-        thread::spawn(move || {
+        thread::Builder::new().name("pty-reader".into()).spawn(move || {
             let mut chunk = [0u8; 4096];
             loop {
                 match reader.read(&mut chunk) {
@@ -249,17 +594,30 @@ impl TerminalSession {
                     }
                 }
             }
-        });
+            bg_exited.store(true, Ordering::Release);
+            bg_ver.fetch_add(1, Ordering::Release);
+            // Reap exited child promptly on EOF so normal `exit` leaves zero zombies.
+            if let Ok(mut guard) = bg_child.lock()
+                && let Some(mut c) = guard.take()
+            {
+                let _ = c.wait();
+            }
+        })?;
 
         Ok(Self {
             id: id.into(),
             title: title.into(),
             cwd,
-            writer: Arc::new(Mutex::new(writer)),
-            master: Arc::new(Mutex::new(pair.master)),
-            child: Arc::new(Mutex::new(Some(child))),
+            writer: Arc::new(Mutex::new(Some(writer))),
+            master: Arc::new(Mutex::new(Some(pair.master))),
+            child: child_arc,
+            #[cfg(unix)]
+            child_pid: child_pid_opt,
+            #[cfg(target_os = "windows")]
+            job_object,
             buffer,
             version,
+            exited,
         })
     }
 
@@ -267,13 +625,21 @@ impl TerminalSession {
         self.version.load(Ordering::Acquire)
     }
 
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
     pub fn send_command(&self, command: &str) -> anyhow::Result<()> {
-        let mut w = self
+        let mut guard = self
             .writer
             .lock()
             .map_err(|_| anyhow::anyhow!("PTY lock poisoned"))?;
+        let w = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Terminal session closed"))?;
+        // Windows ConPTY treats `\r` as Enter; sending `\r\n` double-submits in PowerShell/PSReadLine.
         #[cfg(target_os = "windows")]
-        write!(w, "{command}\r\n")?;
+        write!(w, "{command}\r")?;
         #[cfg(not(target_os = "windows"))]
         writeln!(w, "{command}")?;
         w.flush()?;
@@ -281,17 +647,22 @@ impl TerminalSession {
     }
 
     pub fn write_raw(&self, input: &str) -> anyhow::Result<()> {
-        let mut w = self
+        let mut guard = self
             .writer
             .lock()
             .map_err(|_| anyhow::anyhow!("PTY lock poisoned"))?;
+        let w = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Terminal session closed"))?;
         w.write_all(input.as_bytes())?;
         w.flush()?;
         Ok(())
     }
 
     pub fn resize(&self, rows: u16, cols: u16) {
-        if let Ok(m) = self.master.lock() {
+        if let Ok(guard) = self.master.lock()
+            && let Some(m) = guard.as_ref()
+        {
             let _ = m.resize(PtySize {
                 rows: rows.max(4),
                 cols: cols.max(20),
@@ -301,8 +672,22 @@ impl TerminalSession {
         }
     }
 
+    /// Returns a cached `Arc<Vec<String>>` snapshot (zero deep copies across repaints
+    /// when terminal output has not changed).
+    pub fn lines_arc(&self) -> Arc<Vec<String>> {
+        self.buffer
+            .lock()
+            .map(|mut b| b.snapshot_arc())
+            .unwrap_or_else(|_| Arc::new(Vec::new()))
+    }
+
+    /// O(1) line count without cloning scrollback buffers (use in polling timers).
+    pub fn line_count(&self) -> usize {
+        self.buffer.lock().map(|b| b.line_count()).unwrap_or(0)
+    }
+
     pub fn lines(&self) -> Vec<String> {
-        self.buffer.lock().map(|b| b.snapshot()).unwrap_or_default()
+        (*self.lines_arc()).clone()
     }
 
     pub fn clear(&self) {
@@ -313,21 +698,50 @@ impl TerminalSession {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn find_in_path(exe: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(exe).is_file()))
+}
+
 fn default_shell_command() -> CommandBuilder {
     #[cfg(target_os = "windows")]
-    {
-        let mut cmd = CommandBuilder::new("powershell.exe");
-        cmd.arg("-NoLogo");
-        cmd
-    }
+    let mut cmd = {
+        let shell = if find_in_path("pwsh.exe") {
+            "pwsh.exe"
+        } else {
+            "powershell.exe"
+        };
+        let mut c = CommandBuilder::new(shell);
+        c.args([
+            "-NoLogo",
+            "-NoExit",
+            "-Command",
+            "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding",
+        ]);
+        c
+    };
     #[cfg(not(target_os = "windows"))]
-    {
+    let mut cmd = {
         let shell = std::env::var("SHELL")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "/bin/bash".into());
+            .filter(|s| !s.trim().is_empty() && std::path::Path::new(s).exists())
+            .or_else(|| {
+                std::path::Path::new("/bin/bash")
+                    .exists()
+                    .then(|| "/bin/bash".into())
+            })
+            .unwrap_or_else(|| "/bin/sh".into());
         CommandBuilder::new(shell)
-    }
+    };
+    // Prevent interactive pagers (`less`/`more`) from hanging the scrollback view,
+    // and standardize UTF-8 output.
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("GIT_PAGER", "cat");
+    cmd.env("PAGER", "cat");
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("NO_COLOR", "1");
+    cmd
 }
 
 #[cfg(test)]
@@ -364,5 +778,30 @@ mod tests {
         let huge = vec![b'x'; MAX_LINE_BYTES + 4096];
         buf.push_raw_bytes(&huge);
         assert_eq!(buf.current_line.len(), MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn handles_conpty_csi_spacing_erase_clear_reset_and_arc_cache() {
+        let mut buf = TerminalBuffer::new();
+        // ConPTY cursor-forward spacing (`ESC[2C`), erase-line (`ESC[2K`), and row jump (`ESC[2;1H`)
+        buf.push_raw_bytes(b"junk\x1b[2Khello\x1b[2Cworld\x1b[1;1H\x1b[2;1Hnext\n");
+        let a1 = buf.snapshot_arc();
+        let a2 = buf.snapshot_arc();
+        assert!(Arc::ptr_eq(&a1, &a2), "snapshot_arc must reuse cached Arc");
+        assert_eq!(*a1, vec!["hello  world", "next"]);
+        assert_eq!(buf.line_count(), 2);
+
+        // Unterminated OSC must reset cleanly on clear()
+        buf.push_raw_bytes(b"\x1b]0;unterminated");
+        buf.clear();
+        buf.push_raw_bytes(b"after clear\n");
+        assert_eq!(buf.snapshot(), vec!["after clear"]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn creates_windows_kill_on_close_job_object() {
+        let job = win_job::create_kill_on_close_job();
+        assert!(job.is_some(), "Windows Job Object setup must succeed");
     }
 }
