@@ -1,6 +1,7 @@
 use crate::state::{GitHedgehogApp, WorkspaceView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hedgehog_core::RebaseAction;
 
@@ -15,6 +16,11 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
     let onto = repo.rebase_onto.clone();
     let items = repo.rebase_items.clone();
     let len = items.len();
+    let l = app.language;
+    let paused = repo.summary.state == hedgehog_core::RepoState::Rebasing;
+    let missing_subject = items
+        .iter()
+        .any(|i| i.action == RebaseAction::Reword && i.new_message.is_none());
 
     v_flex()
         .size_full()
@@ -60,28 +66,28 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                     h_flex()
                         .gap_1p5()
                         .child(
-                            Button::new("rb-continue")
+                            Button::new("rb-continue").disabled(!paused)
                                 .secondary()
                                 .xsmall()
                                 .label("Continue")
                                 .on_click(cx.listener(|this, _, _, cx| this.rebase_control("continue", cx))),
                         )
                         .child(
-                            Button::new("rb-skip")
+                            Button::new("rb-skip").disabled(!paused)
                                 .ghost()
                                 .xsmall()
                                 .label("Skip")
                                 .on_click(cx.listener(|this, _, _, cx| this.rebase_control("skip", cx))),
                         )
                         .child(
-                            Button::new("rb-abort")
+                            Button::new("rb-abort").disabled(!paused)
                                 .danger()
                                 .xsmall()
                                 .label("Abort")
                                 .on_click(cx.listener(|this, _, _, cx| this.rebase_control("abort", cx))),
                         )
                         .child(
-                            Button::new("rb-start")
+                            Button::new("rb-start").disabled(paused || missing_subject || items.is_empty())
                                 .primary()
                                 .xsmall()
                                 .label("Start Rebase")
@@ -108,6 +114,8 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                 .child("Click any action pill to cycle (pick → reword → squash → fixup → edit → drop), or reorder commits with ↑ / ↓."),
                         )
                         .children(items.into_iter().enumerate().map(|(idx, item)| {
+                            let subject = if item.action == RebaseAction::Reword { item.new_message.clone().unwrap_or(item.subject) } else { item.subject };
+                            let edit_subject = subject.clone();
                             let action_bg = match item.action {
                                 RebaseAction::Pick => p.accent_teal,
                                 RebaseAction::Reword => p.accent_purple,
@@ -136,7 +144,7 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                     Button::new(("rb-up", idx))
                                         .ghost()
                                         .xsmall()
-                                        .disabled(idx == 0)
+                                        .disabled(paused || idx == 0)
                                         .label("↑")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(r) = this.active_repo_mut()
@@ -151,7 +159,7 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                     Button::new(("rb-dn", idx))
                                         .ghost()
                                         .xsmall()
-                                        .disabled(idx + 1 >= len)
+                                        .disabled(paused || idx + 1 >= len)
                                         .label("↓")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(r) = this.active_repo_mut()
@@ -177,7 +185,7 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                 .text_color(rgb(0x0D111A))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(r) = this.active_repo_mut()
+                                    if !paused && let Some(r) = this.active_repo_mut()
                                         && let Some(it) = r.rebase_items.get_mut(idx)
                                     {
                                         it.action = it.action.next();
@@ -203,7 +211,16 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                 } else {
                                     p.text_primary
                                 })
-                                .child(item.subject),
+                                .child(subject),
+                        )
+                        .when(item.action == RebaseAction::Reword && !paused, |row| {
+                            row.child(Button::new(("reword",idx)).small().secondary().label(l.t("Edit subject","제목 변경"))
+                                .on_click(cx.listener(move |this,_,window,cx| {
+                                    this.modal_primary_input.update(cx, |s,cx| s.set_value(edit_subject.clone(),window,cx));
+                                    this.modal = crate::state::ModalKind::Reword { index: idx };
+                                    cx.notify();
+                                })))
+                        }
                         )
                 })),
                 ),

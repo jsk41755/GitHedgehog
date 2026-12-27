@@ -73,6 +73,9 @@ pub enum ModalKind {
     None,
     LoginGate,
     CloneRepo,
+    Reword {
+        index: usize,
+    },
     Push {
         root: PathBuf,
         branch: String,
@@ -2763,42 +2766,80 @@ impl GitHedgehogApp {
         let engine = repo.engine.clone();
         let onto = repo.rebase_onto.clone();
         let items = repo.rebase_items.clone();
-        match execute_interactive_rebase(&engine, &onto, &items) {
-            Ok(_) => {
-                if let Some(r) = self.active_repo_mut() {
-                    r.workspace_view = WorkspaceView::History;
-                }
-                self.refresh_active_repo(cx);
-                self.notify_toast(ToastKind::Success, "Interactive rebase completed!", cx);
-            }
-            Err(e) => {
-                self.refresh_active_repo(cx);
-                self.notify_toast(ToastKind::Error, format!("Rebase paused/failed: {e}"), cx);
-            }
-        }
+        self.run_rebase(move || execute_interactive_rebase(&engine, &onto, &items), cx);
     }
 
-    pub fn rebase_control(&mut self, action: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo() else {
-            return;
-        };
-        let res = match action {
-            "continue" => rebase_continue(&repo.engine),
-            "skip" => rebase_skip(&repo.engine),
-            _ => rebase_abort(&repo.engine),
-        };
-        match res {
-            Ok(_) => {
-                if action == "abort"
-                    && let Some(r) = self.active_repo_mut()
+    pub fn rebase_control(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else { return };
+        let engine = repo.engine.clone();
+        self.run_rebase(
+            move || match action {
+                "continue" => rebase_continue(&engine),
+                "skip" => rebase_skip(&engine),
+                _ => rebase_abort(&engine),
+            },
+            cx,
+        );
+    }
+
+    fn run_rebase(
+        &mut self,
+        action: impl FnOnce() -> hedgehog_core::Result<String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.active_repo() else { return };
+        let engine = repo.engine.clone();
+        let path = engine.repo_path.clone();
+        self.loading_repo_label = Some(self.language.t("Rebasing...", "리베이스 중...").into());
+        self.is_busy = true;
+        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn_blocking(move || {
+                    let result = action();
+                    (result, engine.detect_repo_state())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.loading_repo_label = None;
+                app.is_busy = false;
+                let l = app.language;
+                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == path)
+                    && let Ok((res, state)) = &result
                 {
-                    r.workspace_view = WorkspaceView::History;
+                    repo.summary.state = *state;
+                    if *state == hedgehog_core::RepoState::Rebasing {
+                        repo.workspace_view = WorkspaceView::InteractiveRebase;
+                    } else if res.is_ok() {
+                        repo.workspace_view = WorkspaceView::History;
+                        repo.rebase_items.clear();
+                        repo.rebase_onto.clear();
+                    }
                 }
-                self.refresh_active_repo(cx);
-                self.notify_toast(ToastKind::Success, format!("Rebase {action} succeeded"), cx);
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Rebase {action} failed: {e}"), cx),
-        }
+                if app.active_repo().is_some_and(|r| r.engine.repo_path == path) {
+                    app.refresh_active_repo(cx);
+                }
+                match result {
+                    Ok((Ok(_), hedgehog_core::RepoState::Rebasing)) => app.notify_toast(
+                        ToastKind::Info,
+                        l.t(
+                            "Rebase paused. Edit the commit, then continue.",
+                            "리베이스 일시 중지. 커밋을 수정한 후 계속하세요.",
+                        ),
+                        cx,
+                    ),
+                    Ok((Ok(_), _)) => app.notify_toast(
+                        ToastKind::Success,
+                        l.t("Rebase operation finished", "리베이스 작업이 끝났습니다"),
+                        cx,
+                    ),
+                    Ok((Err(e), _)) => app.notify_toast(ToastKind::Error, format!("Rebase: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Rebase: {e}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     // --- Stashes, GitFlow, Worktrees, Submodules, LFS ---

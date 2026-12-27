@@ -113,7 +113,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                     l.t("History", "히스토리"),
                     None,
                     false,
-                    view == WorkspaceView::History || view == WorkspaceView::InteractiveRebase,
+                    view == WorkspaceView::History,
                     p,
                     cx.listener(|this, _, _, cx| {
                         if let Some(r) = this.active_repo_mut() {
@@ -122,6 +122,23 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         cx.notify();
                     }),
                 ))
+                .when(repo.summary.state == hedgehog_core::RepoState::Rebasing, |el| {
+                    el.child(workspace_nav_row(
+                        "ws-rebase",
+                        "↻",
+                        l.t("Resume Rebase", "리베이스 계속하기"),
+                        None,
+                        true,
+                        view == WorkspaceView::InteractiveRebase,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(r) = this.active_repo_mut() {
+                                r.workspace_view = WorkspaceView::InteractiveRebase;
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                })
                 .child(workspace_nav_row(
                     "ws-search",
                     "⌕",

@@ -175,6 +175,28 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                 )
                 .into_any_element()
         }
+        ModalKind::Reword { index } => render_simple_input_modal(
+            app.language.t("Edit Commit Subject", "커밋 제목 변경"),
+            app.language.t(
+                "New subject (existing body is kept)",
+                "새 제목 (본문은 유지됩니다)",
+            ),
+            app.language.t("Apply", "적용"),
+            app,
+            cx,
+            move |this, value, _, cx| {
+                if !value.trim().is_empty()
+                    && let Some(item) = this
+                        .active_repo_mut()
+                        .and_then(|repo| repo.rebase_items.get_mut(index))
+                {
+                    item.new_message = Some(value.trim().to_owned());
+                    this.modal = ModalKind::None;
+                }
+                cx.notify();
+            },
+        )
+        .into_any_element(),
         ModalKind::LoginGate => render_login_gate(app, cx).into_any_element(),
         ModalKind::CloneRepo => render_clone_modal(app, cx).into_any_element(),
         ModalKind::MergeBranchPicker => render_merge_picker_modal(app, cx).into_any_element(),

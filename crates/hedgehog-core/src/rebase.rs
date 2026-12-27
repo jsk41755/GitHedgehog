@@ -1,144 +1,200 @@
 use crate::error::{HedgehogError, Result};
 use crate::git_exec::GitEngine;
-use crate::models::{RebaseAction, RebaseTodoItem};
+use crate::models::{RebaseAction, RebaseTodoItem, RepoState};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
-/// Lists commits between `onto` (exclusive) and `HEAD` (inclusive) in oldest-first order,
-/// ready for GUI Interactive Rebase editing.
+/// The GUI represents a linear todo, not Git's merge/label/reset instructions.
 pub fn plan_interactive_rebase(engine: &GitEngine, onto_ref: &str) -> Result<Vec<RebaseTodoItem>> {
     let range = format!("{onto_ref}..HEAD");
-    let out = engine.run_git(&["log", "--reverse", "--format=%H%x1f%h%x1f%s", &range])?;
+    let out = engine.run_git(&[
+        "log",
+        "--reverse",
+        "--topo-order",
+        "--no-show-signature",
+        "--no-notes",
+        "--format=%H%x1f%h%x1f%P%x1f%s",
+        "--end-of-options",
+        &range,
+        "--",
+    ])?;
     let mut items = Vec::new();
     for line in out.lines() {
-        let parts: Vec<&str> = line.split('\x1f').collect();
-        if parts.len() < 3 {
-            continue;
+        let parts: Vec<&str> = line.splitn(4, '\x1f').collect();
+        if parts.len() != 4 {
+            return Err(HedgehogError::Parse("Invalid rebase plan".into()));
+        }
+        if parts[2].split_ascii_whitespace().count() > 1 {
+            return Err(HedgehogError::InvalidOperation(
+                "This range contains a merge commit. Choose a base after the merge.".into(),
+            ));
         }
         items.push(RebaseTodoItem {
             action: RebaseAction::Pick,
             oid: parts[0].to_string(),
             short_oid: parts[1].to_string(),
-            subject: parts[2].to_string(),
+            subject: parts[3].to_string(),
             new_message: None,
         });
     }
     Ok(items)
 }
 
-/// Executes an automated non-interactive `git rebase -i <onto_ref>` using the user's
-/// edited GUI todo list (supports reorder, pick, reword, edit, squash, fixup, drop).
+fn validate_plan(engine: &GitEngine, onto: &str, items: &[RebaseTodoItem]) -> Result<()> {
+    if engine.detect_repo_state() != RepoState::Clean {
+        return Err(HedgehogError::InvalidOperation(
+            "Finish the current Git operation first".into(),
+        ));
+    }
+    let current = plan_interactive_rebase(engine, onto)?;
+    let mut pending = current
+        .iter()
+        .map(|item| item.oid.as_str())
+        .collect::<HashSet<_>>();
+    if items.len() != pending.len() || items.iter().any(|item| !pending.remove(item.oid.as_str())) {
+        return Err(HedgehogError::InvalidOperation(
+            "History changed. Reopen the rebase plan.".into(),
+        ));
+    }
+    let mut has_previous = false;
+    for item in items {
+        match item.action {
+            RebaseAction::Drop => continue,
+            RebaseAction::Squash | RebaseAction::Fixup if !has_previous => {
+                return Err(HedgehogError::InvalidOperation(
+                    "Squash and fixup require an earlier commit".into(),
+                ));
+            }
+            RebaseAction::Reword => {
+                let subject = item.new_message.as_deref().unwrap_or_default();
+                if subject.trim().is_empty() || subject.contains(['\n', '\r', '\0']) {
+                    return Err(HedgehogError::InvalidOperation(format!(
+                        "Enter a new subject for {}",
+                        item.short_oid
+                    )));
+                }
+            }
+            _ => {}
+        }
+        has_previous = true;
+    }
+    if !has_previous {
+        return Err(HedgehogError::InvalidOperation("Keep at least one commit".into()));
+    }
+    Ok(())
+}
+
+// Git invokes these fixed shell commands using its own shell on all platforms,
+// including Git for Windows. User text is never interpolated into a command.
+// Keep the messages in Git's per-worktree rebase directory, which survives
+// edit/conflict stops and is cleaned by Git on completion or abort.
+const SEQUENCE_EDITOR: &str = r#"sh -c '
+set -eu
+dir=$(dirname "$1")
+cp -R "$HEDGEHOG_PLAN/messages" "$dir/hedgehog-messages"
+cp "$HEDGEHOG_PLAN/todo" "$1"
+' --"#;
+
+// Only reword actions get a replacement message. Squash and conflict commits
+// must keep the message prepared by Git, independent of the number of rewords.
+const MESSAGE_EDITOR: &str = r#"sh -c '
+set -eu
+dir=$(git rev-parse --git-path rebase-merge)
+test -d "$dir/hedgehog-messages" || exit 0
+tail -n 1 "$dir/done" | while read -r action oid rest
+do
+    test "$action" = reword || exit 0
+    case "$oid" in ""|*[!0-9a-f]*) exit 1 ;; esac
+    cp "$dir/hedgehog-messages/$oid" "$1"
+done
+' --"#;
+
+struct PlanDir(PathBuf);
+
+impl Drop for PlanDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn execute_interactive_rebase(
     engine: &GitEngine,
     onto_ref: &str,
     items: &[RebaseTodoItem],
 ) -> Result<String> {
-    if items.is_empty() {
-        return Err(HedgehogError::InvalidOperation(
-            "Rebase todo list is empty".into(),
-        ));
-    }
-
-    let id = uuid::Uuid::new_v4();
-    let temp = std::env::temp_dir();
-    let todo_file = temp.join(format!("hedgehog_rebase_todo_{id}.txt"));
-
-    let mut todo_body = String::new();
+    let base = engine.run_git(&[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{onto_ref}^{{commit}}"),
+    ])?;
+    let onto = base.trim();
+    validate_plan(engine, onto, items)?;
+    let path = std::env::temp_dir().join(format!("hedgehog_rebase_{}", uuid::Uuid::new_v4()));
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    builder.create(&path)?;
+    let plan = PlanDir(path);
+    let messages = plan.0.join("messages");
+    std::fs::create_dir(&messages)?;
+    let mut todo = String::new();
     for item in items {
-        todo_body.push_str(&format!(
-            "{} {} {}\n",
-            item.action.keyword(),
-            item.oid,
-            item.subject
-        ));
+        // A validated OID and a fixed keyword suffice. Commit text does not
+        // belong in executable rebase instructions.
+        todo.push_str(&format!("{} {}\n", item.action.keyword(), item.oid));
+        if item.action == RebaseAction::Reword {
+            let subject = item.new_message.as_deref().unwrap_or_default().trim();
+            let body = engine.run_git(&[
+                "show",
+                "-s",
+                "--no-show-signature",
+                "--no-notes",
+                "--format=format:%b",
+                &item.oid,
+            ])?;
+            std::fs::write(messages.join(&item.oid), format!("{subject}\n\n{body}"))?;
+        }
     }
-    std::fs::write(&todo_file, &todo_body)?;
-
-    // Build a cross-platform sequence editor script that overwrites Git's todo file
-    #[cfg(target_os = "windows")]
-    let seq_editor_path = {
-        let p = temp.join(format!("hedgehog_seq_ed_{id}.cmd"));
-        let script = format!(
-            "@echo off\r\ncopy /Y \"{}\" \"%~1\" >nul\r\n",
-            todo_file.display()
-        );
-        std::fs::write(&p, script)?;
-        p
-    };
-
-    #[cfg(not(target_os = "windows"))]
-    let seq_editor_path = {
-        use std::os::unix::fs::PermissionsExt;
-        let p = temp.join(format!("hedgehog_seq_ed_{id}.sh"));
-        let script = format!("#!/bin/sh\ncp '{}' \"$1\"\n", todo_file.display());
-        std::fs::write(&p, script)?;
-        let mut perms = std::fs::metadata(&p)?.permissions();
-        perms.set_mode(0o700);
-        std::fs::set_permissions(&p, perms)?;
-        p
-    };
-
-    // Optional reword message handling if first reword item has a custom message
-    let reword_msg = items
-        .iter()
-        .find(|i| i.action == RebaseAction::Reword && i.new_message.is_some())
-        .and_then(|i| i.new_message.clone());
-
-    let msg_editor_path = if let Some(ref msg) = reword_msg {
-        let msg_file = temp.join(format!("hedgehog_reword_msg_{id}.txt"));
-        std::fs::write(&msg_file, msg)?;
-        #[cfg(target_os = "windows")]
-        let p = {
-            let p = temp.join(format!("hedgehog_msg_ed_{id}.cmd"));
-            std::fs::write(
-                &p,
-                format!("@echo off\r\ncopy /Y \"{}\" \"%~1\" >nul\r\n", msg_file.display()),
-            )?;
-            p
-        };
-        #[cfg(not(target_os = "windows"))]
-        let p = {
-            use std::os::unix::fs::PermissionsExt;
-            let p = temp.join(format!("hedgehog_msg_ed_{id}.sh"));
-            std::fs::write(&p, format!("#!/bin/sh\ncp '{}' \"$1\"\n", msg_file.display()))?;
-            let mut perms = std::fs::metadata(&p)?.permissions();
-            perms.set_mode(0o700);
-            std::fs::set_permissions(&p, perms)?;
-            p
-        };
-        Some((p, msg_file))
-    } else {
-        None
-    };
-
+    std::fs::write(plan.0.join("todo"), todo)?;
     let mut cmd = Command::new("git");
+    cmd.env("HEDGEHOG_PLAN", &plan.0)
+        .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
+        .args([
+            "-c",
+            "rebase.abbreviateCommands=false",
+            "-c",
+            "rebase.updateRefs=false",
+            "-c",
+            "rebase.rebaseMerges=false",
+            "rebase",
+            "-i",
+            "--no-autosquash",
+            onto,
+        ]);
+    run_rebase(engine, cmd)
+}
+
+fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x0800_0000);
-    cmd.current_dir(&engine.repo_path)
-        .env("GIT_SEQUENCE_EDITOR", &seq_editor_path)
-        .env("GIT_TERMINAL_PROMPT", "0");
-
-    if let Some((ref mp, _)) = msg_editor_path {
-        cmd.env("GIT_EDITOR", mp);
-    } else {
-        cmd.env("GIT_EDITOR", "true");
-    }
-
-    cmd.args(["rebase", "-i", onto_ref]);
-    let output = cmd.output()?;
-
-    let _ = std::fs::remove_file(&todo_file);
-    let _ = std::fs::remove_file(&seq_editor_path);
-    if let Some((mp, mf)) = msg_editor_path {
-        let _ = std::fs::remove_file(mp);
-        let _ = std::fs::remove_file(mf);
-    }
-
+    let output = cmd
+        .current_dir(&engine.repo_path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", MESSAGE_EDITOR)
+        .output()?;
     if !output.status.success() {
         return Err(HedgehogError::GitCommandFailed {
-            command: format!("git rebase -i {onto_ref}"),
+            command: "git rebase".into(),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
@@ -146,13 +202,95 @@ pub fn execute_interactive_rebase(
 }
 
 pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
-    engine.run_git(&["-c", "core.editor=true", "rebase", "--continue"])
+    let mut cmd = Command::new("git");
+    cmd.args(["rebase", "--continue"]);
+    run_rebase(engine, cmd)
 }
 
 pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
-    engine.run_git(&["rebase", "--skip"])
+    let mut cmd = Command::new("git");
+    cmd.args(["rebase", "--skip"]);
+    run_rebase(engine, cmd)
 }
 
 pub fn rebase_abort(engine: &GitEngine) -> Result<String> {
     engine.run_git(&["rebase", "--abort"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo() -> GitEngine {
+        let path = std::env::temp_dir().join(format!("hedgehog rebase {}", uuid::Uuid::new_v4()));
+        let engine = GitEngine::init_repo(path, "main").unwrap();
+        for (key, value) in [
+            ("user.name", "Hedgehog CI"),
+            ("user.email", "ci@git-hedgehog.app"),
+            ("commit.gpgSign", "false"),
+        ] {
+            engine.run_git(&["config", key, value]).unwrap();
+        }
+        for name in ["base", "one", "two", "three"] {
+            std::fs::write(engine.repo_path.join(name), name).unwrap();
+            engine.stage_all().unwrap();
+            engine
+                .commit(&format!("{name}\n\nbody {name}"), false, false)
+                .unwrap();
+        }
+        engine
+    }
+
+    #[test]
+    fn reword_subjects_remain_distinct_across_an_edit_stop() {
+        let engine = repo();
+        let mut items = plan_interactive_rebase(&engine, "HEAD~3").unwrap();
+        items[0].action = RebaseAction::Reword;
+        items[0].new_message = Some("새 제목 'one' $HOME".into());
+        items[1].action = RebaseAction::Edit;
+        items[2].action = RebaseAction::Reword;
+        items[2].new_message = Some("new three".into());
+        execute_interactive_rebase(&engine, "HEAD~3", &items).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+        rebase_continue(&engine).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+        let messages = engine
+            .run_git(&["log", "--reverse", "--format=%s%x1f%b", "HEAD~3..HEAD"])
+            .unwrap();
+        assert_eq!(
+            messages.lines().filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+            [
+                "새 제목 'one' $HOME\x1fbody one",
+                "two\x1fbody two",
+                "new three\x1fbody three",
+            ]
+        );
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn reject_incomplete_stale_and_merge_plans_before_rewriting() {
+        let engine = repo();
+        let head = engine.run_git(&["rev-parse", "HEAD"]).unwrap();
+        let mut items = plan_interactive_rebase(&engine, "HEAD~2").unwrap();
+        items[0].action = RebaseAction::Reword;
+        assert!(execute_interactive_rebase(&engine, "HEAD~2", &items).is_err());
+        items[0].action = RebaseAction::Squash;
+        assert!(execute_interactive_rebase(&engine, "HEAD~2", &items).is_err());
+        items[0].action = RebaseAction::Pick;
+        items[1] = items[0].clone();
+        assert!(execute_interactive_rebase(&engine, "HEAD~2", &items).is_err());
+        assert_eq!(engine.run_git(&["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+        engine.create_branch("side", Some("HEAD~1"), true).unwrap();
+        std::fs::write(engine.repo_path.join("side"), "side").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("side", false, false).unwrap();
+        engine.checkout("main").unwrap();
+        engine
+            .run_git(&["merge", "--no-ff", "--no-edit", "side"])
+            .unwrap();
+        assert!(plan_interactive_rebase(&engine, "HEAD~2").is_err());
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
 }
