@@ -15,6 +15,12 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
 fn main() {
+    // Package verification should not register a URL scheme or initialize the window system.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
+        println!("git-hedgehog {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     // If launched via `githedgehog://...` deep link while GitHedgehog is already open,
     // immediately restore/focus the existing window and exit cleanly without duplicating.
     if deeplink::handle_deeplink_handoff() {

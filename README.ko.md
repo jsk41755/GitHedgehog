@@ -59,6 +59,8 @@ Chromium/Electron을 번들하지 않고 Direct3D 11(Windows), Vulkan(Linux), Me
 
 태그(`v*`)가 푸시될 때마다 **GitHub Releases**에 OS별 실행 파일이 자동 배포됩니다.
 
+Git을 먼저 설치하고 `git --version`으로 실행 경로(`PATH`)를 확인하세요. Ubuntu `.deb` 패키지를 설치하면 Git도 함께 설치됩니다.
+
 - **Windows 10 / 11 (`x86_64`)**: `GitHedgehog-vX.Y.Z-windows-x86_64.zip` 압축 해제 후 `git-hedgehog.exe` 실행
 - **Ubuntu 22.04 LTS / 24.04 LTS (`x86_64`)**:
   ```bash
@@ -80,7 +82,7 @@ gh attestation verify <다운로드한_파일> --repo jsk41755/GitHedgehog
 
 ### Windows
 ```powershell
-cargo build --release --bin git-hedgehog
+cargo build --locked --release --bin git-hedgehog
 .\target\release\git-hedgehog.exe
 ```
 
@@ -93,14 +95,14 @@ sudo apt-get update && sudo apt-get install -y \
   libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
   libsecret-1-dev libdbus-1-dev
 
-cargo build --release --bin git-hedgehog
+cargo build --locked --release --bin git-hedgehog
 ./target/release/git-hedgehog
 ```
 
 ### macOS
 ```bash
 xcode-select --install
-cargo build --release --bin git-hedgehog
+cargo build --locked --release --bin git-hedgehog
 ./target/release/git-hedgehog
 ```
 
@@ -109,6 +111,8 @@ cargo build --release --bin git-hedgehog
 ## 태그 기반 GitHub Actions 자동 배포 및 코드 서명
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml)에 멀티 OS 빌드, 빌드 증명(Attestation), 선택적 OS 코드 서명 및 릴리스 자동화 파이프라인이 구성되어 있습니다.
+
+`Cargo.toml`의 워크스페이스 버전을 변경한 뒤 `cargo check --workspace`로 `Cargo.lock`을 갱신하고 두 파일을 커밋하세요. 릴리스 태그는 이 버전에 `v`를 붙인 값과 일치해야 합니다. 배포 전에 전체 워크스페이스 테스트, 압축 파일 검사, 깨끗한 Ubuntu 컨테이너에서 `.deb` 설치, 호스트 아키텍처에서 `--version` 실행을 확인합니다.
 
 ```bash
 git tag -a v0.1.0 -m "Release v0.1.0"

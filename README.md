@@ -77,6 +77,8 @@ Instead of bundling Chromium/Node.js, GitHedgehog renders directly on Direct3D 1
 
 Pre-built binaries are published automatically on the **GitHub Releases** page for every tagged version (`v*`).
 
+Install Git and run `git --version` to check that it is on your `PATH`. The Ubuntu `.deb` package installs Git automatically.
+
 ### Windows (10 / 11, `x86_64`)
 1. Download `GitHedgehog-vX.Y.Z-windows-x86_64.zip` from Releases.
 2. Extract the archive and run `git-hedgehog.exe`.
@@ -110,8 +112,6 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 gh attestation verify <downloaded-archive> --repo jsk41755/GitHedgehog
 ```
 
-> **Prerequisite**: Git (`git` CLI) must be installed and available on your `PATH`.
-
 ---
 
 ## Building from Source
@@ -123,7 +123,7 @@ gh attestation verify <downloaded-archive> --repo jsk41755/GitHedgehog
 
 ### Windows
 ```powershell
-cargo build --release --bin git-hedgehog
+cargo build --locked --release --bin git-hedgehog
 .\target\release\git-hedgehog.exe
 ```
 
@@ -136,20 +136,20 @@ sudo apt-get update && sudo apt-get install -y \
   libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
   libsecret-1-dev libdbus-1-dev
 
-cargo build --release --bin git-hedgehog
+cargo build --locked --release --bin git-hedgehog
 ./target/release/git-hedgehog
 ```
 
 ### macOS
 ```bash
 xcode-select --install
-cargo build --release --bin git-hedgehog
+cargo build --locked --release --bin git-hedgehog
 ./target/release/git-hedgehog
 ```
 
 ### Running Tests
 ```bash
-cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
+cargo test --locked --workspace
 ```
 
 ---
@@ -180,17 +180,18 @@ git-hedgehog/
 
 GitHedgehog ships with a complete tag-driven release pipeline in [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
-To publish a release:
+Update the workspace version in `Cargo.toml`, run `cargo check --workspace` to refresh `Cargo.lock`, and commit both files. Push a matching tag such as `v0.1.0` to publish. The workflow rejects mismatched versions.
 ```bash
 git tag -a v0.1.0 -m "Release v0.1.0"
 git push origin v0.1.0
 ```
 
 GitHub Actions automatically:
-1. Runs workspace unit tests across platforms.
+1. Runs the full workspace test suite using `Cargo.lock`.
 2. Builds and packages release archives for **Windows (`x86_64`)**, **Ubuntu 22.04 & 24.04 LTS (`.deb` + `.tar.gz`)**, and **macOS (`arm64` + `x86_64` `.app.zip`)**.
-3. Attaches cryptographic **GitHub Artifact Build Provenance Attestations** to every release binary.
-4. Generates `SHA256SUMS.txt` and publishes a **GitHub Release** with auto-generated release notes (`v*-beta*` / `v*-rc*` tags are automatically marked as Pre-releases).
+3. Checks each archive, tests `.deb` installation in clean Ubuntu containers, and runs packaged binaries with `--version` on the host architecture. Both macOS bundles are checked for architecture and code signatures.
+4. Attaches cryptographic **GitHub Artifact Build Provenance Attestations** to every release binary.
+5. Generates `SHA256SUMS.txt` and publishes a **GitHub Release** with auto-generated release notes (`v*-beta*` / `v*-rc*` tags are automatically marked as Pre-releases).
 
 ### Optional Code Signing Secrets
 The release workflow automatically activates full OS code signing and notarization whenever the following repository Secrets are configured (otherwise falling back cleanly without failing):

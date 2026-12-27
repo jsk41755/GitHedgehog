@@ -26,10 +26,10 @@ By contributing to this repository, you agree to abide by our [Code of Conduct](
 ### Building & Testing Locally
 ```bash
 # Run unit & integration tests
-cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
+cargo test --locked --workspace
 
 # Check full workspace compilation
-cargo check --workspace
+cargo check --locked --workspace
 
 # Run the desktop application
 cargo run --bin git-hedgehog
@@ -82,9 +82,9 @@ git config --global commit.gpgsign true
 4. Ensure formatting, lints, compilation, and tests pass cleanly:
    ```bash
    cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
-   cargo check --workspace
+   cargo clippy --locked --workspace --all-targets -- -D warnings
+   cargo test --locked --workspace
+   cargo check --locked --workspace
    ```
 5. Open a Pull Request describing the motivation, changes, and screenshots (for UI changes).
 

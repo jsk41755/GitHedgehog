@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version tag label for packaging (e.g. v0.1.0)"
+        description: "Optional tag matching Cargo.toml (e.g. v0.1.0)"
         required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
   id-token: write
   attestations: write
 
@@ -28,27 +28,28 @@ jobs:
       is_prerelease: ${{ steps.ver.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v7
-      - name: Resolve release version
+      - name: Validate release version against the workspace
         id: ver
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         shell: bash
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            VERSION="${{ inputs.version }}"
-          else
-            PKG_VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
-            VERSION="v${PKG_VER}"
-          fi
-          CLEAN_VERSION="${VERSION#v}"
-          if [[ "${VERSION}" == *-* ]]; then
-            IS_PRE="true"
-          else
-            IS_PRE="false"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "clean_version=${CLEAN_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import os, re, tomllib
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["workspace"]["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?", version):
+              raise SystemExit("Expected X.Y.Z or X.Y.Z-prerelease for native packaging")
+          tag = f"v{version}"
+          if os.environ["GITHUB_REF"].startswith("refs/tags/") and os.environ["GITHUB_REF_NAME"] != tag:
+              raise SystemExit(f"The release tag must match Cargo.toml ({tag})")
+          if os.environ.get("REQUESTED_VERSION") not in ("", None, tag):
+              raise SystemExit(f"The version input must match Cargo.toml ({tag})")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={tag}", file=output)
+              print(f"clean_version={version}", file=output)
+              print(f"is_prerelease={str('-' in version).lower()}", file=output)
+          PY
 
   build-windows:
     needs: prepare
@@ -58,9 +59,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit tests
-        run: cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
+        run: cargo test --locked --workspace
       - name: Build Windows release binary
-        run: cargo build --release --bin git-hedgehog
+        run: cargo build --locked --release --bin git-hedgehog
       - name: Sign Windows binary (optional Authenticode via Secrets)
         shell: pwsh
         env:
@@ -88,6 +89,18 @@ jobs:
           Copy-Item target\release\git-hedgehog.exe $stage\
           Copy-Item LICENSE, NOTICE, README.md $stage\
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\GitHedgehog-$ver-windows-x86_64.zip" -Force
+      - name: Verify the packaged Windows executable
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "verify-windows"
+          Expand-Archive -Path "dist\GitHedgehog-*-windows-x86_64.zip" -DestinationPath $dest
+          $exe = Join-Path $dest "git-hedgehog.exe"
+          $out = Join-Path $dest "version.txt"
+          $proc = Start-Process -FilePath $exe -ArgumentList "--version" -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $out
+          if ($proc.ExitCode -ne 0 -or (Get-Content -Raw $out).Trim() -ne "git-hedgehog ${{ needs.prepare.outputs.clean_version }}") {
+            throw "Packaged executable failed the version check"
+          }
       - name: Attest Windows build provenance
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v4
@@ -103,33 +116,38 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+        ubuntu: ["22.04", "24.04"]
+    runs-on: ubuntu-24.04
+    # Build against the target's glibc even after the corresponding runner retires.
+    container: ubuntu:${{ matrix.ubuntu }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v7
       - name: Install native GPUI & keyring build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git zstd \
             build-essential cmake pkg-config clang \
             libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
             libsecret-1-dev libdbus-1-dev
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: "v1-rust-${{ matrix.os }}"
+          prefix-key: "v2-rust-ubuntu-${{ matrix.ubuntu }}"
       - name: Run workspace unit tests
-        run: cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
+        run: cargo test --locked --workspace
       - name: Build Linux release binary
-        run: cargo build --release --bin git-hedgehog
+        run: cargo build --locked --release --bin git-hedgehog
       - name: Package Linux Tarball & Debian (.deb) package
         shell: bash
         run: |
           VER="${{ needs.prepare.outputs.version }}"
           CLEAN_VER="${{ needs.prepare.outputs.clean_version }}"
-          OS_SLUG="${{ matrix.os }}"
+          OS_SLUG="ubuntu-${{ matrix.ubuntu }}"
 
           # 1. Portable .tar.gz
           STAGE="dist/git-hedgehog-${VER}-${OS_SLUG}-x86_64"
@@ -154,11 +172,11 @@ jobs:
           install -m 0644 NOTICE "${DEB_ROOT}/usr/share/doc/git-hedgehog/NOTICE"
           cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
           Package: git-hedgehog
-          Version: ${CLEAN_VER}
+          Version: ${CLEAN_VER/-/\~}
           Section: devel
           Priority: optional
           Architecture: amd64
-          Depends: git, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, libsecret-1-0
+          Depends: git, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, libsecret-1-0, libwayland-client0, libstdc++6, libasound2t64 | libasound2
           Maintainer: GitHedgehog Contributors
           Description: Ultra-lightweight native Rust & GPUI Git GUI client
            GitHedgehog is a fast, cross-platform native desktop Git client
@@ -171,14 +189,41 @@ jobs:
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            dist/GitHedgehog-*-${{ matrix.os }}-x86_64.tar.gz
-            dist/git-hedgehog_*_${{ matrix.os }}_amd64.deb
+            dist/GitHedgehog-*-ubuntu-${{ matrix.ubuntu }}-x86_64.tar.gz
+            dist/git-hedgehog_*_ubuntu-${{ matrix.ubuntu }}_amd64.deb
       - uses: actions/upload-artifact@v7
         with:
-          name: release-${{ matrix.os }}-x86_64
+          name: release-ubuntu-${{ matrix.ubuntu }}-x86_64
           path: |
-            dist/GitHedgehog-*-${{ matrix.os }}-x86_64.tar.gz
-            dist/git-hedgehog_*_${{ matrix.os }}_amd64.deb
+            dist/GitHedgehog-*-ubuntu-${{ matrix.ubuntu }}-x86_64.tar.gz
+            dist/git-hedgehog_*_ubuntu-${{ matrix.ubuntu }}_amd64.deb
+
+  verify-linux:
+    needs: [prepare, build-linux]
+    strategy:
+      matrix:
+        ubuntu: ["22.04", "24.04"]
+    runs-on: ubuntu-24.04
+    # A clean image catches missing package dependencies hidden by the build toolchain.
+    container: ubuntu:${{ matrix.ubuntu }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-ubuntu-${{ matrix.ubuntu }}-x86_64
+      - name: Install Debian package and verify both binaries
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          VERSION: ${{ needs.prepare.outputs.clean_version }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ./git-hedgehog_*_amd64.deb
+          git --version
+          test "$(git-hedgehog --version)" = "git-hedgehog $VERSION"
+          tar -xzf GitHedgehog-*-x86_64.tar.gz
+          test "$(./git-hedgehog-*/bin/git-hedgehog --version)" = "git-hedgehog $VERSION"
 
   build-macos:
     needs: prepare
@@ -190,11 +235,11 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit tests (host arch)
-        run: cargo test -p hedgehog-core -p hedgehog-auth -p hedgehog-terminal
+        run: cargo test --locked --workspace
       - name: Build macOS arm64 & x86_64 release binaries
         run: |
-          cargo build --release --target aarch64-apple-darwin --bin git-hedgehog
-          cargo build --release --target x86_64-apple-darwin --bin git-hedgehog
+          cargo build --locked --release --target aarch64-apple-darwin --bin git-hedgehog
+          cargo build --locked --release --target x86_64-apple-darwin --bin git-hedgehog
       - name: Assemble, sign & optionally notarize macOS .app bundles
         shell: bash
         env:
@@ -236,6 +281,7 @@ jobs:
             rm -f "$CERT_P12"
           fi
 
+          BUNDLE_VER="${CLEAN_VER%%-*}"
           for pair in "arm64:aarch64-apple-darwin" "x86_64:x86_64-apple-darwin"; do
             ARCH="${pair%%:*}"
             TARGET="${pair#*:}"
@@ -246,8 +292,8 @@ jobs:
             cp "target/${TARGET}/release/git-hedgehog" "$APP/Contents/MacOS/git-hedgehog"
             chmod +x "$APP/Contents/MacOS/git-hedgehog"
             cp assets/packaging/macos/Info.plist "$APP/Contents/Info.plist"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${CLEAN_VER}" "$APP/Contents/Info.plist"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${CLEAN_VER}" "$APP/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${BUNDLE_VER}" "$APP/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUNDLE_VER}" "$APP/Contents/Info.plist"
             cp LICENSE NOTICE "$APP/Contents/Resources/"
             cp "dist/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
@@ -268,6 +314,16 @@ jobs:
               codesign --force --deep --sign - "$APP"
               ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
             fi
+            VERIFY_DIR="$RUNNER_TEMP/verify-$ARCH"
+            ditto -x -k "$ZIP_OUT" "$VERIFY_DIR"
+            UNPACKED="$VERIFY_DIR/GitHedgehog.app"
+            plutil -lint "$UNPACKED/Contents/Info.plist"
+            codesign --verify --strict "$UNPACKED"
+            BIN="$UNPACKED/Contents/MacOS/git-hedgehog"
+            lipo -verify_arch "$ARCH" "$BIN"
+            if [[ "$ARCH" == "$(uname -m)" ]]; then
+              test "$("$BIN" --version)" = "git-hedgehog $CLEAN_VER"
+            fi
           done
       - name: Attest macOS build provenance
         if: startsWith(github.ref, 'refs/tags/v')
@@ -284,7 +340,9 @@ jobs:
             dist/GitHedgehog-*-macos-x86_64.zip
 
   publish-release:
-    needs: [prepare, build-windows, build-linux, build-macos]
+    needs: [prepare, build-windows, verify-linux, build-macos]
+    permissions:
+      contents: write
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -325,6 +383,8 @@ jobs:
             ## GitHedgehog ${{ needs.prepare.outputs.version }}
 
             Ultra-lightweight native **Rust + GPUI** desktop Git client (Apache-2.0).
+
+            Install Git and verify that `git --version` works before launching. The Ubuntu .deb installs Git automatically.
 
             ### Downloads
             | Platform | Architecture | Package |
