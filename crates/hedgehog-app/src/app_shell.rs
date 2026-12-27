@@ -29,9 +29,6 @@ impl Render for GitHedgehogApp {
         v_flex()
             .id("git-hedgehog-root")
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                this.handle_global_key_down(ev, window, cx);
-            }))
             .relative()
             .size_full()
             .bg(p.bg_base)
@@ -39,11 +36,11 @@ impl Render for GitHedgehogApp {
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.border_2().border_color(accent_blue).bg(drop_tint)
             })
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if this.show_startup_splash || this.is_signing_in || this.modal == ModalKind::LoginGate {
                     return;
                 }
-                this.handle_dropped_paths(paths.paths(), cx);
+                this.handle_dropped_paths(paths.paths(), window, cx);
             }))
             // 1. Pure Non-Interactive Window TitleBar (Window Drag + OS Min/Max/Close ONLY!)
             //    NO interactive menu buttons inside TitleBar -> eliminates Windows HTCAPTION left+right click bug!
@@ -213,21 +210,9 @@ impl GitHedgehogApp {
                                             .ghost()
                                             .xsmall()
                                             .label("×")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
-                                                if i < this.open_repos.len() {
-                                                    this.open_repos.remove(i);
-                                                    if this.open_repos.is_empty() {
-                                                        this.active_repo_idx = 0;
-                                                        this.show_new_tab = false;
-                                                    } else if i < this.active_repo_idx {
-                                                        this.active_repo_idx -= 1;
-                                                    } else if this.active_repo_idx >= this.open_repos.len() {
-                                                        this.active_repo_idx = this.open_repos.len() - 1;
-                                                    }
-                                                    this.save_open_repos();
-                                                    cx.notify();
-                                                }
+                                                this.close_repo_tab(i, window, cx);
                                             })),
                                     )
                             }))
@@ -508,11 +493,13 @@ impl GitHedgehogApp {
                         p.accent_blue,
                         p,
                         cx.listener(|this, _, window, cx| {
-                            this.modal_primary_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.modal = ModalKind::CreateBranch { from_ref: None };
-                            this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-                            cx.notify();
+                            this.open_input_modal(
+                                ModalKind::CreateBranch { from_ref: None },
+                                "",
+                                "",
+                                window,
+                                cx,
+                            );
                         }),
                     ))
                     .child(st_toolbar_btn(
@@ -541,13 +528,13 @@ impl GitHedgehogApp {
                                 .active_repo()
                                 .and_then(|r| r.summary.head_oid.clone())
                                 .unwrap_or_else(|| "HEAD".into());
-                            this.modal_primary_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.modal_secondary_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.modal = ModalKind::CreateTag { target_oid: head };
-                            this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-                            cx.notify();
+                            this.open_input_modal(
+                                ModalKind::CreateTag { target_oid: head },
+                                "",
+                                "",
+                                window,
+                                cx,
+                            );
                         }),
                     ))
                     .child(st_toolbar_btn(
@@ -559,11 +546,7 @@ impl GitHedgehogApp {
                         p.accent_coral,
                         p,
                         cx.listener(|this, _, window, cx| {
-                            this.modal_primary_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.modal = ModalKind::CreateStash;
-                            this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-                            cx.notify();
+                            this.open_input_modal(ModalKind::CreateStash, "", "", window, cx);
                         }),
                     ))
                     .child(div().w(px(1.)).h(px(32.)).bg(p.border).mx_1p5())
@@ -603,11 +586,7 @@ impl GitHedgehogApp {
                         p,
                         cx.listener(move |this, _, window, cx| {
                             if gitflow_init {
-                                this.modal_primary_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.modal = ModalKind::GitFlowMenu;
-                                this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-                                cx.notify();
+                                this.open_input_modal(ModalKind::GitFlowMenu, "", "", window, cx);
                             } else {
                                 this.confirm_gitflow_init(cx);
                             }
@@ -726,7 +705,7 @@ impl GitHedgehogApp {
     }
 
     fn render_loading_overlay(&self) -> Option<AnyElement> {
-        let label = self.loading_repo_label.clone()?;
+        let label = self.current_overlay_loading()?.to_string();
         let p = self.palette;
         let l = self.language;
 
@@ -912,7 +891,7 @@ impl GitHedgehogApp {
                             ),
                     )
                     .when(
-                        self.is_busy && !self.is_signing_in && self.loading_repo_label.is_none(),
+                        self.is_busy && !self.is_signing_in && self.current_overlay_loading().is_none(),
                         |row| {
                             row.child(
                                 h_flex()
@@ -1039,12 +1018,15 @@ impl GitHedgehogApp {
                 p,
                 cx.listener(move |this, _, window, cx| {
                     this.commit_context_menu = None;
-                    this.modal_primary_input
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    this.modal = ModalKind::CreateBranch {
-                        from_ref: Some(oid_br.clone()),
-                    };
-                    cx.notify();
+                    this.open_input_modal(
+                        ModalKind::CreateBranch {
+                            from_ref: Some(oid_br.clone()),
+                        },
+                        "",
+                        "",
+                        window,
+                        cx,
+                    );
                 }),
             ))
             .child(commit_menu_item(
@@ -1054,14 +1036,15 @@ impl GitHedgehogApp {
                 p,
                 cx.listener(move |this, _, window, cx| {
                     this.commit_context_menu = None;
-                    this.modal_primary_input
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    this.modal_secondary_input
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    this.modal = ModalKind::CreateTag {
-                        target_oid: oid_tag.clone(),
-                    };
-                    cx.notify();
+                    this.open_input_modal(
+                        ModalKind::CreateTag {
+                            target_oid: oid_tag.clone(),
+                        },
+                        "",
+                        "",
+                        window,
+                        cx,
+                    );
                 }),
             ))
             .child(div().h(px(1.)).mx_2().my_1().bg(p.border_subtle))
@@ -1336,13 +1319,13 @@ fn st_toolbar_btn(
         )
 }
 
-/// Isolated GPUI view for a VSync-driven rotating arc spinner.
-/// Because `window.request_animation_frame()` notifies only `current_view()`,
-/// isolating the spinner in its own `Entity` prevents 60-144 Hz full-app re-renders.
+/// Isolated GPUI view for a throttled (~30 FPS) rotating arc spinner.
+/// Respects OS `reduce_motion()` accessibility preferences and avoids 120-144Hz full-tree repaints.
 pub(crate) struct ArcSpinnerView {
     size_px: f32,
     stroke_px: f32,
     epoch: std::time::Instant,
+    tick_scheduled: bool,
 }
 
 impl ArcSpinnerView {
@@ -1351,12 +1334,27 @@ impl ArcSpinnerView {
             size_px,
             stroke_px,
             epoch,
+            tick_scheduled: false,
         }
     }
 }
 
 impl Render for ArcSpinnerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let reduce_motion = cx.reduce_motion();
+        if !reduce_motion && !self.tick_scheduled {
+            self.tick_scheduled = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(33))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.tick_scheduled = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let is_dark = cx.global::<gpui_kit::component::theme::Theme>().mode.is_dark();
         let accent = if is_dark {
             crate::theme::HedgehogPalette::dark().accent_blue
@@ -1375,8 +1373,11 @@ impl Render for ArcSpinnerView {
         canvas(
             move |_, _, _| {},
             move |bounds, _, window, _cx| {
-                let elapsed = epoch.elapsed().as_secs_f32();
-                let angle = (elapsed * std::f32::consts::TAU / 0.85) % std::f32::consts::TAU;
+                let angle = if reduce_motion {
+                    0.0
+                } else {
+                    (epoch.elapsed().as_secs_f32() * std::f32::consts::TAU / 0.85) % std::f32::consts::TAU
+                };
                 let center = bounds.center();
                 let radius =
                     ((bounds.size.width.min(bounds.size.height)) * 0.5 - px(stroke_px * 0.6)).max(px(2.0));
@@ -1411,8 +1412,6 @@ impl Render for ArcSpinnerView {
                 if let Ok(path) = arc_pb.build() {
                     window.paint_path(path, accent);
                 }
-
-                window.request_animation_frame();
             },
         )
         .size(px(size_px))
@@ -1420,11 +1419,12 @@ impl Render for ArcSpinnerView {
     }
 }
 
-/// Isolated GPUI view for the startup splash indeterminate horizontal progress bar.
+/// Isolated GPUI view for the startup splash indeterminate horizontal progress bar (~30 FPS).
 pub(crate) struct SplashProgressView {
     bar_w: f32,
     thumb_w: f32,
     epoch: std::time::Instant,
+    tick_scheduled: bool,
 }
 
 impl SplashProgressView {
@@ -1433,12 +1433,27 @@ impl SplashProgressView {
             bar_w,
             thumb_w,
             epoch,
+            tick_scheduled: false,
         }
     }
 }
 
 impl Render for SplashProgressView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let reduce_motion = cx.reduce_motion();
+        if !reduce_motion && !self.tick_scheduled {
+            self.tick_scheduled = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(33))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.tick_scheduled = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let is_dark = cx.global::<gpui_kit::component::theme::Theme>().mode.is_dark();
         let accent = if is_dark {
             crate::theme::HedgehogPalette::dark().accent_blue
@@ -1460,16 +1475,17 @@ impl Render for SplashProgressView {
                 let radius = bounds.size.height * 0.5;
                 window.paint_quad(fill(bounds, track).corner_radii(radius));
 
-                let elapsed = epoch.elapsed().as_secs_f32();
-                let sweep = 0.5 - 0.5 * (elapsed * 3.6).cos();
+                let sweep = if reduce_motion {
+                    0.5
+                } else {
+                    0.5 - 0.5 * (epoch.elapsed().as_secs_f32() * 3.6).cos()
+                };
                 let travel = (bounds.size.width - px(thumb_w)).max(px(0.0));
                 let thumb_bounds = Bounds::new(
                     point(bounds.origin.x + travel * sweep, bounds.origin.y),
                     size(px(thumb_w).min(bounds.size.width), bounds.size.height),
                 );
                 window.paint_quad(fill(thumb_bounds, accent).corner_radii(radius));
-
-                window.request_animation_frame();
             },
         )
         .w(px(bar_w))

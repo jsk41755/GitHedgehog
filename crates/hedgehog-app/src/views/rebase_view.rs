@@ -237,9 +237,13 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                         .when(item.action == RebaseAction::Reword && !paused, |row| {
                             row.child(Button::new(("reword",idx)).small().secondary().label(l.t("Edit subject","제목 변경"))
                                 .on_click(cx.listener(move |this,_,window,cx| {
-                                    this.modal_primary_input.update(cx, |s,cx| s.set_value(edit_subject.clone(),window,cx));
-                                    this.modal = crate::state::ModalKind::Reword { index: idx };
-                                    cx.notify();
+                                    this.open_input_modal(
+                                        crate::state::ModalKind::Reword { index: idx },
+                                        &edit_subject,
+                                        "",
+                                        window,
+                                        cx,
+                                    );
                                 })))
                         }
                         )

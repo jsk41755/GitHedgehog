@@ -506,8 +506,8 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                 .primary()
                                 .small()
                                 .label(l.t("Initialize Git Repo & Open", "Git 저장소 초기화 후 열기"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.init_and_open_path(folder_init.clone(), cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.init_and_open_path(folder_init.clone(), window, cx);
                                 })),
                         ),
                 )
@@ -938,9 +938,9 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                         .primary()
                         .small()
                         .label(l.t("Choose Folder & Clone", "폴더 선택 후 클론"))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             let url = this.modal_primary_input.read(cx).value().to_string();
-                            this.clone_repository(url, cx);
+                            this.clone_repository(url, window, cx);
                         })),
                 ),
         )
@@ -1285,6 +1285,16 @@ fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
     let l = app.language;
     let has_repo = app.active_repo().is_some();
     let filtered = app.filtered_command_palette_entries(cx);
+    let enabled_keys: Vec<&'static str> = filtered
+        .iter()
+        .filter(|(_, _, req)| !req || has_repo)
+        .map(|(k, _, _)| *k)
+        .collect();
+    let selected_key = if enabled_keys.is_empty() {
+        None
+    } else {
+        Some(enabled_keys[app.command_palette_selected_idx.min(enabled_keys.len() - 1)])
+    };
 
     v_flex()
         .w(px(520.))
@@ -1343,6 +1353,7 @@ fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                 .enumerate()
                                 .map(|(i, (cmd_key, label, req_repo))| {
                                     let enabled = !req_repo || has_repo;
+                                    let is_selected = enabled && selected_key == Some(cmd_key);
                                     let key_owned = cmd_key.to_string();
                                     h_flex()
                                         .id(("cmd-row", i))
@@ -1353,7 +1364,8 @@ fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                         .rounded_md()
                                         .items_center()
                                         .justify_between()
-                                        .bg(p.bg_surface)
+                                        .bg(if is_selected { p.bg_selected } else { p.bg_surface })
+                                        .when(is_selected, |row| row.border_l_2().border_color(p.accent_blue))
                                         .when(enabled, |row| {
                                             row.hover(|s| s.bg(p.bg_selected)).cursor_pointer().on_click(
                                                 cx.listener(move |this, _, window, cx| {

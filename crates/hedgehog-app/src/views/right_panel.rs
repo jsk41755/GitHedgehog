@@ -312,13 +312,13 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                 .xsmall()
                                 .label(l.t("☁ Cloud Patch", "☁ 클라우드 패치"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.modal_primary_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.modal_secondary_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.modal = ModalKind::CreateCloudPatch;
-                                    this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-                                    cx.notify();
+                                    this.open_input_modal(
+                                        ModalKind::CreateCloudPatch,
+                                        "",
+                                        "",
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         )
                         .child(
@@ -464,6 +464,7 @@ fn render_file_row(
                             .label("↺")
                             .tooltip(l.t("Discard changes", "변경 사항 버리기"))
                             .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
                                 discard_view.update(cx, |this, cx| {
                                     this.discard_file(&p_disc, is_untracked, cx);
                                 })
@@ -481,6 +482,7 @@ fn render_file_row(
                             l.t("Stage file", "스테이징")
                         })
                         .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
                             action_view.update(cx, |this, cx| {
                                 if staged {
                                     this.unstage_file(&p_act, cx);

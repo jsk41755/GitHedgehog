@@ -65,10 +65,7 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                         .small()
                         .label(l.t("+ Create Workspace from Open Tabs", "+ 열린 탭으로 워크스페이스 생성"))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.modal_primary_input.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.modal_secondary_input.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.modal = ModalKind::CreateWorkspace;
-                            cx.notify();
+                            this.open_input_modal(ModalKind::CreateWorkspace, "", "", window, cx);
                         })),
                 ),
         )
@@ -154,9 +151,9 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                         .primary()
                                         .xsmall()
                                         .label(l.t("Open All Repos", "모든 저장소 열기"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             for p_str in &paths {
-                                                this.open_repo_path(PathBuf::from(p_str), cx);
+                                                this.open_repo_path(PathBuf::from(p_str), window, cx);
                                             }
                                         })),
                                 )
@@ -196,8 +193,8 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                     .ghost()
                                     .xsmall()
                                     .label(l.t("Open", "열기"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_repo_path(PathBuf::from(&rp_open), cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_repo_path(PathBuf::from(&rp_open), window, cx);
                                     })),
                             ),
                         )
@@ -513,12 +510,7 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                 .small()
                                 .label(l.t("+ Save Current Changes", "+ 현재 변경 사항 저장"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.modal_primary_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.modal_secondary_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.modal = ModalKind::CreateCloudPatch;
-                                    cx.notify();
+                                    this.open_input_modal(ModalKind::CreateCloudPatch, "", "", window, cx);
                                 })),
                         ),
                 )
@@ -1008,10 +1000,13 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         Button::new("edit-identity").secondary().small()
                             .label(l.t("Edit repository identity", "저장소 커밋 작성자 수정"))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.modal_primary_input.update(cx, |s,cx| s.set_value(name.clone(),window,cx));
-                                this.modal_secondary_input.update(cx, |s,cx| s.set_value(email.clone(),window,cx));
-                                this.modal = ModalKind::EditIdentity { root: root.clone() };
-                                cx.notify();
+                                this.open_input_modal(
+                                    ModalKind::EditIdentity { root: root.clone() },
+                                    &name,
+                                    &email,
+                                    window,
+                                    cx,
+                                );
                             }))
                     ))
                 })

@@ -7,6 +7,56 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hedgehog_core::{DiffHunk, DiffLine, DiffLineKind, FileDiff};
+use std::sync::Arc;
+
+#[derive(Clone, Default)]
+pub struct DiffRowIndex {
+    pub starts: Arc<[usize]>,
+    pub count: usize,
+    pub widest: usize,
+    pub width_cols: usize,
+}
+
+fn display_width_cols(text: &str) -> usize {
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    let bounded = if text.len() > MAX_PREVIEW_BYTES {
+        &text[..text.floor_char_boundary(MAX_PREVIEW_BYTES)]
+    } else {
+        text
+    };
+    bounded
+        .chars()
+        .map(|c| match c {
+            '\t' => 4,
+            c if c.is_ascii() => 1,
+            _ => 2,
+        })
+        .sum()
+}
+
+/// Precomputes hunk start offsets and widest display row once per loaded diff
+/// (never per paint frame) using display-column width rather than UTF-8 byte length.
+pub fn index_diff_hunks(hunks: &[DiffHunk]) -> DiffRowIndex {
+    let mut starts = Vec::with_capacity(hunks.len());
+    let (mut count, mut widest, mut width_cols) = (0usize, 0usize, 0usize);
+    for hunk in hunks {
+        starts.push(count);
+        for text in std::iter::once(&hunk.header).chain(hunk.lines.iter().map(|l| &l.content)) {
+            let cols = display_width_cols(text);
+            if cols > width_cols {
+                width_cols = cols;
+                widest = count;
+            }
+            count += 1;
+        }
+    }
+    DiffRowIndex {
+        starts: starts.into(),
+        count,
+        widest,
+        width_cols,
+    }
+}
 
 /// Interactive Diff Viewer (Inline & Split + Hunk/Line Stage/Discard + Built-in File Editor + Git Blame)
 /// embedded directly inside the File Status workspace.
@@ -155,9 +205,16 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                 .w_full()
                 .overflow_hidden()
                 .child(match mode {
-                    DiffViewMode::Inline | DiffViewMode::Split => {
-                        render_diff_rows(diff, true, mode == DiffViewMode::Split, p, &mono_font, cx)
-                    }
+                    DiffViewMode::Inline | DiffViewMode::Split => render_diff_rows(
+                        diff,
+                        &repo.active_diff_index,
+                        &repo.working_diff_scroll_handle,
+                        true,
+                        mode == DiffViewMode::Split,
+                        p,
+                        &mono_font,
+                        cx,
+                    ),
                     DiffViewMode::Editor => render_file_editor(app, cx).into_any_element(),
                     DiffViewMode::Blame if repo.loading_blame => div()
                         .p_3()
@@ -165,7 +222,8 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                         .child(app.language.t("Loading blame...", "기여 기록을 불러오는 중..."))
                         .into_any_element(),
                     DiffViewMode::Blame => {
-                        render_blame_view(&repo.active_blame, p, l, &mono_font, cx).into_any_element()
+                        render_blame_view(&repo.active_blame, repo.active_blame_widest, p, l, &mono_font, cx)
+                            .into_any_element()
                     }
                 }),
         )
@@ -197,27 +255,11 @@ fn preview_text(text: &str) -> String {
     }
 }
 
-// One row per header and per source line. Index only the hunk boundaries.
-// Virtualization keeps buttons and text allocations proportional to the viewport.
-fn hunk_rows(hunks: &[DiffHunk]) -> (Vec<usize>, usize, usize, usize) {
-    let mut starts = Vec::with_capacity(hunks.len());
-    let (mut count, mut widest, mut width) = (0, 0, 0);
-    for hunk in hunks {
-        starts.push(count);
-        for text in std::iter::once(&hunk.header).chain(hunk.lines.iter().map(|l| &l.content)) {
-            let size = text.len().min(MAX_PREVIEW_BYTES);
-            if size > width {
-                width = size;
-                widest = count;
-            }
-            count += 1;
-        }
-    }
-    (starts, count, widest, width)
-}
-
+#[allow(clippy::too_many_arguments)]
 pub fn render_diff_rows(
     diff: &FileDiff,
+    index: &DiffRowIndex,
+    scroll_handle: &UniformListScrollHandle,
     working: bool,
     split: bool,
     p: crate::theme::HedgehogPalette,
@@ -233,8 +275,10 @@ pub fn render_diff_rows(
             .child(l.t("Binary file changed.", "바이너리 파일이 변경되었습니다."))
             .into_any_element();
     }
-    let (starts, count, widest, width) = hunk_rows(&diff.hunks);
-    let side_min_w = (width as f32 * 8.0 + 68.).max(460.);
+    let starts = Arc::clone(&index.starts);
+    let count = index.count;
+    let widest = index.widest;
+    let side_min_w = (index.width_cols as f32 * 8.0 + 68.).max(460.);
     let view = cx.entity().clone();
     let mono_font = mono_font.clone();
     let id = match (working, split) {
@@ -348,10 +392,24 @@ pub fn render_diff_rows(
                         .child(
                             div()
                                 .whitespace_nowrap()
-                                .pr_6()
+                                .pr_2()
                                 .text_color(p.text_primary)
                                 .child(preview_text(&line.content)),
                         )
+                        .when(line.no_newline, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .ml_1()
+                                    .px_1p5()
+                                    .rounded(px(3.))
+                                    .bg(p.bg_elevated)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_color(p.accent_amber)
+                                    .child(l.t("↵ No EOF newline", "↵ 끝 개행 없음")),
+                            )
+                        })
                         .into_any_element(),
                 )
             })
@@ -359,6 +417,7 @@ pub fn render_diff_rows(
     })
     .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
     .with_width_from_item(Some(widest))
+    .track_scroll(scroll_handle)
     .size_full()
     .into_any_element()
 }
@@ -585,6 +644,7 @@ fn render_file_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
 
 fn render_blame_view(
     blame: &[hedgehog_core::BlameLine],
+    widest: Option<usize>,
     p: crate::theme::HedgehogPalette,
     l: crate::i18n::AppLanguage,
     mono_font: &SharedString,
@@ -606,11 +666,6 @@ fn render_blame_view(
 
     let view = cx.entity().clone();
     let mono_font = mono_font.clone();
-    let widest = blame
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, b)| b.content.len())
-        .map(|(i, _)| i);
     uniform_list("blame-scroll", blame.len(), move |range, _, cx| {
         let Some(repo) = view.read(cx).active_repo() else {
             return Vec::new();
@@ -683,16 +738,16 @@ fn render_blame_view(
 
 #[cfg(test)]
 mod tests {
-    use super::{hunk_rows, preview_text};
+    use super::{index_diff_hunks, preview_text};
     use hedgehog_core::diff::parse_unified_diff;
     #[test]
     fn indexes_hunk_headers_and_source_rows() {
         let files = parse_unified_diff(
             "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n@@ -9 +9 @@\n-text\n+this is a longer line\n",
         );
-        let (starts, count, widest, _) = hunk_rows(&files[0].hunks);
-        assert_eq!(starts, [0, 3]);
-        assert_eq!((count, widest), (6, 5));
+        let idx = index_diff_hunks(&files[0].hunks);
+        assert_eq!(&*idx.starts, &[0, 3]);
+        assert_eq!((idx.count, idx.widest), (6, 5));
         assert!(preview_text(&"한".repeat(4000)).ends_with('…'));
     }
 }

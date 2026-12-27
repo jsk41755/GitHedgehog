@@ -1,6 +1,9 @@
 use hedgehog_auth::AppBackendConfig;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static PREFS_LOCK: Mutex<()> = Mutex::new(());
 
 /// UI language supported by GitHedgehog (`English` and `한국어`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -61,24 +64,24 @@ impl AppLanguage {
     }
 
     pub fn save(self) {
-        let path = prefs_path();
-        let mut prefs = load_prefs_from(&path);
-        prefs.language = Some(self);
-        save_prefs_to(&path, &prefs);
+        update_prefs_async(move |prefs| {
+            prefs.language = Some(self);
+        });
     }
 
     pub fn load_dark_mode() -> bool {
+        let _guard = PREFS_LOCK.lock().ok();
         load_prefs_from(&prefs_path()).dark_mode.unwrap_or(false)
     }
 
     pub fn save_dark_mode(is_dark: bool) {
-        let path = prefs_path();
-        let mut prefs = load_prefs_from(&path);
-        prefs.dark_mode = Some(is_dark);
-        save_prefs_to(&path, &prefs);
+        update_prefs_async(move |prefs| {
+            prefs.dark_mode = Some(is_dark);
+        });
     }
 
     pub fn load_open_repos() -> (Option<Vec<PathBuf>>, usize) {
+        let _guard = PREFS_LOCK.lock().ok();
         let prefs = load_prefs_from(&prefs_path());
         let paths = prefs
             .open_repo_paths
@@ -88,11 +91,11 @@ impl AppLanguage {
     }
 
     pub fn save_open_repos(paths: &[PathBuf], active_idx: usize) {
-        let path = prefs_path();
-        let mut prefs = load_prefs_from(&path);
-        prefs.open_repo_paths = Some(paths.iter().map(|p| p.to_string_lossy().to_string()).collect());
-        prefs.active_repo_idx = Some(active_idx);
-        save_prefs_to(&path, &prefs);
+        let owned: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+        update_prefs_async(move |prefs| {
+            prefs.open_repo_paths = Some(owned);
+            prefs.active_repo_idx = Some(active_idx);
+        });
     }
 
     fn detect_system() -> Self {
@@ -165,6 +168,19 @@ impl AppLanguage {
 
 fn prefs_path() -> PathBuf {
     AppBackendConfig::data_dir().join("preferences.json")
+}
+
+/// Serializes read-modify-write preferences persistence off the UI thread so `sync_all()` never stalls rendering.
+fn update_prefs_async(mutate: impl FnOnce(&mut UserPreferences) + Send + 'static) {
+    let path = prefs_path();
+    let _ = std::thread::Builder::new()
+        .name("prefs-writer".into())
+        .spawn(move || {
+            let _guard = PREFS_LOCK.lock().ok();
+            let mut prefs = load_prefs_from(&path);
+            mutate(&mut prefs);
+            save_prefs_to(&path, &prefs);
+        });
 }
 
 fn load_prefs_from(path: &Path) -> UserPreferences {

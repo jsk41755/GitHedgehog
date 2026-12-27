@@ -254,11 +254,11 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             })
                             .hover(|s| s.bg(p.bg_hover))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                 if ev.click_count() >= 2 && !is_cur {
                                     this.checkout_ref(&name, cx);
                                 } else {
-                                    this.focus_commit_by_oid(&oid_focus, &name_focus, cx);
+                                    this.focus_commit_by_oid(&oid_focus, &name_focus, window, cx);
                                 }
                             }))
                             .child(
@@ -381,8 +381,8 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             })
                             .hover(|s| s.bg(p.bg_hover))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.focus_commit_by_oid(&toid, &tname_focus, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_commit_by_oid(&toid, &tname_focus, window, cx);
                             }))
                             .child(
                                 h_flex()
@@ -519,11 +519,11 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     })
                                     .hover(|s| s.bg(p.bg_hover))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                         if ev.click_count() >= 2 {
                                             this.checkout_ref(&name, cx);
                                         } else {
-                                            this.focus_commit_by_oid(&oid_focus, &name_focus, cx);
+                                            this.focus_commit_by_oid(&oid_focus, &name_focus, window, cx);
                                         }
                                     }))
                                     .child(
@@ -724,11 +724,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                 .xsmall()
                                 .label(l.t("+ Add Worktree", "+ 작업 트리 추가"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.modal_primary_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.modal = ModalKind::AddWorktree;
-                                    this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-                                    cx.notify();
+                                    this.open_input_modal(ModalKind::AddWorktree, "", "", window, cx);
                                 })),
                         ),
                     )
@@ -852,13 +848,13 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     .xsmall()
                                     .label(l.t("+ Create PR", "+ PR 생성"))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.modal_primary_input
-                                            .update(cx, |s, cx| s.set_value("", window, cx));
-                                        this.modal_secondary_input
-                                            .update(cx, |s, cx| s.set_value("main", window, cx));
-                                        this.modal = ModalKind::CreatePullRequest;
-                                        this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-                                        cx.notify();
+                                        this.open_input_modal(
+                                            ModalKind::CreatePullRequest,
+                                            "",
+                                            "main",
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(

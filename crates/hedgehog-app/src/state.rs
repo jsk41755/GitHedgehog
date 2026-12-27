@@ -206,6 +206,7 @@ pub struct OpenRepoTab {
     pub refs: Vec<GitRef>,
     pub remotes: Vec<RemoteInfo>,
     pub commits: Vec<CommitNode>,
+    pub cached_max_lanes: usize,
     pub commit_limit: usize,
     pub history_query: String,
     pub loading_history: bool,
@@ -230,16 +231,21 @@ pub struct OpenRepoTab {
 
     pub diff_mode: DiffViewMode,
     pub active_file_diff: Option<FileDiff>,
+    pub active_diff_index: crate::views::diff_viewer::DiffRowIndex,
+    pub working_diff_scroll_handle: UniformListScrollHandle,
+    pub history_diff_scroll_handle: UniformListScrollHandle,
     pub active_diff_staged: bool,
     pub active_diff_untracked: bool,
     drafts: std::collections::HashMap<String, EditorDraft>,
     pub active_blame: Vec<BlameLine>,
+    pub active_blame_widest: Option<usize>,
     pub loading_blame: bool,
     pub loading_file: bool,
     file_request: uuid::Uuid,
     diff_request: uuid::Uuid,
 
     pub active_conflict: Option<ConflictFile>,
+    pub conflict_output_lines: Arc<Vec<String>>,
     pub rebase_onto: String,
     pub rebase_items: Vec<RebaseTodoItem>,
 
@@ -260,16 +266,27 @@ pub struct OpenRepoTab {
 #[derive(Clone, Default)]
 pub struct CommitPreview {
     pub files: Arc<[FileDiff]>,
+    pub file_indices: Arc<[crate::views::diff_viewer::DiffRowIndex]>,
+    pub is_signed: bool,
     pub error: Option<String>,
 }
 
 impl CommitPreview {
     fn load(engine: &GitEngine, oid: &str) -> Self {
+        let is_signed = engine.check_commit_signed(oid);
         match engine.commit_diff(oid) {
-            Ok(files) => Self {
-                files: files.into(),
-                error: None,
-            },
+            Ok(files) => {
+                let file_indices: Vec<_> = files
+                    .iter()
+                    .map(|f| crate::views::diff_viewer::index_diff_hunks(&f.hunks))
+                    .collect();
+                Self {
+                    files: files.into(),
+                    file_indices: file_indices.into(),
+                    is_signed,
+                    error: None,
+                }
+            }
             Err(e) => Self::failed(e),
         }
     }
@@ -323,17 +340,13 @@ pub struct RefreshSnapshot {
 
 impl OpenRepoTab {
     pub fn load_data_blocking(engine: GitEngine) -> anyhow::Result<LoadedRepoData> {
-        // Execute independent native git queries concurrently to slash repo open latency
+        // Execute independent native git queries concurrently to slash repo open latency.
+        // Run `list_refs()` once and pass it into `load_commit_graph_with_refs` to avoid a duplicate `for-each-ref`.
         let (summary, refs, remotes, commits, status, stashes, submodules, worktrees, lfs_files, hooks) =
             std::thread::scope(|s| {
                 let eng = &engine;
                 let t_summary = s.spawn(|| eng.summary());
-                let t_refs = s.spawn(|| eng.list_refs().unwrap_or_default());
                 let t_remotes = s.spawn(|| eng.list_remotes().unwrap_or_default());
-                let t_commits = s.spawn(|| {
-                    eng.load_commit_graph(COMMIT_PAGE_SIZE, 0, None)
-                        .unwrap_or_default()
-                });
                 let t_status = s.spawn(|| eng.working_tree_status());
                 let t_stashes = s.spawn(|| eng.list_stashes().unwrap_or_default());
                 let t_submodules = s.spawn(|| eng.list_submodules().unwrap_or_default());
@@ -341,11 +354,16 @@ impl OpenRepoTab {
                 let t_lfs = s.spawn(|| eng.list_lfs_files().unwrap_or_default());
                 let t_hooks = s.spawn(|| eng.list_hooks().unwrap_or_default());
 
+                let refs = eng.list_refs().unwrap_or_default();
+                let commits = eng
+                    .load_commit_graph_with_refs(COMMIT_PAGE_SIZE, 0, None, Some(&refs))
+                    .unwrap_or_default();
+
                 (
                     t_summary.join().unwrap(),
-                    t_refs.join().unwrap(),
+                    refs,
                     t_remotes.join().unwrap(),
-                    t_commits.join().unwrap(),
+                    commits,
                     t_status.join().unwrap(),
                     t_stashes.join().unwrap(),
                     t_submodules.join().unwrap(),
@@ -356,15 +374,22 @@ impl OpenRepoTab {
             });
         let summary = summary?;
         let status = status?;
-        let watcher = RepoWatcher::watch(&engine.repo_path).ok();
+        let watcher = RepoWatcher::watch_repo(
+            &engine.repo_path,
+            Some(engine.git_dir()),
+            Some(engine.git_common_dir()),
+        )
+        .ok();
         let sign_commit = summary.signing_enabled;
 
         // Defer spawning the embedded shell PTY until the user opens the Terminal panel
         // (saves ~400ms startup latency and ~25MB RAM per tab).
         let terminals = Vec::new();
 
-        let (selected_commit_idx, commit_preview) = if let Some(first) = commits.first() {
+        let mut commits = commits;
+        let (selected_commit_idx, commit_preview) = if let Some(first) = commits.first_mut() {
             let diffs = CommitPreview::load(&engine, &first.oid);
+            first.is_signed = diffs.is_signed;
             (Some(0), diffs)
         } else {
             (None, CommitPreview::default())
@@ -398,12 +423,20 @@ impl OpenRepoTab {
     }
 
     pub fn from_loaded(data: LoadedRepoData) -> Self {
+        let cached_max_lanes = data
+            .commits
+            .iter()
+            .map(|c| c.max_lanes)
+            .max()
+            .unwrap_or(2)
+            .clamp(2, 10);
         Self {
             engine: data.engine,
             summary: data.summary,
             refs: data.refs,
             remotes: data.remotes,
             commits: data.commits,
+            cached_max_lanes,
             commit_limit: COMMIT_PAGE_SIZE,
             history_query: String::new(),
             loading_history: false,
@@ -425,15 +458,20 @@ impl OpenRepoTab {
             is_loading_diff: false,
             diff_mode: DiffViewMode::Inline,
             active_file_diff: None,
+            active_diff_index: Default::default(),
+            working_diff_scroll_handle: UniformListScrollHandle::new(),
+            history_diff_scroll_handle: UniformListScrollHandle::new(),
             active_diff_staged: false,
             active_diff_untracked: false,
             drafts: Default::default(),
             active_blame: Vec::new(),
+            active_blame_widest: None,
             loading_blame: false,
             loading_file: false,
             file_request: uuid::Uuid::nil(),
             diff_request: uuid::Uuid::nil(),
             active_conflict: None,
+            conflict_output_lines: Arc::new(Vec::new()),
             rebase_onto: String::new(),
             rebase_items: Vec::new(),
             terminals: data.terminals,
@@ -462,9 +500,7 @@ impl OpenRepoTab {
             std::thread::scope(|s| {
                 let eng = &engine;
                 let t_summary = s.spawn(|| eng.summary().ok());
-                let t_refs = s.spawn(|| eng.list_refs().ok());
                 let t_remotes = s.spawn(|| eng.list_remotes().ok());
-                let t_commits = s.spawn(|| eng.load_commit_graph(commit_limit, 0, q).ok());
                 let t_status = s.spawn(|| eng.working_tree_status());
                 let t_stashes = s.spawn(|| eng.list_stashes().ok());
                 let t_submodules = s.spawn(|| eng.list_submodules().ok());
@@ -472,11 +508,16 @@ impl OpenRepoTab {
                 let t_lfs = s.spawn(|| eng.list_lfs_files().ok());
                 let t_hooks = s.spawn(|| eng.list_hooks().ok());
 
+                let refs = eng.list_refs().ok();
+                let commits = eng
+                    .load_commit_graph_with_refs(commit_limit, 0, q, refs.as_deref())
+                    .ok();
+
                 (
                     t_summary.join().ok().flatten(),
-                    t_refs.join().ok().flatten(),
+                    refs,
                     t_remotes.join().ok().flatten(),
-                    t_commits.join().ok().flatten(),
+                    commits,
                     t_status.join().expect("status worker"),
                     t_stashes.join().ok().flatten(),
                     t_submodules.join().ok().flatten(),
@@ -520,7 +561,45 @@ impl OpenRepoTab {
         })
     }
 
-    pub fn apply_refresh_snapshot(&mut self, snap: RefreshSnapshot) {
+    pub fn recompute_max_lanes(&mut self) {
+        self.cached_max_lanes = self
+            .commits
+            .iter()
+            .map(|c| c.max_lanes)
+            .max()
+            .unwrap_or(2)
+            .clamp(2, 10);
+    }
+
+    pub fn set_active_file_diff(&mut self, diff: Option<FileDiff>) {
+        self.active_diff_index = diff
+            .as_ref()
+            .map(|d| crate::views::diff_viewer::index_diff_hunks(&d.hunks))
+            .unwrap_or_default();
+        self.active_file_diff = diff;
+        self.working_diff_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub fn set_active_blame(&mut self, lines: Vec<BlameLine>) {
+        self.active_blame_widest = lines
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, b)| b.content.len())
+            .map(|(i, _)| i);
+        self.active_blame = lines;
+    }
+
+    pub fn rebuild_conflict_preview(&mut self) {
+        self.conflict_output_lines = Arc::new(
+            self.active_conflict
+                .as_ref()
+                .map(|cf| cf.render_output().lines().map(str::to_string).collect())
+                .unwrap_or_default(),
+        );
+    }
+
+    pub fn apply_refresh_snapshot(&mut self, snap: RefreshSnapshot, preserve_diff_selection: bool) {
         if let Some(s) = snap.summary {
             self.summary = s;
         }
@@ -547,15 +626,47 @@ impl OpenRepoTab {
         if let Some(hk) = snap.hooks {
             self.hooks = hk;
         }
-        if let Some(c) = snap.commits {
-            self.commits = c;
-            self.diff_request = uuid::Uuid::new_v4();
-            self.selected_commit_idx = snap.selected_idx;
-            self.commit_preview = snap.commit_preview.unwrap_or_default();
-            if self.selected_commit_file_idx >= self.commit_preview.files.len() {
-                self.selected_commit_file_idx = 0;
+        if self.summary.state == hedgehog_core::RepoState::Clean && !self.status.has_conflicts() {
+            self.active_conflict = None;
+            self.conflict_output_lines = Arc::new(Vec::new());
+            if self.workspace_view == WorkspaceView::MergeConflict {
+                self.workspace_view = WorkspaceView::FileStatus;
             }
-            self.is_loading_diff = false;
+        }
+        if let Some(c) = snap.commits {
+            if preserve_diff_selection {
+                // Keep the user's newer commit click / in-flight diff load intact by relocating by OID.
+                let selected_oid = self.selected_commit().map(|cur| cur.oid.clone());
+                self.commits = c;
+                self.recompute_max_lanes();
+                if let Some(ref oid) = selected_oid
+                    && let Some(pos) = self.commits.iter().position(|row| row.oid == *oid)
+                {
+                    self.selected_commit_idx = Some(pos);
+                    if !self.is_loading_diff && self.commit_preview.is_signed {
+                        self.commits[pos].is_signed = true;
+                    }
+                } else {
+                    self.selected_commit_idx = (!self.commits.is_empty()).then_some(0);
+                    self.commit_preview = CommitPreview::default();
+                    self.is_loading_diff = false;
+                }
+            } else {
+                self.commits = c;
+                self.recompute_max_lanes();
+                self.diff_request = uuid::Uuid::new_v4();
+                self.selected_commit_idx = snap.selected_idx;
+                self.commit_preview = snap.commit_preview.unwrap_or_default();
+                if let Some(idx) = self.selected_commit_idx
+                    && let Some(commit) = self.commits.get_mut(idx)
+                {
+                    commit.is_signed = self.commit_preview.is_signed;
+                }
+                if self.selected_commit_file_idx >= self.commit_preview.files.len() {
+                    self.selected_commit_file_idx = 0;
+                }
+                self.is_loading_diff = false;
+            }
         }
     }
 
@@ -564,7 +675,8 @@ impl OpenRepoTab {
         self.loading_file = false;
         self.loading_blame = false;
         self.active_blame.clear();
-        self.active_file_diff = None;
+        self.active_blame_widest = None;
+        self.set_active_file_diff(None);
     }
 
     pub fn editor_input(&self) -> Option<&Entity<TextareaState>> {
@@ -613,14 +725,17 @@ pub struct GitHedgehogApp {
     pub show_new_tab: bool,
     pub show_terminal: bool,
     pub modal: ModalKind,
+    pub command_palette_selected_idx: usize,
     pub commit_context_menu: Option<CommitContextMenu>,
     pub toast: Option<ToastMessage>,
+    toast_seq: u64,
     pub is_busy: bool,
     pub busy_count: usize,
     pub is_signing_in: bool,
     pub busy_label: String,
-    pub loading_repo_label: Option<String>,
-    pub is_refreshing: bool,
+    overlay_loading_seq: u64,
+    overlay_loading_stack: Vec<(u64, String)>,
+    refresh_in_flight: usize,
     pub show_startup_splash: bool,
     pub startup_status: String,
     pub status_spinner: Entity<crate::app_shell::ArcSpinnerView>,
@@ -773,6 +888,7 @@ impl GitHedgehogApp {
             window,
             |this, _state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    this.command_palette_selected_idx = 0;
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -781,6 +897,12 @@ impl GitHedgehogApp {
                 _ => {}
             },
         ));
+
+        // Window-wide keystroke observer so global shortcuts (Esc, Ctrl/Cmd+K, Ctrl/Cmd+`,
+        // Ctrl/Cmd+Enter, Ctrl/Cmd+Z/Y, Command Palette Up/Down) fire even when focus is unset.
+        subscriptions.push(cx.observe_keystrokes(|this, ev: &KeystrokeEvent, window, cx| {
+            this.handle_global_keystroke(ev, window, cx);
+        }));
 
         let initial_lang = crate::i18n::AppLanguage::load_or_detect();
         let initial_startup_status = initial_lang
@@ -850,7 +972,7 @@ impl GitHedgehogApp {
                         let ver = term.output_version();
                         if ver != repo.last_terminal_version {
                             repo.last_terminal_version = ver;
-                            let len = term.lines().len();
+                            let len = term.line_count();
                             if len > 0 {
                                 repo.terminal_scroll_handle
                                     .scroll_to_item(len - 1, ScrollStrategy::Bottom);
@@ -858,9 +980,9 @@ impl GitHedgehogApp {
                             cx.notify();
                         }
                     }
-                    if app.is_refreshing
+                    if app.refresh_in_flight > 0
                         || app.is_busy
-                        || app.loading_repo_label.is_some()
+                        || app.current_overlay_loading().is_some()
                         || app.show_startup_splash
                         || app.active_repo().is_some_and(|r| r.loading_history)
                     {
@@ -985,14 +1107,17 @@ impl GitHedgehogApp {
             show_new_tab: false,
             show_terminal: false,
             modal: initial_modal,
+            command_palette_selected_idx: 0,
             commit_context_menu: None,
             toast: None,
+            toast_seq: 0,
             is_busy: false,
             busy_count: 0,
             is_signing_in: false,
             busy_label: String::new(),
-            loading_repo_label: None,
-            is_refreshing: false,
+            overlay_loading_seq: 0,
+            overlay_loading_stack: Vec::new(),
+            refresh_in_flight: 0,
             show_startup_splash: true,
             startup_status: initial_startup_status,
             status_spinner,
@@ -1064,8 +1189,15 @@ impl GitHedgehogApp {
                     .iter_mut()
                     .find(|r| r.engine.repo_path == repo_path && r.diff_request == req_id)
                 {
+                    if let Some(sel) = repo.selected_commit_idx
+                        && let Some(c) = repo.commits.get_mut(sel)
+                    {
+                        c.is_signed = diffs.is_signed;
+                    }
                     repo.commit_preview = diffs;
                     repo.selected_commit_file_idx = 0;
+                    repo.history_diff_scroll_handle
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     repo.is_loading_diff = false;
                 }
                 cx.notify();
@@ -1078,7 +1210,13 @@ impl GitHedgehogApp {
     /// (used when clicking a Branch, Tag, or Remote in the left sidebar).
     /// If the target commit is older than the currently loaded page, automatically expands
     /// the loaded history asynchronously with a rotating loading indicator.
-    pub fn focus_commit_by_oid(&mut self, oid: &str, label: &str, cx: &mut Context<Self>) {
+    pub fn focus_commit_by_oid(
+        &mut self,
+        oid: &str,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target_oid = oid.trim().to_string();
         if target_oid.is_empty() {
             return;
@@ -1086,7 +1224,7 @@ impl GitHedgehogApp {
         self.active_main_tab = MainTab::Repository;
         self.show_new_tab = false;
 
-        let (found_idx, repo_path, engine, current_limit) = {
+        let (found_idx, repo_path, engine, current_limit, req_id) = {
             let Some(repo) = self.active_repo_mut() else {
                 return;
             };
@@ -1095,11 +1233,19 @@ impl GitHedgehogApp {
                 .commits
                 .iter()
                 .position(|c| c.oid == target_oid || c.oid.starts_with(&target_oid));
+            let req = if idx.is_none() {
+                let r = uuid::Uuid::new_v4();
+                repo.history_request = r;
+                r
+            } else {
+                uuid::Uuid::nil()
+            };
             (
                 idx,
                 repo.engine.repo_path.clone(),
                 repo.engine.clone(),
                 repo.commit_limit,
+                req,
             )
         };
 
@@ -1119,47 +1265,55 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::Ko => format!("{label} 커밋 위치로 이동하는 중..."),
         };
         let label_owned = label.to_string();
-        self.loading_repo_label = Some(load_msg.clone());
+        let overlay_tok = self.push_overlay_loading(load_msg.clone());
         self.begin_busy(load_msg, cx);
 
         let expanded_limit = (current_limit + COMMIT_PAGE_SIZE * 4).clamp(2000, 5000);
         let oid_search = target_oid.clone();
         let rt = Arc::clone(&self.runtime);
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let loaded = rt
                 .spawn_blocking(move || {
-                    let commits = engine
+                    let mut commits = engine
                         .load_commit_graph(expanded_limit, 0, None)
                         .unwrap_or_default();
                     let found = commits
                         .iter()
                         .position(|c| c.oid == oid_search || c.oid.starts_with(&oid_search));
                     let diffs = found
-                        .and_then(|i| commits.get(i))
-                        .map(|c| CommitPreview::load(&engine, &c.oid))
+                        .and_then(|i| commits.get_mut(i))
+                        .map(|c| {
+                            let preview = CommitPreview::load(&engine, &c.oid);
+                            c.is_signed = preview.is_signed;
+                            preview
+                        })
                         .unwrap_or_default();
                     (commits, found, diffs)
                 })
                 .await;
 
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
 
+                let mut cleared_active_query = false;
                 if let Ok((commits, found, diffs)) = loaded
                     && let Some(repo) = app
                         .open_repos
                         .iter_mut()
-                        .find(|r| r.engine.repo_path == repo_path)
+                        .find(|r| r.engine.repo_path == repo_path && r.history_request == req_id)
                 {
                     if let Some(idx) = found {
-                        repo.history_query.clear();
+                        if !repo.history_query.is_empty() {
+                            repo.history_query.clear();
+                            cleared_active_query = true;
+                        }
                         repo.loading_history = false;
-                        repo.history_request = uuid::Uuid::new_v4();
                         repo.diff_request = uuid::Uuid::new_v4();
                         repo.commit_limit = expanded_limit;
                         repo.commits = commits;
+                        repo.recompute_max_lanes();
                         repo.selected_commit_idx = Some(idx);
                         repo.selected_commit_file_idx = 0;
                         repo.commit_preview = diffs;
@@ -1178,10 +1332,30 @@ impl GitHedgehogApp {
                         app.notify_toast(ToastKind::Info, msg, cx);
                     }
                 }
+                if cleared_active_query && app.active_repo().is_some_and(|r| r.engine.repo_path == repo_path)
+                {
+                    app.displayed_search.clear();
+                    app.search_input.update(cx, |s, cx| s.set_value("", window, cx));
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub fn push_overlay_loading(&mut self, label: impl Into<String>) -> u64 {
+        self.overlay_loading_seq = self.overlay_loading_seq.wrapping_add(1);
+        let token = self.overlay_loading_seq;
+        self.overlay_loading_stack.push((token, label.into()));
+        token
+    }
+
+    pub fn pop_overlay_loading(&mut self, token: u64) {
+        self.overlay_loading_stack.retain(|(t, _)| *t != token);
+    }
+
+    pub fn current_overlay_loading(&self) -> Option<&str> {
+        self.overlay_loading_stack.last().map(|(_, s)| s.as_str())
     }
 
     pub fn begin_busy(&mut self, label: impl Into<String>, cx: &mut Context<Self>) {
@@ -1199,37 +1373,53 @@ impl GitHedgehogApp {
         }
     }
 
+    pub fn sync_active_tab_drafts(&mut self, cx: &App) {
+        if self.show_new_tab || self.active_repo_idx >= self.open_repos.len() {
+            return;
+        }
+        let summary = self.commit_summary_input.read(cx).value().to_string();
+        let body = self.commit_body_input.read(cx).value().to_string();
+        self.open_repos[self.active_repo_idx].draft_commit_summary = summary;
+        self.open_repos[self.active_repo_idx].draft_commit_body = body;
+    }
+
+    pub fn restore_active_tab_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (next_summary, next_body, query) = if let Some(repo) = self.active_repo() {
+            (
+                repo.draft_commit_summary.clone(),
+                repo.draft_commit_body.clone(),
+                repo.history_query.clone(),
+            )
+        } else {
+            (String::new(), String::new(), String::new())
+        };
+        self.commit_summary_input
+            .update(cx, |input, cx| input.set_value(next_summary, window, cx));
+        self.commit_body_input
+            .update(cx, |input, cx| input.set_value(next_body, window, cx));
+        if self.displayed_search != query {
+            self.displayed_search = query.clone();
+            self.search_input
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+        }
+    }
+
     pub fn select_repo_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.open_repos.len() {
             return;
         }
-        // Persist in-progress commit draft for the outgoing repository tab.
         let prev_idx = self.active_repo_idx;
-        if prev_idx < self.open_repos.len() && prev_idx != idx {
-            let summary = self.commit_summary_input.read(cx).value().to_string();
-            let body = self.commit_body_input.read(cx).value().to_string();
-            self.open_repos[prev_idx].draft_commit_summary = summary;
-            self.open_repos[prev_idx].draft_commit_body = body;
+        let was_new_tab = self.show_new_tab;
+        if !was_new_tab && prev_idx != idx {
+            self.sync_active_tab_drafts(cx);
         }
 
         self.show_new_tab = false;
         self.active_repo_idx = idx;
         self.active_main_tab = MainTab::Repository;
 
-        // Restore per-tab commit draft & search query.
-        if prev_idx != idx {
-            let next_summary = self.open_repos[idx].draft_commit_summary.clone();
-            let next_body = self.open_repos[idx].draft_commit_body.clone();
-            self.commit_summary_input
-                .update(cx, |input, cx| input.set_value(next_summary, window, cx));
-            self.commit_body_input
-                .update(cx, |input, cx| input.set_value(next_body, window, cx));
-        }
-        let query = self.open_repos[idx].history_query.clone();
-        if self.displayed_search != query {
-            self.displayed_search = query.clone();
-            self.search_input
-                .update(cx, |input, cx| input.set_value(query, window, cx));
+        if was_new_tab || prev_idx != idx {
+            self.restore_active_tab_inputs(window, cx);
         }
         self.save_open_repos();
         self.ensure_active_terminal_if_visible(cx);
@@ -1237,11 +1427,53 @@ impl GitHedgehogApp {
         cx.notify();
     }
 
+    pub fn close_repo_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.open_repos.len() {
+            return;
+        }
+        let closing_active = !self.show_new_tab && idx == self.active_repo_idx;
+        if !closing_active && !self.show_new_tab {
+            self.sync_active_tab_drafts(cx);
+        }
+        self.open_repos.remove(idx);
+        if self.open_repos.is_empty() {
+            self.active_repo_idx = 0;
+            self.show_new_tab = false;
+        } else if idx < self.active_repo_idx {
+            self.active_repo_idx -= 1;
+        } else if self.active_repo_idx >= self.open_repos.len() {
+            self.active_repo_idx = self.open_repos.len() - 1;
+        }
+        if closing_active || self.open_repos.is_empty() {
+            self.restore_active_tab_inputs(window, cx);
+            if !self.open_repos.is_empty() {
+                self.refresh_repo_github_prs(cx);
+            }
+        }
+        self.save_open_repos();
+        cx.notify();
+    }
+
     pub fn notify_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
         self.toast = Some(ToastMessage {
             kind,
             text: msg.into(),
         });
+        // Auto-dismiss transient Info/Success toasts after 4.5s; keep Errors visible until dismissed.
+        if matches!(kind, ToastKind::Info | ToastKind::Success) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(4500)).await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.toast_seq == seq {
+                        app.toast = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -1269,8 +1501,106 @@ impl GitHedgehogApp {
         );
     }
 
+    pub fn open_input_modal(
+        &mut self,
+        modal: ModalKind,
+        primary_val: &str,
+        secondary_val: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let l = self.language;
+        let (p1, p2) = match &modal {
+            ModalKind::CloneRepo => (
+                l.t(
+                    "https://github.com/owner/repo.git",
+                    "https://github.com/owner/repo.git",
+                ),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            ModalKind::Push { .. } => (
+                l.t("Destination branch name", "대상 브랜치 이름"),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            ModalKind::CreateBranch { .. } => (
+                l.t("feature/my-branch", "feature/my-branch"),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            ModalKind::CreateTag { .. } => (
+                l.t("v1.0.0", "v1.0.0"),
+                l.t(
+                    "Release notes or annotation (optional)",
+                    "릴리즈 노트 또는 주석 (선택 사항)",
+                ),
+            ),
+            ModalKind::CreateStash => (
+                l.t(
+                    "WIP: describe stashed changes (optional)",
+                    "작업 중인 변경 사항 메모 (선택 사항)",
+                ),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            ModalKind::AddWorktree => (
+                l.t("worktree-branch-name", "작업 트리용 새 브랜치 이름"),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            ModalKind::AddRemote { .. } => (
+                l.t("origin", "origin"),
+                l.t(
+                    "https://github.com/owner/repo.git",
+                    "https://github.com/owner/repo.git",
+                ),
+            ),
+            ModalKind::EditIdentity { .. } => (
+                l.t("Your Name", "작성자 이름"),
+                l.t("you@example.com", "you@example.com"),
+            ),
+            ModalKind::Reword { .. } => (
+                l.t("New commit subject", "새 커밋 제목"),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            ModalKind::CreatePullRequest => (
+                l.t("Pull request title", "Pull Request 제목"),
+                l.t("main", "main"),
+            ),
+            ModalKind::CreateCloudPatch => (
+                l.t("Patch title", "패치 제목"),
+                l.t("Description (optional)", "설명 (선택 사항)"),
+            ),
+            ModalKind::CreateWorkspace => (
+                l.t(
+                    "Workspace name (e.g. Core Services)",
+                    "워크스페이스 이름 (예: Core Services)",
+                ),
+                l.t("Description (optional)", "설명 (선택 사항)"),
+            ),
+            ModalKind::GitFlowMenu => (
+                l.t("login-ui or 1.2.0", "login-ui 또는 1.2.0"),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+            _ => (
+                l.t("Enter value...", "값을 입력하세요..."),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
+        };
+        let v1 = primary_val.to_string();
+        let v2 = secondary_val.to_string();
+        self.modal_primary_input.update(cx, |s, cx| {
+            s.set_placeholder(p1, window, cx);
+            s.set_value(v1, window, cx);
+            s.focus(window, cx);
+        });
+        self.modal_secondary_input.update(cx, |s, cx| {
+            s.set_placeholder(p2, window, cx);
+            s.set_value(v2, window, cx);
+        });
+        self.modal = modal;
+        cx.notify();
+    }
+
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_context_menu = None;
+        self.command_palette_selected_idx = 0;
         self.command_palette_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.modal = ModalKind::CommandPalette;
@@ -1418,22 +1748,18 @@ impl GitHedgehogApp {
             "pull-rebase" => self.pull_current(PullMode::Rebase, cx),
             "push" => self.open_push(window, cx),
             "branch" => {
-                self.modal_primary_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.modal = ModalKind::CreateBranch { from_ref: None };
-                self.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
+                self.open_input_modal(ModalKind::CreateBranch { from_ref: None }, "", "", window, cx);
+                return;
             }
             "merge" => self.modal = ModalKind::MergeBranchPicker,
             "stash" => {
-                self.modal_primary_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.modal = ModalKind::CreateStash;
-                self.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
+                self.open_input_modal(ModalKind::CreateStash, "", "", window, cx);
+                return;
             }
             "undo" => self.undo_last(cx),
             "redo" => self.redo_last(cx),
             "terminal" => self.toggle_terminal(cx),
-            "open" => self.open_repo_dialog(cx),
+            "open" => self.open_repo_dialog(window, cx),
             "clone" => self.open_clone_modal(window, cx),
             "workspaces" => self.active_main_tab = MainTab::Workspaces,
             "launchpad" => self.active_main_tab = MainTab::Launchpad,
@@ -1450,13 +1776,15 @@ impl GitHedgehogApp {
             return;
         }
         let has_repo = self.active_repo().is_some();
-        let top = self
+        let enabled: Vec<&'static str> = self
             .filtered_command_palette_entries(cx)
             .into_iter()
-            .find(|(_, _, req)| !req || has_repo)
-            .map(|(k, _, _)| k);
-        if let Some(key) = top {
-            self.execute_command_palette_key(key, window, cx);
+            .filter(|(_, _, req)| !req || has_repo)
+            .map(|(k, _, _)| k)
+            .collect();
+        if !enabled.is_empty() {
+            let idx = self.command_palette_selected_idx.min(enabled.len() - 1);
+            self.execute_command_palette_key(enabled[idx], window, cx);
         }
     }
 
@@ -1488,7 +1816,7 @@ impl GitHedgehogApp {
             ModalKind::CloneRepo => {
                 let trimmed = v1.trim().to_string();
                 if trimmed.contains("://") || trimmed.starts_with("git@") {
-                    self.clone_repository(trimmed, cx);
+                    self.clone_repository(trimmed, window, cx);
                 } else {
                     cx.notify();
                 }
@@ -1523,7 +1851,6 @@ impl GitHedgehogApp {
             ModalKind::CreatePullRequest => self.create_github_pr(v1, v2, cx),
             ModalKind::CreateCloudPatch => self.publish_cloud_patch(v1, v2, cx),
             ModalKind::CreateWorkspace => self.create_workspace(v1, v2, cx),
-            ModalKind::GitFlowMenu => self.gitflow_start("feature", &v1, cx),
             ModalKind::CommandPalette => self.execute_top_command_palette_item(window, cx),
             _ => {}
         }
@@ -1548,7 +1875,12 @@ impl GitHedgehogApp {
         })
     }
 
-    pub fn handle_global_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn handle_global_keystroke(
+        &mut self,
+        ev: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.show_startup_splash || self.is_signing_in {
             return;
         }
@@ -1563,8 +1895,32 @@ impl GitHedgehogApp {
             }
             if self.modal != ModalKind::None && self.modal != ModalKind::LoginGate {
                 self.modal = ModalKind::None;
+                self.command_palette_selected_idx = 0;
                 cx.notify();
                 return;
+            }
+            return;
+        }
+
+        if self.modal == ModalKind::CommandPalette
+            && !mods.secondary(cx)
+            && !mods.alt
+            && matches!(key, "up" | "down")
+        {
+            let has_repo = self.active_repo().is_some();
+            let count = self
+                .filtered_command_palette_entries(cx)
+                .into_iter()
+                .filter(|(_, _, req)| !req || has_repo)
+                .count();
+            if count > 0 {
+                let cur = self.command_palette_selected_idx.min(count - 1);
+                self.command_palette_selected_idx = if key == "down" {
+                    (cur + 1) % count
+                } else {
+                    (cur + count - 1) % count
+                };
+                cx.notify();
             }
             return;
         }
@@ -1618,16 +1974,12 @@ impl GitHedgehogApp {
     // --- Repository Opening / Cloning / Refreshing ---
 
     pub fn open_clone_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal_primary_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
         self.clone_search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.modal = ModalKind::CloneRepo;
-        self.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
+        self.open_input_modal(ModalKind::CloneRepo, "", "", window, cx);
         if self.github_token.is_some() && self.github_repos.is_empty() {
             self.refresh_github_repos(cx);
         }
-        cx.notify();
     }
 
     pub fn refresh_github_repos(&mut self, cx: &mut Context<Self>) {
@@ -1668,14 +2020,10 @@ impl GitHedgehogApp {
         self.open_repos.push(OpenRepoTab::from_loaded(data));
     }
 
-    pub fn open_repo_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub fn open_repo_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Fast path if the exact path is already open in a tab
         if let Some(idx) = self.open_repos.iter().position(|r| r.engine.repo_path == path) {
-            self.show_new_tab = false;
-            self.active_repo_idx = idx;
-            self.active_main_tab = MainTab::Repository;
-            self.save_open_repos();
-            cx.notify();
+            self.select_repo_tab(idx, window, cx);
             return;
         }
 
@@ -1688,13 +2036,13 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::Ko => format!("{display_name} 프로젝트를 불러오는 중..."),
         };
 
-        self.loading_repo_label = Some(load_label.clone());
+        let overlay_tok = self.push_overlay_loading(load_label.clone());
         self.begin_busy(load_label, cx);
 
         let rt = Arc::clone(&self.runtime);
         let original_path = path.clone();
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || -> anyhow::Result<Option<LoadedRepoData>> {
                     resolve_repository(&path)?
@@ -1703,26 +2051,25 @@ impl GitHedgehogApp {
                 })
                 .await;
 
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
 
                 match res {
                     Ok(Ok(Some(loaded))) => {
                         let root = loaded.engine.repo_path.clone();
                         if let Some(idx) = app.open_repos.iter().position(|r| r.engine.repo_path == root) {
-                            app.show_new_tab = false;
-                            app.active_repo_idx = idx;
-                            app.active_main_tab = MainTab::Repository;
-                            app.save_open_repos();
-                            cx.notify();
+                            app.select_repo_tab(idx, window, cx);
                             return;
                         }
                         let name = loaded.summary.name.clone();
+                        app.sync_active_tab_drafts(cx);
                         app.add_loaded_tab(loaded);
-                        app.active_repo_idx = app.open_repos.len() - 1;
+                        let new_idx = app.open_repos.len() - 1;
+                        app.active_repo_idx = new_idx;
                         app.show_new_tab = false;
                         app.active_main_tab = MainTab::Repository;
+                        app.restore_active_tab_inputs(window, cx);
                         app.save_open_repos();
                         app.refresh_repo_github_prs(cx);
                         app.notify_toast(
@@ -1757,45 +2104,50 @@ impl GitHedgehogApp {
         .detach();
     }
 
-    pub fn open_repo_dialog(&mut self, cx: &mut Context<Self>) {
+    pub fn open_repo_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.language.t("Open Git Repository", "Git 저장소 열기").into();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Open Git Repository".into()),
+            prompt: Some(prompt),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = rx.await
                 && let Some(folder) = paths.pop()
             {
-                let _ = this.update(cx, |app, cx| {
-                    app.open_repo_path(folder, cx);
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.open_repo_path(folder, window, cx);
                 });
             }
         })
         .detach();
     }
 
-    pub fn init_repo_dialog(&mut self, cx: &mut Context<Self>) {
+    pub fn init_repo_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self
+            .language
+            .t("Initialize New Git Repository", "새 Git 저장소 초기화")
+            .into();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Initialize New Git Repository".into()),
+            prompt: Some(prompt),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = rx.await
                 && let Some(folder) = paths.pop()
             {
-                let _ = this.update(cx, |app, cx| {
-                    app.init_and_open_path(folder, cx);
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.init_and_open_path(folder, window, cx);
                 });
             }
         })
         .detach();
     }
 
-    pub fn init_and_open_path(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+    pub fn init_and_open_path(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = ModalKind::None;
         let display_name = folder
             .file_name()
@@ -1805,20 +2157,20 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::En => format!("Initializing {display_name}..."),
             crate::i18n::AppLanguage::Ko => format!("{display_name} Git 저장소 초기화 중..."),
         };
-        self.loading_repo_label = Some(label.clone());
+        let overlay_tok = self.push_overlay_loading(label.clone());
         self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
         let folder_init = folder.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || GitEngine::init_repo(&folder_init, "main"))
                 .await;
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
                 match res {
-                    Ok(Ok(_)) => app.open_repo_path(folder, cx),
+                    Ok(Ok(_)) => app.open_repo_path(folder, window, cx),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("git init failed: {e}"), cx),
                     Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
@@ -1830,7 +2182,7 @@ impl GitHedgehogApp {
     /// Handles OS file/folder Drag & Drop onto the GitHedgehog window.
     /// - Single or multiple Git repositories (or files inside them) open asynchronously in tabs.
     /// - A non-Git project folder offers one-click `git init` or Clone.
-    pub fn handle_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    pub fn handle_dropped_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
@@ -1839,13 +2191,13 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::En => "Loading dropped project...".to_string(),
             crate::i18n::AppLanguage::Ko => "드롭한 프로젝트를 불러오는 중...".to_string(),
         };
-        self.loading_repo_label = Some(label.clone());
+        let overlay_tok = self.push_overlay_loading(label.clone());
         self.begin_busy(label, cx);
 
         let owned_paths: Vec<PathBuf> = paths.to_vec();
         let rt = Arc::clone(&self.runtime);
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = rt
                 .spawn_blocking(move || {
                     let mut failure = None;
@@ -1890,9 +2242,9 @@ impl GitHedgehogApp {
                 })
                 .await;
 
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
 
                 let Ok((loaded_tabs, first_non_git_dir, failure)) = result else {
                     app.notify_toast(ToastKind::Error, "Could not load dropped folders", cx);
@@ -1901,21 +2253,27 @@ impl GitHedgehogApp {
 
                 let mut opened_count = 0usize;
                 let mut last_name = String::new();
+                let mut target_idx = app.active_repo_idx;
+                if !loaded_tabs.is_empty() {
+                    app.sync_active_tab_drafts(cx);
+                }
                 for data in loaded_tabs {
                     let root = data.engine.repo_path.clone();
                     last_name = data.summary.name.clone();
                     if let Some(idx) = app.open_repos.iter().position(|r| r.engine.repo_path == root) {
-                        app.active_repo_idx = idx;
+                        target_idx = idx;
                     } else {
                         app.add_loaded_tab(data);
-                        app.active_repo_idx = app.open_repos.len() - 1;
+                        target_idx = app.open_repos.len() - 1;
                     }
                     opened_count += 1;
                 }
 
                 if opened_count > 0 {
+                    app.active_repo_idx = target_idx;
                     app.show_new_tab = false;
                     app.active_main_tab = MainTab::Repository;
+                    app.restore_active_tab_inputs(window, cx);
                     app.save_open_repos();
                     app.refresh_repo_github_prs(cx);
                     let msg = if opened_count > 1 {
@@ -1949,22 +2307,31 @@ impl GitHedgehogApp {
         .detach();
     }
 
-    pub fn clone_repository(&mut self, url: String, cx: &mut Context<Self>) {
+    pub fn clone_repository(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         let url = url.trim().to_string();
         if url.is_empty() {
-            self.notify_toast(ToastKind::Error, "Repository URL is required", cx);
+            self.notify_toast(
+                ToastKind::Error,
+                self.language
+                    .t("Repository URL is required", "저장소 URL을 입력해 주세요"),
+                cx,
+            );
             return;
         }
+        let prompt = self
+            .language
+            .t("Choose Destination Folder for Clone", "클론할 대상 폴더 선택")
+            .into();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose Destination Folder for Clone".into()),
+            prompt: Some(prompt),
         });
 
         let token = self.github_token.clone();
         let rt = Arc::clone(&self.runtime);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(mut paths))) = rx.await else {
                 return;
             };
@@ -1972,34 +2339,50 @@ impl GitHedgehogApp {
                 return;
             };
 
-            let repo_name = url
-                .trim_end_matches('/')
-                .rsplit('/')
+            // Handle both HTTPS (`.../org/repo.git`) and SCP SSH (`git@host:org/repo.git` or `git@host:repo.git`).
+            let raw_name = url
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\', ':'])
                 .next()
                 .unwrap_or("cloned-repo")
-                .trim_end_matches(".git")
-                .to_string();
+                .trim_end_matches(".git");
+            let sanitized: String = raw_name
+                .chars()
+                .filter(|c| {
+                    !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control()
+                })
+                .collect();
+            let repo_name = if sanitized.trim_matches('.').is_empty() {
+                "cloned-repo".to_string()
+            } else {
+                sanitized
+            };
             let dest = parent.join(&repo_name);
 
-            let _ = this.update(cx, |app, cx| {
-                let label = match app.language {
-                    crate::i18n::AppLanguage::En => format!("Cloning {repo_name}..."),
-                    crate::i18n::AppLanguage::Ko => format!("{repo_name} 저장소를 클론하는 중..."),
-                };
-                app.loading_repo_label = Some(label.clone());
-                app.modal = ModalKind::None;
-                app.begin_busy(label, cx);
-            });
+            let overlay_tok = this
+                .update(cx, |app, cx| {
+                    let label = match app.language {
+                        crate::i18n::AppLanguage::En => format!("Cloning {repo_name}..."),
+                        crate::i18n::AppLanguage::Ko => format!("{repo_name} 저장소를 클론하는 중..."),
+                    };
+                    let tok = app.push_overlay_loading(label.clone());
+                    app.modal = ModalKind::None;
+                    app.begin_busy(label, cx);
+                    tok
+                })
+                .ok();
 
             let dest_c = dest.clone();
             let res = rt
                 .spawn_blocking(move || GitEngine::clone_repo(&url, &dest_c, token.as_deref()))
                 .await;
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                if let Some(tok) = overlay_tok {
+                    app.pop_overlay_loading(tok);
+                }
                 match res {
-                    Ok(Ok(_)) => app.open_repo_path(dest, cx),
+                    Ok(Ok(_)) => app.open_repo_path(dest, window, cx),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Clone failed: {e}"), cx),
                     Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
                 }
@@ -2026,9 +2409,14 @@ impl GitHedgehogApp {
         repo.refresh_request = request;
         repo.history_request = request;
         repo.loading_history = false;
+        let diff_request = repo.diff_request;
         let engine = repo.engine.clone();
         let commit_limit = repo.commit_limit;
         let current_oid = repo.selected_commit().map(|c| c.oid.clone());
+        let cached = repo
+            .selected_commit()
+            .filter(|_| !repo.is_loading_diff && repo.commit_preview.error.is_none())
+            .map(|c| (c.oid.clone(), repo.commit_preview.clone()));
         let search_query = Some(repo.history_query.clone());
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -2039,21 +2427,27 @@ impl GitHedgehogApp {
                         commit_limit,
                         search_query,
                         current_oid,
-                        None,
+                        cached,
                     )
                 })
                 .await;
-            if let Ok(Ok(snap)) = snap {
+            if let Ok(Ok(mut snap)) = snap {
                 let _ = this.update(cx, |app, cx| {
+                    let repo_path = snap.repo_path.clone();
                     if let Some(repo) = app
                         .open_repos
                         .iter_mut()
-                        .find(|r| r.engine.repo_path == snap.repo_path && r.refresh_request == request)
+                        .find(|r| r.engine.repo_path == repo_path && r.refresh_request == request)
                     {
-                        repo.apply_refresh_snapshot(snap);
+                        if repo.history_request != request {
+                            snap.commits = None;
+                        }
+                        let preserve_diff = repo.diff_request != diff_request;
+                        repo.apply_refresh_snapshot(snap, preserve_diff);
                         if let Some(ref w) = repo.watcher {
                             w.clear();
                         }
+                        app.reconcile_open_working_diff_for(&repo_path, cx);
                         cx.notify();
                     }
                 });
@@ -2089,19 +2483,19 @@ impl GitHedgehogApp {
             .map(|c| (c.oid.clone(), repo.commit_preview.clone()));
         let search_query = Some(repo.history_query.clone());
 
-        self.is_refreshing = true;
-        if show_status_spinner {
+        self.refresh_in_flight = self.refresh_in_flight.saturating_add(1);
+        let overlay_tok = if show_status_spinner {
             let label = match self.language {
                 crate::i18n::AppLanguage::En => "Refreshing repository...".to_string(),
                 crate::i18n::AppLanguage::Ko => "저장소 새로고침 중...".to_string(),
             };
-            if show_overlay {
-                self.loading_repo_label = Some(label.clone());
-            }
+            let tok = show_overlay.then(|| self.push_overlay_loading(label.clone()));
             self.begin_busy(label, cx);
+            tok
         } else {
             cx.notify();
-        }
+            None
+        };
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -2118,11 +2512,11 @@ impl GitHedgehogApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                app.is_refreshing = false;
+                app.refresh_in_flight = app.refresh_in_flight.saturating_sub(1);
                 if show_status_spinner {
                     app.end_busy();
-                    if show_overlay {
-                        app.loading_repo_label = None;
+                    if let Some(tok) = overlay_tok {
+                        app.pop_overlay_loading(tok);
                     }
                 }
                 let result = match snap {
@@ -2130,25 +2524,23 @@ impl GitHedgehogApp {
                     Err(e) => Err(e.to_string()),
                 };
                 if let Ok(mut snap) = result {
+                    let repo_path = snap.repo_path.clone();
                     let scroll_to = if focus_oid.is_some() {
                         snap.selected_idx
                     } else {
                         None
                     };
+                    let mut applied = false;
                     if let Some(repo) = app
                         .open_repos
                         .iter_mut()
-                        .find(|r| r.engine.repo_path == snap.repo_path && r.refresh_request == request)
+                        .find(|r| r.engine.repo_path == repo_path && r.refresh_request == request)
                     {
                         if repo.history_request != request {
                             snap.commits = None;
-                        } else if repo.diff_request != diff_request {
-                            // User clicked a different commit while refreshing: keep new commit list
-                            // but preserve their newer detail preview selection.
-                            snap.selected_idx = repo.selected_commit_idx;
-                            snap.commit_preview = None;
                         }
-                        repo.apply_refresh_snapshot(snap);
+                        let preserve_diff = repo.diff_request != diff_request;
+                        repo.apply_refresh_snapshot(snap, preserve_diff);
                         if let Some(ref w) = repo.watcher {
                             w.clear();
                         }
@@ -2156,6 +2548,10 @@ impl GitHedgehogApp {
                             repo.scroll_handle
                                 .scroll_to_item_strict(idx, ScrollStrategy::Center);
                         }
+                        applied = true;
+                    }
+                    if applied {
+                        app.reconcile_open_working_diff_for(&repo_path, cx);
                     }
                 } else if let Err(e) = result
                     && app.active_repo().is_some_and(|r| r.refresh_request == request)
@@ -2164,6 +2560,53 @@ impl GitHedgehogApp {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn reconcile_open_working_diff_for(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(repo) = self.open_repos.iter_mut().find(|r| r.engine.repo_path == root) else {
+            return;
+        };
+        let Some(path) = repo.active_file_diff.as_ref().map(|d| d.path.clone()) else {
+            return;
+        };
+        let staged = repo.active_diff_staged;
+        let untracked_now = if staged {
+            repo.status.staged.iter().any(|f| f.path == path).then_some(false)
+        } else {
+            repo.status
+                .unstaged
+                .iter()
+                .find(|f| f.path == path)
+                .map(|f| f.kind == hedgehog_core::FileChangeKind::Untracked)
+        };
+        let Some(is_untracked) = untracked_now else {
+            repo.clear_file_selection();
+            return;
+        };
+        if repo.diff_mode == DiffViewMode::Editor {
+            return;
+        }
+        let engine = repo.engine.clone();
+        let req = uuid::Uuid::new_v4();
+        repo.file_request = req;
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.file_diff(&path, staged, is_untracked))
+                .await;
+            if let Ok(Ok(diff)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(r) = app.open_repos.iter_mut().find(|r| r.file_request == req) {
+                        r.active_diff_staged = staged;
+                        r.active_diff_untracked = is_untracked;
+                        r.active_diff_index = crate::views::diff_viewer::index_diff_hunks(&diff.hunks);
+                        r.active_file_diff = Some(diff);
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -2226,8 +2669,12 @@ impl GitHedgehogApp {
                     Ok(Ok((commits, diffs))) => {
                         repo.commit_limit = skip + COMMIT_PAGE_SIZE;
                         repo.commits = commits;
+                        repo.recompute_max_lanes();
                         if !append {
                             repo.diff_request = uuid::Uuid::new_v4();
+                            if let Some(first) = repo.commits.first_mut() {
+                                first.is_signed = diffs.is_signed;
+                            }
                             repo.commit_preview = diffs;
                             repo.is_loading_diff = false;
                             repo.selected_commit_idx = (!repo.commits.is_empty()).then_some(0);
@@ -2263,8 +2710,9 @@ impl GitHedgehogApp {
         if repo.diff_mode != DiffViewMode::Split {
             repo.diff_mode = DiffViewMode::Inline;
         }
-        repo.active_file_diff = None;
+        repo.set_active_file_diff(None);
         repo.active_blame.clear();
+        repo.active_blame_widest = None;
         repo.loading_file = true;
         repo.loading_blame = false;
         let request = uuid::Uuid::new_v4();
@@ -2283,9 +2731,9 @@ impl GitHedgehogApp {
                 repo.loading_file = false;
                 match result {
                     Ok(Ok(diff)) => {
-                        repo.active_file_diff = Some(diff);
                         repo.active_diff_staged = staged;
                         repo.active_diff_untracked = untracked;
+                        repo.set_active_file_diff(Some(diff));
                     }
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Diff: {e}"), cx),
                     Err(e) => app.notify_toast(ToastKind::Error, format!("Diff: {e}"), cx),
@@ -2320,7 +2768,7 @@ impl GitHedgehogApp {
                 };
                 repo.loading_blame = false;
                 match result {
-                    Ok(Ok(lines)) => repo.active_blame = lines,
+                    Ok(Ok(lines)) => repo.set_active_blame(lines),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Blame: {e}"), cx),
                     Err(e) => app.notify_toast(ToastKind::Error, format!("Blame: {e}"), cx),
                 }
@@ -2373,58 +2821,87 @@ impl GitHedgehogApp {
     }
 
     pub fn save_editor_file(&mut self, cx: &mut Context<Self>) {
-        let l = self.language;
-        let Some(repo) = self.active_repo_mut() else {
+        let Some(repo) = self.active_repo() else {
             return;
         };
         let Some(diff) = repo.active_file_diff.as_ref().filter(|d| !d.is_binary) else {
             return;
         };
         let path = diff.path.clone();
-        let Some(draft) = repo.drafts.get_mut(&path) else {
+        let Some(draft) = repo.drafts.get(&path) else {
             return;
         };
-        let edited = draft.input.read(cx).value();
-        let Some(content) = repo
-            .engine
-            .read_working_file(&path)
-            .ok()
-            .and_then(|disk| editor_content(&draft.original, &disk, &edited))
-        else {
-            self.notify_toast(
-                ToastKind::Error,
-                l.t(
-                    "File changed or unreadable. Copy your edits before reloading.",
-                    "파일이 변경되었거나 읽을 수 없습니다. 편집 내용을 복사한 후 다시 불러오세요.",
-                ),
-                cx,
-            );
-            return;
-        };
-        if let Err(e) = repo.engine.write_working_file(&path, &content) {
-            self.notify_toast(
-                ToastKind::Error,
-                format!("{} {e}", l.t("Save failed", "저장 실패")),
-                cx,
-            );
-            return;
-        }
-        draft.original = content;
-        repo.file_request = uuid::Uuid::new_v4();
-        repo.loading_blame = false;
-        repo.active_blame.clear();
-        if let Ok(diff) = repo
-            .engine
-            .file_diff(&path, repo.active_diff_staged, repo.active_diff_untracked)
-        {
-            repo.active_file_diff = Some(diff);
-        }
-        self.refresh_active_repo(cx);
-        self.notify_toast(
-            ToastKind::Success,
-            format!("{} {path}", l.t("Saved", "저장 완료")),
-            cx,
-        );
+        let original = draft.original.clone();
+        let edited = draft.input.read(cx).value().to_string();
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let staged = repo.active_diff_staged;
+        let untracked = repo.active_diff_untracked;
+
+        self.begin_busy(self.language.t("Saving file...", "파일 저장 중..."), cx);
+        let rt = Arc::clone(&self.runtime);
+        let path_run = path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(
+                    move || -> std::result::Result<(String, Option<FileDiff>), (bool, String)> {
+                        let disk = engine
+                            .read_working_file(&path_run)
+                            .map_err(|_| (true, String::new()))?;
+                        let content =
+                            editor_content(&original, &disk, &edited).ok_or_else(|| (true, String::new()))?;
+                        engine
+                            .write_working_file(&path_run, &content)
+                            .map_err(|e| (false, e.to_string()))?;
+                        let updated_diff = engine.file_diff(&path_run, staged, untracked).ok();
+                        Ok((content, updated_diff))
+                    },
+                )
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                let l = app.language;
+                match res {
+                    Ok(Ok((content, updated_diff))) => {
+                        if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                            if let Some(draft) = repo.drafts.get_mut(&path) {
+                                draft.original = content;
+                            }
+                            repo.file_request = uuid::Uuid::new_v4();
+                            repo.loading_blame = false;
+                            repo.active_blame.clear();
+                            repo.active_blame_widest = None;
+                            if let Some(diff) = updated_diff
+                                && repo.active_file_diff.as_ref().is_some_and(|d| d.path == path)
+                            {
+                                repo.set_active_file_diff(Some(diff));
+                            }
+                        }
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            format!("{} {path}", l.t("Saved", "저장 완료")),
+                            cx,
+                        );
+                    }
+                    Ok(Err((true, _))) => app.notify_toast(
+                        ToastKind::Error,
+                        l.t(
+                            "File changed or unreadable. Copy your edits before reloading.",
+                            "파일이 변경되었거나 읽을 수 없습니다. 편집 내용을 복사한 후 다시 불러오세요.",
+                        ),
+                        cx,
+                    ),
+                    Ok(Err((false, e))) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{} {e}", l.t("Save failed", "저장 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Save task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn reload_editor_file_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2466,105 +2943,142 @@ impl GitHedgehogApp {
         }
     }
 
-    fn refresh_open_working_diff(&mut self, cx: &mut Context<Self>) {
-        let Some((path, staged, untracked)) = self.active_repo().and_then(|r| {
-            r.active_file_diff
-                .as_ref()
-                .map(|d| (d.path.clone(), r.active_diff_staged, r.active_diff_untracked))
-        }) else {
+    pub fn stage_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else {
             return;
         };
-        let still_exists = self.active_repo().is_some_and(|r| {
-            if staged {
-                r.status.staged.iter().any(|f| f.path == path)
-            } else {
-                r.status.unstaged.iter().any(|f| f.path == path)
-            }
-        });
-        if !still_exists {
-            if let Some(r) = self.active_repo_mut() {
-                r.active_file_diff = None;
-            }
-            cx.notify();
-            return;
-        }
-        self.open_working_file_diff(path, staged, untracked, cx);
-    }
-
-    pub fn stage_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.stage_file(path) {
-                Ok(_) => {
-                    if repo
-                        .active_file_diff
-                        .as_ref()
-                        .is_some_and(|d| d.path == path && !repo.active_diff_staged)
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let path_owned = path.to_string();
+        let path_run = path_owned.clone();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.stage_file(&path_run)).await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(())) => {
+                    if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root)
+                        && repo
+                            .active_file_diff
+                            .as_ref()
+                            .is_some_and(|d| d.path == path_owned && !repo.active_diff_staged)
                     {
-                        repo.active_file_diff = None;
+                        repo.clear_file_selection();
                     }
-                    self.refresh_active_repo(cx);
+                    app.refresh_repo_by_path(&root, cx);
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Stage failed: {e}"), cx),
-            }
-        }
+                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Stage failed: {e}"), cx),
+                Err(e) => app.notify_toast(ToastKind::Error, format!("Stage task error: {e}"), cx),
+            });
+        })
+        .detach();
     }
 
     pub fn unstage_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.unstage_file(path) {
-                Ok(_) => {
-                    if repo
-                        .active_file_diff
-                        .as_ref()
-                        .is_some_and(|d| d.path == path && repo.active_diff_staged)
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let path_owned = path.to_string();
+        let path_run = path_owned.clone();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.unstage_file(&path_run)).await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(())) => {
+                    if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root)
+                        && repo
+                            .active_file_diff
+                            .as_ref()
+                            .is_some_and(|d| d.path == path_owned && repo.active_diff_staged)
                     {
-                        repo.active_file_diff = None;
+                        repo.clear_file_selection();
                     }
-                    self.refresh_active_repo(cx);
+                    app.refresh_repo_by_path(&root, cx);
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Unstage failed: {e}"), cx),
-            }
-        }
+                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Unstage failed: {e}"), cx),
+                Err(e) => app.notify_toast(ToastKind::Error, format!("Unstage task error: {e}"), cx),
+            });
+        })
+        .detach();
     }
 
     pub fn stage_all(&mut self, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.stage_all() {
-                Ok(_) => {
-                    if !repo.active_diff_staged {
-                        repo.active_file_diff = None;
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        self.begin_busy(
+            self.language
+                .t("Staging all changes...", "모든 변경 스테이징 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.stage_all()).await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root)
+                            && !repo.active_diff_staged
+                        {
+                            repo.clear_file_selection();
+                        }
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Info,
+                            app.language
+                                .t("Staged all changes", "모든 변경 사항을 스테이징했습니다"),
+                            cx,
+                        );
                     }
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(
-                        ToastKind::Info,
-                        self.language
-                            .t("Staged all changes", "모든 변경 사항을 스테이징했습니다"),
-                        cx,
-                    );
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Stage all failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Stage all task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Stage all failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn unstage_all(&mut self, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            match repo.engine.unstage_all() {
-                Ok(_) => {
-                    if repo.active_diff_staged {
-                        repo.active_file_diff = None;
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        self.begin_busy(
+            self.language
+                .t("Unstaging all changes...", "모든 스테이징 해제 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || engine.unstage_all()).await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root)
+                            && repo.active_diff_staged
+                        {
+                            repo.clear_file_selection();
+                        }
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Info,
+                            app.language
+                                .t("Unstaged all changes", "모든 스테이징을 해제했습니다"),
+                            cx,
+                        );
                     }
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(
-                        ToastKind::Info,
-                        self.language
-                            .t("Unstaged all changes", "모든 스테이징을 해제했습니다"),
-                        cx,
-                    );
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Unstage all failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Unstage all task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Unstage all failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn discard_file(&mut self, path: &str, is_untracked: bool, cx: &mut Context<Self>) {
@@ -2632,81 +3146,119 @@ impl GitHedgehogApp {
     }
 
     fn run_discard(&mut self, path: &str, is_untracked: bool, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut() {
-            let patch = if is_untracked {
-                None
-            } else {
-                repo.engine
-                    .run_git(&[
-                        "--literal-pathspecs",
-                        "diff",
-                        "--binary",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--no-color",
-                        "--",
-                        path,
-                    ])
-                    .ok()
-                    .filter(|p| !p.is_empty() && !p.contains('\u{fffd}') && p.len() <= 2 * 1024 * 1024)
-            };
-            match repo.engine.discard_file(path, is_untracked) {
-                Ok(recovery_id) => {
-                    if let Some((id, blob)) = recovery_id {
-                        repo.undo.push(
-                            format!("Discard {path}"),
-                            UndoActionKind::DiscardUntracked {
-                                file_path: path.to_owned(),
-                                recovery_id: id,
-                                blob,
-                            },
-                        );
-                    } else if let Some(patch) = patch {
-                        repo.undo.push(
-                            format!("Discard {path}"),
-                            UndoActionKind::DiscardPatch {
-                                file_path: path.to_owned(),
-                                patch,
-                            },
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let path_owned = path.to_string();
+        let path_run = path_owned.clone();
+        self.begin_busy(
+            self.language.t("Discarding changes...", "변경 사항 버리는 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let patch = if is_untracked {
+                        None
+                    } else {
+                        engine.discard_patch(&path_run).ok().filter(|p| {
+                            !p.is_empty() && !p.contains('\u{fffd}') && p.len() <= 2 * 1024 * 1024
+                        })
+                    };
+                    let recovery_id = engine.discard_file(&path_run, is_untracked)?;
+                    hedgehog_core::Result::Ok((recovery_id, patch))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok((recovery_id, patch))) => {
+                        if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                            if let Some((id, blob)) = recovery_id {
+                                repo.undo.push(
+                                    format!("Discard {path_owned}"),
+                                    UndoActionKind::DiscardUntracked {
+                                        file_path: path_owned.clone(),
+                                        recovery_id: id,
+                                        blob,
+                                    },
+                                );
+                            } else if let Some(patch) = patch {
+                                repo.undo.push(
+                                    format!("Discard {path_owned}"),
+                                    UndoActionKind::DiscardPatch {
+                                        file_path: path_owned.clone(),
+                                        patch,
+                                    },
+                                );
+                            }
+                            if repo
+                                .active_file_diff
+                                .as_ref()
+                                .is_some_and(|d| d.path == path_owned)
+                            {
+                                repo.clear_file_selection();
+                            }
+                        }
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Info,
+                            format!("{} {path_owned}", app.language.t("Discarded", "변경 사항 버림")),
+                            cx,
                         );
                     }
-                    if repo.active_file_diff.as_ref().is_some_and(|d| d.path == path) {
-                        repo.clear_file_selection();
-                    }
-                    self.refresh_active_repo(cx);
-                    self.notify_toast(
-                        ToastKind::Info,
-                        format!("{} {path}", self.language.t("Discarded", "변경 사항 버림")),
-                        cx,
-                    );
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Discard failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Discard task error: {e}"), cx),
                 }
-                Err(e) => self.notify_toast(ToastKind::Error, format!("Discard failed: {e}"), cx),
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub fn stage_or_unstage_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else {
+        let Some(repo) = self.active_repo() else {
             return;
         };
         let Some(diff) = repo.active_file_diff.clone() else {
             return;
         };
         let staged = repo.active_diff_staged;
-        let res = if staged {
-            repo.engine.unstage_hunk(&diff, hunk_idx)
-        } else {
-            repo.engine.stage_hunk(&diff, hunk_idx)
-        };
-        match res {
-            Ok(_) => {
-                if let Ok(updated) = repo.engine.file_diff(&diff.path, staged, false) {
-                    repo.active_file_diff = Some(updated);
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let req = repo.file_request;
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    if staged {
+                        engine.unstage_hunk(&diff, hunk_idx)?;
+                    } else {
+                        engine.stage_hunk(&diff, hunk_idx)?;
+                    }
+                    let updated = engine.file_diff(&diff.path, staged, false).ok();
+                    hedgehog_core::Result::Ok(updated)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(updated)) => {
+                    if let Some(repo) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == root && r.file_request == req)
+                        && let Some(u) = updated
+                    {
+                        repo.set_active_file_diff(Some(u));
+                    }
+                    app.refresh_repo_by_path(&root, cx);
                 }
-                self.refresh_active_repo(cx);
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Hunk action failed: {e}"), cx),
-        }
+                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Hunk action failed: {e}"), cx),
+                Err(e) => app.notify_toast(ToastKind::Error, format!("Hunk task error: {e}"), cx),
+            });
+        })
+        .detach();
     }
 
     pub fn discard_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
@@ -2725,58 +3277,103 @@ impl GitHedgehogApp {
     }
 
     fn run_discard_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else {
+        let Some(repo) = self.active_repo() else {
             return;
         };
         let Some(diff) = repo.active_file_diff.clone() else {
             return;
         };
-        match repo.engine.discard_hunk(&diff, hunk_idx) {
-            Ok(_) => {
-                if let Ok(patch) = hedgehog_core::diff::build_hunk_patch(&diff, hunk_idx) {
-                    repo.undo.push(
-                        format!("Discard hunk {}", hunk_idx + 1),
-                        UndoActionKind::DiscardPatch {
-                            file_path: diff.path.clone(),
-                            patch,
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let req = repo.file_request;
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let patch = hedgehog_core::diff::build_hunk_patch(&diff, hunk_idx).ok();
+                    engine.discard_hunk(&diff, hunk_idx)?;
+                    let updated = engine.file_diff(&diff.path, false, false).ok();
+                    hedgehog_core::Result::Ok((diff.path, patch, updated))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok((file_path, patch, updated))) => {
+                    if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                        if let Some(p) = patch {
+                            repo.undo.push(
+                                format!("Discard hunk {}", hunk_idx + 1),
+                                UndoActionKind::DiscardPatch { file_path, patch: p },
+                            );
+                        }
+                        repo.active_blame.clear();
+                        repo.active_blame_widest = None;
+                        repo.loading_blame = false;
+                        if repo.file_request == req
+                            && let Some(u) = updated
+                        {
+                            repo.set_active_file_diff(Some(u));
+                        }
+                    }
+                    app.refresh_repo_by_path(&root, cx);
+                    app.notify_toast(
+                        ToastKind::Info,
+                        match app.language {
+                            crate::i18n::AppLanguage::En => format!("Discarded hunk #{}", hunk_idx + 1),
+                            crate::i18n::AppLanguage::Ko => {
+                                format!("구간 #{} 변경을 버렸습니다", hunk_idx + 1)
+                            }
                         },
+                        cx,
                     );
                 }
-                repo.active_blame.clear();
-                repo.file_request = uuid::Uuid::new_v4();
-                repo.loading_blame = false;
-                if let Ok(updated) = repo.engine.file_diff(&diff.path, false, false) {
-                    repo.active_file_diff = Some(updated);
-                }
-                self.refresh_active_repo(cx);
-                self.notify_toast(ToastKind::Info, format!("Discarded hunk #{}", hunk_idx + 1), cx);
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Discard hunk failed: {e}"), cx),
-        }
+                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Discard hunk failed: {e}"), cx),
+                Err(e) => app.notify_toast(ToastKind::Error, format!("Discard hunk task error: {e}"), cx),
+            });
+        })
+        .detach();
     }
 
     pub fn stage_or_unstage_line(&mut self, hunk_idx: usize, line_idx: usize, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else {
+        let Some(repo) = self.active_repo() else {
             return;
         };
         let Some(diff) = repo.active_file_diff.clone() else {
             return;
         };
         let staged = repo.active_diff_staged;
-        let res = if staged {
-            repo.engine.unstage_lines(&diff, hunk_idx, &[line_idx])
-        } else {
-            repo.engine.stage_lines(&diff, hunk_idx, &[line_idx])
-        };
-        match res {
-            Ok(_) => {
-                if let Ok(updated) = repo.engine.file_diff(&diff.path, staged, false) {
-                    repo.active_file_diff = Some(updated);
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let req = repo.file_request;
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    if staged {
+                        engine.unstage_lines(&diff, hunk_idx, &[line_idx])?;
+                    } else {
+                        engine.stage_lines(&diff, hunk_idx, &[line_idx])?;
+                    }
+                    let updated = engine.file_diff(&diff.path, staged, false).ok();
+                    hedgehog_core::Result::Ok(updated)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(updated)) => {
+                    if let Some(repo) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == root && r.file_request == req)
+                        && let Some(u) = updated
+                    {
+                        repo.set_active_file_diff(Some(u));
+                    }
+                    app.refresh_repo_by_path(&root, cx);
                 }
-                self.refresh_active_repo(cx);
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Line action failed: {e}"), cx),
-        }
+                Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Line action failed: {e}"), cx),
+                Err(e) => app.notify_toast(ToastKind::Error, format!("Line task error: {e}"), cx),
+            });
+        })
+        .detach();
     }
 
     // --- Commit & Undo/Redo ---
@@ -2859,7 +3456,9 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(new_oid)) => {
                         if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
-                            if !prev_oid.is_empty() && !amend {
+                            if amend {
+                                repo.undo.clear();
+                            } else if !prev_oid.is_empty() {
                                 repo.undo.push(
                                     format!("Commit '{summary}'"),
                                     UndoActionKind::Commit {
@@ -2876,10 +3475,13 @@ impl GitHedgehogApp {
                             repo.drafts.clear();
                             repo.clear_file_selection();
                         }
-                        app.commit_summary_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        app.commit_body_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        // Only clear the shared inputs if the user is still viewing the committed tab.
+                        if app.active_repo().is_some_and(|r| r.engine.repo_path == root) {
+                            app.commit_summary_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            app.commit_body_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                        }
                         app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(
                             ToastKind::Success,
@@ -2900,33 +3502,67 @@ impl GitHedgehogApp {
     }
 
     pub fn undo_last(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else {
-            return;
-        };
-        match repo.undo.undo(&repo.engine) {
-            Ok(msg) => {
-                repo.drafts.clear();
-                self.refresh_active_repo(cx);
-                self.refresh_open_working_diff(cx);
-                self.notify_toast(ToastKind::Success, msg, cx);
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, e.to_string(), cx),
-        }
+        self.replay_undo_async(false, cx);
     }
 
     pub fn redo_last(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else {
+        self.replay_undo_async(true, cx);
+    }
+
+    fn replay_undo_async(&mut self, redo: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else {
             return;
         };
-        match repo.undo.redo(&repo.engine) {
-            Ok(msg) => {
-                repo.drafts.clear();
-                self.refresh_active_repo(cx);
-                self.refresh_open_working_diff(cx);
-                self.notify_toast(ToastKind::Success, msg, cx);
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, e.to_string(), cx),
-        }
+        let Some(entry) = repo.undo.peek(redo) else {
+            let msg = if redo {
+                self.language.t("Nothing to redo", "다시 실행할 작업이 없습니다")
+            } else {
+                self.language.t("Nothing to undo", "실행 취소할 작업이 없습니다")
+            };
+            self.notify_toast(ToastKind::Info, msg, cx);
+            return;
+        };
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let ts = entry.timestamp;
+        let action = entry.action.clone();
+        let label = if redo {
+            self.language.t("Redoing...", "다시 실행 중...")
+        } else {
+            self.language.t("Undoing...", "실행 취소 중...")
+        };
+        self.begin_busy(label, cx);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || action.replay(&engine, redo)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(())) => {
+                        let report = app
+                            .open_repos
+                            .iter_mut()
+                            .find(|r| r.engine.repo_path == root)
+                            .and_then(|r| {
+                                r.drafts.clear();
+                                r.undo.commit_replayed(redo, ts)
+                            })
+                            .unwrap_or_else(|| {
+                                if redo {
+                                    app.language.t("Redone", "다시 실행 완료").into()
+                                } else {
+                                    app.language.t("Undone", "실행 취소 완료").into()
+                                }
+                            });
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(ToastKind::Success, report, cx);
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, e.to_string(), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Undo task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     // --- Branches, Merge, Rebase, Cherry-pick, Revert, Reset, Tags ---
@@ -2937,11 +3573,12 @@ impl GitHedgehogApp {
         };
         let engine = repo.engine.clone();
         let repo_path = repo.engine.repo_path.clone();
+        let from_oid = repo.summary.head_oid.clone();
         let from_ref = repo
             .summary
             .head_branch
             .clone()
-            .or_else(|| repo.summary.head_oid.clone())
+            .or_else(|| from_oid.clone())
             .unwrap_or_else(|| "HEAD".into());
         let target_owned = target.to_string();
         let label = match self.language {
@@ -2949,18 +3586,28 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::Ko => format!("{target_owned} 체크아웃 중..."),
         };
 
-        self.loading_repo_label = Some(label.clone());
+        let overlay_tok = self.push_overlay_loading(label.clone());
         self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
         let t_run = target_owned.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt.spawn_blocking(move || engine.checkout(&t_run)).await;
+            let res = rt
+                .spawn_blocking(move || {
+                    engine.checkout(&t_run)?;
+                    let to_oid = engine
+                        .run_git(&["rev-parse", "HEAD"])
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    hedgehog_core::Result::Ok(to_oid)
+                })
+                .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
                 match res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(to_oid)) => {
                         if let Some(repo) = app
                             .open_repos
                             .iter_mut()
@@ -2971,8 +3618,8 @@ impl GitHedgehogApp {
                                 UndoActionKind::Checkout {
                                     from_ref,
                                     to_ref: target_owned.clone(),
-                                    from_oid: None,
-                                    to_oid: None,
+                                    from_oid,
+                                    to_oid,
                                 },
                             );
                         }
@@ -3009,7 +3656,7 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::En => format!("Creating branch '{name}'..."),
             crate::i18n::AppLanguage::Ko => format!("'{name}' 브랜치 생성 중..."),
         };
-        self.loading_repo_label = Some(label.clone());
+        let overlay_tok = self.push_overlay_loading(label.clone());
         self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
@@ -3020,9 +3667,12 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
                 match res {
                     Ok(Ok(_)) => {
+                        if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                            repo.undo.clear();
+                        }
                         app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(ToastKind::Success, format!("Created & checked out '{name}'"), cx);
                     }
@@ -3097,7 +3747,7 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::En => format!("Merging '{branch_owned}'..."),
             crate::i18n::AppLanguage::Ko => format!("'{branch_owned}' 병합 중..."),
         };
-        self.loading_repo_label = Some(label.clone());
+        let overlay_tok = self.push_overlay_loading(label.clone());
         self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
@@ -3106,7 +3756,10 @@ impl GitHedgehogApp {
             let res = rt.spawn_blocking(move || engine.merge(&b_run, false)).await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
+                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                    repo.undo.clear();
+                }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Merged '{branch_owned}'"), cx),
@@ -3134,7 +3787,7 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::En => format!("Cherry-picking {short}..."),
             crate::i18n::AppLanguage::Ko => format!("{short} 체리픽 중..."),
         };
-        self.loading_repo_label = Some(label.clone());
+        let overlay_tok = self.push_overlay_loading(label.clone());
         self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
@@ -3142,7 +3795,10 @@ impl GitHedgehogApp {
             let res = rt.spawn_blocking(move || engine.cherry_pick(&oid_owned)).await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
+                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                    repo.undo.clear();
+                }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Cherry-picked {short}"), cx),
@@ -3166,7 +3822,7 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::En => format!("Reverting {short}..."),
             crate::i18n::AppLanguage::Ko => format!("{short} 리버트 중..."),
         };
-        self.loading_repo_label = Some(label.clone());
+        let overlay_tok = self.push_overlay_loading(label.clone());
         self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
@@ -3174,7 +3830,10 @@ impl GitHedgehogApp {
             let res = rt.spawn_blocking(move || engine.revert_commit(&oid_owned)).await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
+                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                    repo.undo.clear();
+                }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => app.notify_toast(ToastKind::Success, format!("Reverted {short}"), cx),
@@ -3231,6 +3890,9 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
+                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                    repo.undo.clear();
+                }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => app.notify_toast(
@@ -3351,7 +4013,7 @@ impl GitHedgehogApp {
             crate::i18n::AppLanguage::En => format!("Resetting ({mode:?}) to {short}..."),
             crate::i18n::AppLanguage::Ko => format!("{short}로 리셋({mode:?}) 중..."),
         };
-        self.loading_repo_label = Some(label.clone());
+        let overlay_tok = self.push_overlay_loading(label.clone());
         self.begin_busy(label, cx);
 
         let rt = Arc::clone(&self.runtime);
@@ -3365,7 +4027,7 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
                 match res {
                     Ok(Ok((prev_oid, branch))) => {
                         if mode == ResetMode::Hard {
@@ -3514,6 +4176,9 @@ impl GitHedgehogApp {
             let res = rt.spawn_blocking(move || engine.pull(mode)).await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
+                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                    repo.undo.clear();
+                }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => app.notify_toast(ToastKind::Success, "Pull completed", cx),
@@ -3563,15 +4228,8 @@ impl GitHedgehogApp {
             return;
         };
         let name = if repo.remotes.is_empty() { "origin" } else { "" };
-        self.modal = ModalKind::AddRemote {
-            root: repo.engine.repo_path.clone(),
-        };
-        self.modal_primary_input
-            .update(cx, |s, cx| s.set_value(name, window, cx));
-        self.modal_secondary_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
+        let root = repo.engine.repo_path.clone();
+        self.open_input_modal(ModalKind::AddRemote { root }, name, "", window, cx);
     }
 
     pub fn confirm_remove_remote(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -3607,16 +4265,13 @@ impl GitHedgehogApp {
             .clone()
             .filter(|name| repo.remotes.iter().any(|r| r.name == *name))
             .or_else(|| (repo.remotes.len() == 1).then(|| repo.remotes[0].name.clone()));
-        self.modal = ModalKind::Push {
+        let modal = ModalKind::Push {
             root: repo.engine.repo_path.clone(),
             branch,
             remote,
             track: head.upstream.is_none(),
         };
-        self.modal_primary_input
-            .update(cx, |s, cx| s.set_value(target, window, cx));
-        self.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
+        self.open_input_modal(modal, &target, "", window, cx);
     }
 
     pub fn push_current(&mut self, cx: &mut Context<Self>) {
@@ -3669,47 +4324,70 @@ impl GitHedgehogApp {
     // --- 3-Way Merge Conflict Editor ---
 
     pub fn open_merge_conflict(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else {
+        let Some(repo) = self.active_repo() else {
             return;
         };
-        match load_conflict_file(&repo.engine.repo_path, path) {
-            Ok(cf) => {
-                repo.active_conflict = Some(cf);
-                repo.workspace_view = WorkspaceView::MergeConflict;
-                cx.notify();
-            }
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Cannot open conflict file: {e}"), cx),
-        }
+        let repo_root = repo.engine.repo_path.clone();
+        let path_owned = path.to_string();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let root_read = repo_root.clone();
+            let res = rt
+                .spawn_blocking(move || load_conflict_file(&root_read, &path_owned))
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(cf)) => {
+                    if let Some(repo) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == repo_root)
+                    {
+                        repo.active_conflict = Some(cf);
+                        repo.rebuild_conflict_preview();
+                        repo.workspace_view = WorkspaceView::MergeConflict;
+                    }
+                    cx.notify();
+                }
+                Ok(Err(e)) => {
+                    app.notify_toast(ToastKind::Error, format!("Cannot open conflict file: {e}"), cx)
+                }
+                Err(e) => app.notify_toast(ToastKind::Error, format!("Conflict task error: {e}"), cx),
+            });
+        })
+        .detach();
     }
 
     pub fn set_conflict_choice(&mut self, hunk_id: usize, choice: ConflictChoice, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut()
-            && let Some(cf) = repo.active_conflict.as_mut()
-        {
-            cf.set_choice(hunk_id, choice, None);
+        if let Some(repo) = self.active_repo_mut() {
+            if let Some(cf) = repo.active_conflict.as_mut() {
+                cf.set_choice(hunk_id, choice, None);
+            }
+            repo.rebuild_conflict_preview();
         }
         cx.notify();
     }
 
     pub fn resolve_all_conflicts(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo_mut()
-            && let Some(cf) = repo.active_conflict.as_mut()
-        {
-            let total = cf.total_conflicts();
-            for id in 0..total {
-                cf.set_choice(id, choice, None);
+        if let Some(repo) = self.active_repo_mut() {
+            if let Some(cf) = repo.active_conflict.as_mut() {
+                let total = cf.total_conflicts();
+                for id in 0..total {
+                    cf.set_choice(id, choice, None);
+                }
             }
+            repo.rebuild_conflict_preview();
         }
         cx.notify();
     }
 
     pub fn save_and_mark_resolved(&mut self, cx: &mut Context<Self>) {
-        let Some((unresolved, path, repo_root, cf)) = self.active_repo().and_then(|repo| {
+        let Some((unresolved, path, repo_root, engine, cf)) = self.active_repo().and_then(|repo| {
             repo.active_conflict.as_ref().map(|cf| {
                 (
                     cf.unresolved_count(),
                     cf.path.clone(),
                     repo.engine.repo_path.clone(),
+                    repo.engine.clone(),
                     cf.clone(),
                 )
             })
@@ -3724,48 +4402,99 @@ impl GitHedgehogApp {
             );
             return;
         }
-        if let Err(e) = cf.save_to_disk(&repo_root) {
-            self.notify_toast(ToastKind::Error, format!("Failed saving resolved file: {e}"), cx);
-            return;
-        }
-        let stage_res = self.active_repo_mut().map(|repo| {
-            let res = repo.engine.stage_file(&path);
-            if res.is_ok() {
-                repo.active_conflict = None;
-                repo.workspace_view = WorkspaceView::FileStatus;
-            }
-            res
-        });
-        match stage_res {
-            Some(Ok(_)) => {
-                self.refresh_active_repo(cx);
-                self.notify_toast(
-                    ToastKind::Success,
-                    format!("Marked '{path}' resolved & staged"),
-                    cx,
-                );
-            }
-            Some(Err(e)) => self.notify_toast(ToastKind::Error, format!("git add failed: {e}"), cx),
-            None => {}
-        }
+        self.begin_busy(
+            self.language
+                .t("Saving resolved file...", "충돌 해결 파일 저장 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        let path_run = path.clone();
+        let root_run = repo_root.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    cf.save_to_disk(&root_run)?;
+                    engine.stage_file(&path_run)?;
+                    hedgehog_core::Result::Ok(())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(repo) = app
+                            .open_repos
+                            .iter_mut()
+                            .find(|r| r.engine.repo_path == repo_root)
+                        {
+                            repo.active_conflict = None;
+                            repo.conflict_output_lines = Arc::new(Vec::new());
+                            repo.workspace_view = WorkspaceView::FileStatus;
+                        }
+                        app.refresh_repo_by_path(&repo_root, cx);
+                        app.notify_toast(
+                            ToastKind::Success,
+                            format!("Marked '{path}' resolved & staged"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("Failed saving/staging resolved file: {e}"),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Resolve task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     // --- Interactive Rebase ---
 
     pub fn open_interactive_rebase(&mut self, onto_oid: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else {
+        let Some(repo) = self.active_repo() else {
             return;
         };
-        match plan_interactive_rebase(&repo.engine, onto_oid) {
-            Ok(items) if !items.is_empty() => {
-                repo.rebase_onto = onto_oid.to_string();
-                repo.rebase_items = items;
-                repo.workspace_view = WorkspaceView::InteractiveRebase;
-                cx.notify();
-            }
-            Ok(_) => self.notify_toast(ToastKind::Info, "No commits between selected base and HEAD", cx),
-            Err(e) => self.notify_toast(ToastKind::Error, format!("Rebase plan failed: {e}"), cx),
-        }
+        let engine = repo.engine.clone();
+        let root = repo.engine.repo_path.clone();
+        let onto_owned = onto_oid.to_string();
+        let onto_run = onto_owned.clone();
+        self.begin_busy(
+            self.language
+                .t("Planning interactive rebase...", "인터랙티브 리베이스 준비 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || plan_interactive_rebase(&engine, &onto_run))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(items)) if !items.is_empty() => {
+                        if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                            repo.rebase_onto = onto_owned;
+                            repo.rebase_items = items;
+                            repo.workspace_view = WorkspaceView::InteractiveRebase;
+                        }
+                        cx.notify();
+                    }
+                    Ok(Ok(_)) => app.notify_toast(
+                        ToastKind::Info,
+                        app.language.t(
+                            "No commits between selected base and HEAD",
+                            "선택한 기준 커밋과 HEAD 사이에 커밋이 없습니다",
+                        ),
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Rebase plan failed: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Rebase plan task error: {e}"), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn execute_rebase(&mut self, cx: &mut Context<Self>) {
@@ -3800,7 +4529,7 @@ impl GitHedgehogApp {
         let engine = repo.engine.clone();
         let path = engine.repo_path.clone();
         let label = self.language.t("Rebasing...", "리베이스 중...").to_string();
-        self.loading_repo_label = Some(label.clone());
+        let overlay_tok = self.push_overlay_loading(label.clone());
         self.begin_busy(label, cx);
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -3811,12 +4540,13 @@ impl GitHedgehogApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.loading_repo_label = None;
+                app.pop_overlay_loading(overlay_tok);
                 app.end_busy();
                 let l = app.language;
                 if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == path)
                     && let Ok((res, state)) = &result
                 {
+                    repo.undo.clear();
                     repo.summary.state = *state;
                     if *state == hedgehog_core::RepoState::Rebasing {
                         repo.workspace_view = WorkspaceView::InteractiveRebase;
@@ -3918,7 +4648,6 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(_)) => {
                         app.refresh_repo_by_path(&root, cx);
-                        app.refresh_open_working_diff(cx);
                         app.notify_toast(ToastKind::Success, format!("Stash {action_owned} succeeded"), cx);
                     }
                     Ok(Err(e)) => {
@@ -4002,6 +4731,9 @@ impl GitHedgehogApp {
                 app.end_busy();
                 match res {
                     Ok(Ok(branch)) => {
+                        if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                            repo.undo.clear();
+                        }
                         app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(
                             ToastKind::Success,
@@ -4057,6 +4789,9 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
+                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                    repo.undo.clear();
+                }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(())) => app.notify_toast(
@@ -4437,9 +5172,6 @@ impl GitHedgehogApp {
     pub fn cancel_github_sign_in(&mut self, cx: &mut Context<Self>) {
         self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
         self.is_signing_in = false;
-        if !self.is_busy {
-            self.busy_label.clear();
-        }
         let rt_cancel = Arc::clone(&self.runtime);
         rt_cancel.spawn(async {
             CloudClient::cancel_active_oauth().await;
@@ -4461,13 +5193,6 @@ impl GitHedgehogApp {
         let cfg = self.backend_config.clone();
         self.is_signing_in = true;
         self.toast = None;
-        self.busy_label = self
-            .language
-            .t(
-                "Waiting for GitHub sign-in in browser...",
-                "브라우저에서 GitHub 로그인을 기다리는 중...",
-            )
-            .into();
         cx.notify();
 
         let rt = Arc::clone(&self.runtime);
@@ -4505,7 +5230,6 @@ impl GitHedgehogApp {
                         return false;
                     }
                     app.is_signing_in = false;
-                    app.busy_label.clear();
                     match res {
                         Ok(Ok((session, ws, patches, repos))) => {
                             let uname = session.github_username.clone();
@@ -4527,6 +5251,7 @@ impl GitHedgehogApp {
                             app.github_repos = repos;
                             app.modal = ModalKind::None;
                             app.refresh_repo_github_prs(cx);
+                            cx.activate(true);
                             app.notify_toast(
                                 ToastKind::Success,
                                 format!("Signed in with GitHub (@{uname})"),
@@ -4655,8 +5380,10 @@ impl GitHedgehogApp {
         let Some(token) = self.github_token.clone() else {
             return;
         };
-        let owner_repo = self.active_repo().and_then(|r| r.github_owner_repo());
-        let Some((owner, repo_name)) = owner_repo else {
+        let Some((target_root, owner, repo_name)) = self.active_repo().and_then(|r| {
+            r.github_owner_repo()
+                .map(|(o, n)| (r.engine.repo_path.clone(), o, n))
+        }) else {
             return;
         };
 
@@ -4725,13 +5452,19 @@ impl GitHedgehogApp {
                             updated_at: iss.updated_at,
                         });
                     }
-                    if let Some(r) = app.active_repo_mut()
-                        && r.github_owner_repo()
-                            .is_some_and(|(owner, name)| format!("{owner}/{name}") == full)
+                    if let Some(r) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == target_root)
                     {
                         r.repo_prs = repo_prs;
                     }
-                    app.launchpad_items = items;
+                    if app
+                        .active_repo()
+                        .is_some_and(|r| r.engine.repo_path == target_root)
+                    {
+                        app.launchpad_items = items;
+                    }
                     cx.notify();
                 });
             }

@@ -34,14 +34,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
     let head_oid = repo.summary.head_oid.clone();
     let scroll_handle = repo.scroll_handle.clone();
 
-    let max_lanes = repo
-        .commits
-        .iter()
-        .take(200)
-        .map(|c| c.max_lanes)
-        .max()
-        .unwrap_or(2)
-        .clamp(2, 10);
+    let max_lanes = repo.cached_max_lanes;
     let graph_col_width = (max_lanes as f32 * LANE_SPACING + 22.0).max(60.0);
 
     let view = cx.entity().clone();
@@ -1089,13 +1082,15 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                         .xsmall()
                                         .label(l.t("+ Branch", "+ 브랜치"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.modal_primary_input
-                                                .update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.modal = ModalKind::CreateBranch {
-                                                from_ref: Some(oid_br.clone()),
-                                            };
-                                            this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-                                            cx.notify();
+                                            this.open_input_modal(
+                                                ModalKind::CreateBranch {
+                                                    from_ref: Some(oid_br.clone()),
+                                                },
+                                                "",
+                                                "",
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
                                 .child(
@@ -1104,15 +1099,15 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                         .xsmall()
                                         .label(l.t("+ Tag", "+ 태그"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.modal_primary_input
-                                                .update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.modal_secondary_input
-                                                .update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.modal = ModalKind::CreateTag {
-                                                target_oid: oid_tag.clone(),
-                                            };
-                                            this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
-                                            cx.notify();
+                                            this.open_input_modal(
+                                                ModalKind::CreateTag {
+                                                    target_oid: oid_tag.clone(),
+                                                },
+                                                "",
+                                                "",
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
                                 .child(
@@ -1195,6 +1190,8 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                             view.update(cx, |this, cx| {
                                                 if let Some(r) = this.active_repo_mut() {
                                                     r.selected_commit_file_idx = i;
+                                                    r.history_diff_scroll_handle
+                                                        .scroll_to_item(0, ScrollStrategy::Top);
                                                 }
                                                 cx.notify();
                                             })
@@ -1340,7 +1337,24 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .into_any_element()
                         } else {
                             match active_diff {
-                                Some(d) => render_diff_rows(d, false, is_split, p, &mono_font, cx),
+                                Some(d) => {
+                                    let idx_ref = repo
+                                        .commit_preview
+                                        .file_indices
+                                        .get(sel_file_idx)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    render_diff_rows(
+                                        d,
+                                        &idx_ref,
+                                        &repo.history_diff_scroll_handle,
+                                        false,
+                                        is_split,
+                                        p,
+                                        &mono_font,
+                                        cx,
+                                    )
+                                }
                                 None => v_flex()
                                     .size_full()
                                     .items_center()
@@ -1417,7 +1431,7 @@ fn render_empty_repo_welcome(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                         .drag_over::<ExternalPaths>(move |s, _, _, _| {
                             s.bg(drop_tint).border_color(accent_blue)
                         })
-                        .on_click(cx.listener(|this, _, _, cx| this.open_repo_dialog(cx)))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_repo_dialog(window, cx)))
                         .child(
                             div()
                                 .flex()
@@ -1465,7 +1479,9 @@ fn render_empty_repo_welcome(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 .primary()
                                 .small()
                                 .label(l.t("Open Local Repository", "로컬 저장소 열기"))
-                                .on_click(cx.listener(|this, _, _, cx| this.open_repo_dialog(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_repo_dialog(window, cx)),
+                                ),
                         )
                         .child(
                             Button::new("welcome-clone")
@@ -1481,7 +1497,9 @@ fn render_empty_repo_welcome(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 .secondary()
                                 .small()
                                 .label(l.t("Create New Repo", "새 저장소 생성"))
-                                .on_click(cx.listener(|this, _, _, cx| this.init_repo_dialog(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.init_repo_dialog(window, cx)),
+                                ),
                         ),
                 ),
         )

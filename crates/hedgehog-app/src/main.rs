@@ -112,7 +112,7 @@ fn main() {
                 cx.new(|cx| {
                     let mut app = GitHedgehogApp::new(window, cx);
                     if let Some(path) = repo_arg {
-                        app.open_repo_path(path, cx);
+                        app.open_repo_path(path, window, cx);
                     }
                     app
                 })

@@ -44,7 +44,7 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
 
     let unresolved = cf.unresolved_count();
     let total = cf.total_conflicts();
-    let output_lines: Arc<Vec<String>> = Arc::new(cf.render_output().lines().map(str::to_string).collect());
+    let output_lines: Arc<Vec<String>> = Arc::clone(&repo.conflict_output_lines);
     let output_count = output_lines.len();
     let mono_font = cx.global::<Theme>().mono_font_family.clone();
     let mono_preview = mono_font.clone();

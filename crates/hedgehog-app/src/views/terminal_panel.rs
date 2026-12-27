@@ -21,12 +21,11 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
         .map(|(i, t)| (i, t.title.clone(), i == repo.active_terminal_idx))
         .collect();
 
-    let lines: Arc<Vec<String>> = Arc::new(
-        repo.terminals
-            .get(repo.active_terminal_idx)
-            .map(|t| t.lines())
-            .unwrap_or_default(),
-    );
+    let lines: Arc<Vec<String>> = repo
+        .terminals
+        .get(repo.active_terminal_idx)
+        .map(|t| t.lines_arc())
+        .unwrap_or_else(|| Arc::new(Vec::new()));
     let line_count = lines.len();
     let scroll_handle = repo.terminal_scroll_handle.clone();
     let mono_font = cx.global::<Theme>().mono_font_family.clone();
