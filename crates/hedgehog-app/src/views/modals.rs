@@ -1,5 +1,5 @@
 use crate::assets::HEDGEHOG_LOGO_PNG;
-use crate::state::{DestructiveAction, GitHedgehogApp, MainTab, ModalKind};
+use crate::state::{DestructiveAction, GitHedgehogApp, ModalKind};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -212,15 +212,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             app,
             cx,
             move |this, value, _, cx| {
-                if !value.trim().is_empty()
-                    && let Some(item) = this
-                        .active_repo_mut()
-                        .and_then(|repo| repo.rebase_items.get_mut(index))
-                {
-                    item.new_message = Some(value.trim().to_owned());
-                    this.modal = ModalKind::None;
-                }
-                cx.notify();
+                this.apply_reword(index, &value, cx);
             },
         )
         .into_any_element(),
@@ -443,8 +435,20 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             .bg(rgba(0x0A122299))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(body)
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if this.modal != ModalKind::LoginGate && !this.is_signing_in {
+                    this.modal = ModalKind::None;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .id("modal-card-wrapper")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(body),
+            )
             .into_any_element(),
     )
 }
@@ -1052,32 +1056,9 @@ fn render_gitflow_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) 
 
 fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
-    let query = app.command_palette_input.read(cx).value().to_lowercase();
-
-    let commands: Vec<(&str, &str)> = vec![
-        ("fetch", "Git: Fetch All Remotes"),
-        ("pull", "Git: Pull (Merge)"),
-        ("pull-rebase", "Git: Pull (Rebase)"),
-        ("push", "Git: Push Current Branch"),
-        ("branch", "Git: Create & Checkout New Branch"),
-        ("merge", "Git: Merge Branch into HEAD"),
-        ("stash", "Git: Stash Working Changes"),
-        ("undo", "Git: Undo Last Action"),
-        ("redo", "Git: Redo Last Action"),
-        ("terminal", "View: Toggle Embedded Terminal"),
-        ("open", "Repo: Open Local Repository"),
-        ("clone", "Repo: Clone Public / Private Repository"),
-        ("workspaces", "Navigate: Multi-Repo Workspaces"),
-        ("launchpad", "Navigate: Launchpad (PRs & Issues)"),
-        ("patches", "Navigate: Cloud Patches"),
-        ("settings", "Navigate: Settings & Accounts"),
-        ("theme", "Appearance: Toggle Light / Dark Theme"),
-    ];
-
-    let filtered: Vec<_> = commands
-        .into_iter()
-        .filter(|(k, label)| query.is_empty() || k.contains(&query) || label.to_lowercase().contains(&query))
-        .collect();
+    let l = app.language;
+    let has_repo = app.active_repo().is_some();
+    let filtered = app.filtered_command_palette_entries(cx);
 
     v_flex()
         .w(px(520.))
@@ -1096,7 +1077,7 @@ fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.accent_blue)
-                        .child("COMMAND PALETTE"),
+                        .child(l.t("COMMAND PALETTE", "명령 팔레트")),
                 )
                 .child(
                     Button::new("cp-close")
@@ -1120,57 +1101,61 @@ fn render_command_palette(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                     v_flex()
                         .w_full()
                         .gap_1()
-                        .children(filtered.into_iter().enumerate().map(|(i, (cmd_key, label))| {
-                            let key_owned = cmd_key.to_string();
-                            h_flex()
-                                .id(("cmd-row", i))
-                                .w_full()
-                                .flex_shrink_0()
-                                .h(px(30.))
-                                .px_3()
-                                .rounded_md()
-                                .items_center()
-                                .bg(p.bg_surface)
-                                .hover(|s| s.bg(p.bg_selected))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.modal = ModalKind::None;
-                                    match key_owned.as_str() {
-                                        "fetch" => this.fetch_all(cx),
-                                        "pull" => this.pull_current(hedgehog_core::PullMode::Merge, cx),
-                                        "pull-rebase" => {
-                                            this.pull_current(hedgehog_core::PullMode::Rebase, cx)
-                                        }
-                                        "push" => this.open_push(window, cx),
-                                        "branch" => {
-                                            this.modal_primary_input
-                                                .update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.modal = ModalKind::CreateBranch { from_ref: None };
-                                        }
-                                        "merge" => this.modal = ModalKind::MergeBranchPicker,
-                                        "stash" => {
-                                            this.modal_primary_input
-                                                .update(cx, |s, cx| s.set_value("", window, cx));
-                                            this.modal = ModalKind::CreateStash;
-                                        }
-                                        "undo" => this.undo_last(cx),
-                                        "redo" => this.redo_last(cx),
-                                        "terminal" => this.toggle_terminal(cx),
-                                        "open" => this.open_repo_dialog(cx),
-                                        "clone" => {
-                                            this.open_clone_modal(window, cx);
-                                        }
-                                        "workspaces" => this.active_main_tab = MainTab::Workspaces,
-                                        "launchpad" => this.active_main_tab = MainTab::Launchpad,
-                                        "patches" => this.active_main_tab = MainTab::CloudPatches,
-                                        "settings" => this.active_main_tab = MainTab::Settings,
-                                        "theme" => this.toggle_theme(window, cx),
-                                        _ => {}
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(div().text_xs().text_color(p.text_primary).child(label))
-                        })),
+                        .when(filtered.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .py_6()
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(l.t("No matching commands.", "일치하는 명령이 없습니다.")),
+                            )
+                        })
+                        .children(
+                            filtered
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (cmd_key, label, req_repo))| {
+                                    let enabled = !req_repo || has_repo;
+                                    let key_owned = cmd_key.to_string();
+                                    h_flex()
+                                        .id(("cmd-row", i))
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .h(px(30.))
+                                        .px_3()
+                                        .rounded_md()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(p.bg_surface)
+                                        .when(enabled, |row| {
+                                            row.hover(|s| s.bg(p.bg_selected)).cursor_pointer().on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.execute_command_palette_key(&key_owned, window, cx);
+                                                }),
+                                            )
+                                        })
+                                        .when(!enabled, |row| row.opacity(0.45))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if enabled {
+                                                    p.text_primary
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .child(label),
+                                        )
+                                        .when(!enabled, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .child(l.t("Open a repo", "저장소 필요")),
+                                            )
+                                        })
+                                }),
+                        ),
                 ),
         )
 }

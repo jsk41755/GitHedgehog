@@ -28,6 +28,10 @@ impl Render for GitHedgehogApp {
 
         v_flex()
             .id("git-hedgehog-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_global_key_down(ev, window, cx);
+            }))
             .relative()
             .size_full()
             .bg(p.bg_base)
@@ -334,12 +338,9 @@ impl GitHedgehogApp {
                             .ghost()
                             .xsmall()
                             .label("⌘")
-                            .tooltip(l.t("Command Palette", "명령 팔레트"))
+                            .tooltip(l.t("Command Palette (Ctrl/Cmd+K)", "명령 팔레트 (Ctrl/Cmd+K)"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.command_palette_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.modal = ModalKind::CommandPalette;
-                                cx.notify();
+                                this.open_command_palette(window, cx);
                             })),
                     )
                     .child(

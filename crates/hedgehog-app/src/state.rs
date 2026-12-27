@@ -617,6 +617,7 @@ pub struct GitHedgehogApp {
     pub diff_spinner: Entity<crate::app_shell::ArcSpinnerView>,
     pub splash_progress: Entity<crate::app_shell::SplashProgressView>,
     pub auth_attempt_id: u64,
+    pub focus_handle: FocusHandle,
 
     // Shared GPUI Kit Input / Textarea states (NO credential input fields!)
     pub search_input: Entity<InputState>,
@@ -730,17 +731,12 @@ impl GitHedgehogApp {
         subscriptions.push(cx.subscribe_in(
             &modal_primary_input,
             window,
-            |this, state, event: &InputEvent, _window, cx| match event {
+            |this, _state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } if this.modal == ModalKind::CloneRepo => {
-                    let val = state.read(cx).value().trim().to_string();
-                    if val.contains("://") || val.starts_with("git@") {
-                        this.clone_repository(val, cx);
-                    } else {
-                        cx.notify();
-                    }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_active_modal(window, cx);
                 }
                 _ => {}
             },
@@ -749,20 +745,28 @@ impl GitHedgehogApp {
         subscriptions.push(cx.subscribe_in(
             &modal_secondary_input,
             window,
-            |_this, _state, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this, _state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
                     cx.notify();
                 }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_active_modal(window, cx);
+                }
+                _ => {}
             },
         ));
 
         subscriptions.push(cx.subscribe_in(
             &command_palette_input,
             window,
-            |_this, _state, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this, _state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
                     cx.notify();
                 }
+                InputEvent::PressEnter { .. } => {
+                    this.execute_top_command_palette_item(window, cx);
+                }
+                _ => {}
             },
         ));
 
@@ -984,6 +988,7 @@ impl GitHedgehogApp {
             diff_spinner,
             splash_progress,
             auth_attempt_id: 0,
+            focus_handle: cx.focus_handle(),
             search_input,
             displayed_search: String::new(),
             commit_summary_input,
@@ -1232,6 +1237,352 @@ impl GitHedgehogApp {
         );
     }
 
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_context_menu = None;
+        self.command_palette_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.modal = ModalKind::CommandPalette;
+        self.command_palette_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn filtered_command_palette_entries(&self, cx: &App) -> Vec<(&'static str, &'static str, bool)> {
+        let l = self.language;
+        let query = self.command_palette_input.read(cx).value().trim().to_lowercase();
+        let commands: [(&'static str, &'static str, bool); 17] = [
+            (
+                "fetch",
+                l.t("Git: Fetch All Remotes", "Git: 모든 원격 Fetch"),
+                true,
+            ),
+            ("pull", l.t("Git: Pull (Merge)", "Git: Pull (병합)"), true),
+            (
+                "pull-rebase",
+                l.t("Git: Pull (Rebase)", "Git: Pull (리베이스)"),
+                true,
+            ),
+            (
+                "push",
+                l.t("Git: Push Current Branch", "Git: 현재 브랜치 Push"),
+                true,
+            ),
+            (
+                "branch",
+                l.t(
+                    "Git: Create & Checkout New Branch",
+                    "Git: 새 브랜치 생성 및 체크아웃",
+                ),
+                true,
+            ),
+            (
+                "merge",
+                l.t("Git: Merge Branch into HEAD", "Git: HEAD로 브랜치 병합"),
+                true,
+            ),
+            (
+                "stash",
+                l.t("Git: Stash Working Changes", "Git: 작업 중인 변경 사항 스태시"),
+                true,
+            ),
+            (
+                "undo",
+                l.t("Git: Undo Last Action", "Git: 마지막 작업 실행 취소"),
+                true,
+            ),
+            (
+                "redo",
+                l.t("Git: Redo Last Action", "Git: 마지막 작업 다시 실행"),
+                true,
+            ),
+            (
+                "terminal",
+                l.t("View: Toggle Embedded Terminal", "보기: 내장 터미널 전환"),
+                true,
+            ),
+            (
+                "open",
+                l.t("Repo: Open Local Repository", "저장소: 로컬 저장소 열기"),
+                false,
+            ),
+            (
+                "clone",
+                l.t(
+                    "Repo: Clone Public / Private Repository",
+                    "저장소: 공개 / 비공개 저장소 클론",
+                ),
+                false,
+            ),
+            (
+                "workspaces",
+                l.t(
+                    "Navigate: Multi-Repo Workspaces",
+                    "이동: 멀티 저장소 워크스페이스",
+                ),
+                false,
+            ),
+            (
+                "launchpad",
+                l.t(
+                    "Navigate: Launchpad (PRs & Issues)",
+                    "이동: 런치패드 (PR 및 이슈)",
+                ),
+                false,
+            ),
+            (
+                "patches",
+                l.t("Navigate: Cloud Patches", "이동: 클라우드 패치"),
+                false,
+            ),
+            (
+                "settings",
+                l.t("Navigate: Settings & Accounts", "이동: 설정 및 계정"),
+                false,
+            ),
+            (
+                "theme",
+                l.t(
+                    "Appearance: Toggle Light / Dark Theme",
+                    "화면: 라이트 / 다크 테마 전환",
+                ),
+                false,
+            ),
+        ];
+        commands
+            .into_iter()
+            .filter(|(k, label, _)| {
+                query.is_empty() || k.contains(&query) || label.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    pub fn execute_command_palette_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let has_repo = self.active_repo().is_some();
+        let requires_repo = matches!(
+            key,
+            "fetch"
+                | "pull"
+                | "pull-rebase"
+                | "push"
+                | "branch"
+                | "merge"
+                | "stash"
+                | "undo"
+                | "redo"
+                | "terminal"
+        );
+        if requires_repo && !has_repo {
+            self.notify_toast(
+                ToastKind::Info,
+                self.language
+                    .t("Open a repository first", "먼저 저장소를 열어 주세요"),
+                cx,
+            );
+            return;
+        }
+        self.modal = ModalKind::None;
+        match key {
+            "fetch" => self.fetch_all(cx),
+            "pull" => self.pull_current(PullMode::Merge, cx),
+            "pull-rebase" => self.pull_current(PullMode::Rebase, cx),
+            "push" => self.open_push(window, cx),
+            "branch" => {
+                self.modal_primary_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.modal = ModalKind::CreateBranch { from_ref: None };
+                self.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
+            }
+            "merge" => self.modal = ModalKind::MergeBranchPicker,
+            "stash" => {
+                self.modal_primary_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.modal = ModalKind::CreateStash;
+                self.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
+            }
+            "undo" => self.undo_last(cx),
+            "redo" => self.redo_last(cx),
+            "terminal" => self.toggle_terminal(cx),
+            "open" => self.open_repo_dialog(cx),
+            "clone" => self.open_clone_modal(window, cx),
+            "workspaces" => self.active_main_tab = MainTab::Workspaces,
+            "launchpad" => self.active_main_tab = MainTab::Launchpad,
+            "patches" => self.active_main_tab = MainTab::CloudPatches,
+            "settings" => self.active_main_tab = MainTab::Settings,
+            "theme" => self.toggle_theme(window, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub fn execute_top_command_palette_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal != ModalKind::CommandPalette {
+            return;
+        }
+        let has_repo = self.active_repo().is_some();
+        let top = self
+            .filtered_command_palette_entries(cx)
+            .into_iter()
+            .find(|(_, _, req)| !req || has_repo)
+            .map(|(k, _, _)| k);
+        if let Some(key) = top {
+            self.execute_command_palette_key(key, window, cx);
+        }
+    }
+
+    pub fn apply_reword(&mut self, index: usize, value: &str, cx: &mut Context<Self>) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language
+                    .t("Please enter a commit subject", "커밋 제목을 입력해 주세요"),
+                cx,
+            );
+            return;
+        }
+        if let Some(item) = self
+            .active_repo_mut()
+            .and_then(|repo| repo.rebase_items.get_mut(index))
+        {
+            item.new_message = Some(trimmed.to_owned());
+            self.modal = ModalKind::None;
+        }
+        cx.notify();
+    }
+
+    pub fn submit_active_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let v1 = self.modal_primary_input.read(cx).value().to_string();
+        let v2 = self.modal_secondary_input.read(cx).value().to_string();
+        match self.modal.clone() {
+            ModalKind::CloneRepo => {
+                let trimmed = v1.trim().to_string();
+                if trimmed.contains("://") || trimmed.starts_with("git@") {
+                    self.clone_repository(trimmed, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            ModalKind::Push { .. } => self.push_current(cx),
+            ModalKind::CreateBranch { from_ref } => {
+                self.create_branch(&v1, from_ref.as_deref(), cx);
+            }
+            ModalKind::CreateTag { target_oid } => {
+                let m = if v2.trim().is_empty() { None } else { Some(v2) };
+                self.create_tag(&v1, &target_oid, m.as_deref(), cx);
+            }
+            ModalKind::CreateStash => {
+                let m = if v1.trim().is_empty() { None } else { Some(v1) };
+                self.stash_push(m.as_deref(), cx);
+            }
+            ModalKind::AddWorktree => self.add_worktree(&v1, cx),
+            ModalKind::AddRemote { root } => self.update_repo_config(
+                &root,
+                self.language.t("Remote added", "원격 저장소를 추가했습니다"),
+                move |engine| engine.add_remote(v1.trim(), v2.trim()),
+                cx,
+            ),
+            ModalKind::EditIdentity { root } => self.update_repo_config(
+                &root,
+                self.language
+                    .t("Commit identity updated", "커밋 작성자를 변경했습니다"),
+                move |engine| engine.configure_identity(&v1, &v2),
+                cx,
+            ),
+            ModalKind::Reword { index } => self.apply_reword(index, &v1, cx),
+            ModalKind::CreatePullRequest => self.create_github_pr(v1, v2, cx),
+            ModalKind::CreateCloudPatch => self.publish_cloud_patch(v1, v2, cx),
+            ModalKind::CreateWorkspace => self.create_workspace(v1, v2, cx),
+            ModalKind::GitFlowMenu => self.gitflow_start("feature", &v1, cx),
+            ModalKind::CommandPalette => self.execute_top_command_palette_item(window, cx),
+            _ => {}
+        }
+    }
+
+    fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        let shared = self.search_input.focus_handle(cx).is_focused(window)
+            || self.commit_summary_input.focus_handle(cx).is_focused(window)
+            || self.commit_body_input.focus_handle(cx).is_focused(window)
+            || self.terminal_input.focus_handle(cx).is_focused(window)
+            || self.modal_primary_input.focus_handle(cx).is_focused(window)
+            || self.modal_secondary_input.focus_handle(cx).is_focused(window)
+            || self.clone_search_input.focus_handle(cx).is_focused(window)
+            || self.command_palette_input.focus_handle(cx).is_focused(window);
+        if shared {
+            return true;
+        }
+        self.active_repo().is_some_and(|repo| {
+            repo.drafts
+                .values()
+                .any(|d| d.input.focus_handle(cx).is_focused(window))
+        })
+    }
+
+    pub fn handle_global_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_startup_splash || self.is_signing_in {
+            return;
+        }
+        let key = ev.keystroke.key.as_str();
+        let mods = ev.keystroke.modifiers;
+
+        if key == "escape" {
+            if self.commit_context_menu.is_some() {
+                self.commit_context_menu = None;
+                cx.notify();
+                return;
+            }
+            if self.modal != ModalKind::None && self.modal != ModalKind::LoginGate {
+                self.modal = ModalKind::None;
+                cx.notify();
+                return;
+            }
+            return;
+        }
+
+        if !mods.secondary(cx) || mods.alt {
+            return;
+        }
+
+        match key {
+            "k" if !mods.shift && self.modal != ModalKind::LoginGate => {
+                self.open_command_palette(window, cx);
+            }
+            "`" if !mods.shift && self.modal == ModalKind::None && self.active_repo().is_some() => {
+                self.toggle_terminal(cx);
+            }
+            "enter"
+                if !mods.shift
+                    && self.modal == ModalKind::None
+                    && self.active_main_tab == MainTab::Repository
+                    && self
+                        .active_repo()
+                        .is_some_and(|r| r.workspace_view == WorkspaceView::FileStatus) =>
+            {
+                self.commit_changes(window, cx);
+            }
+            "z" if !mods.shift
+                && self.modal == ModalKind::None
+                && self.active_repo().is_some()
+                && !self.any_text_input_focused(window, cx) =>
+            {
+                self.undo_last(cx);
+            }
+            "z" if mods.shift
+                && self.modal == ModalKind::None
+                && self.active_repo().is_some()
+                && !self.any_text_input_focused(window, cx) =>
+            {
+                self.redo_last(cx);
+            }
+            "y" if !mods.shift
+                && self.modal == ModalKind::None
+                && self.active_repo().is_some()
+                && !self.any_text_input_focused(window, cx) =>
+            {
+                self.redo_last(cx);
+            }
+            _ => {}
+        }
+    }
+
     // --- Repository Opening / Cloning / Refreshing ---
 
     pub fn open_clone_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1240,6 +1591,7 @@ impl GitHedgehogApp {
         self.clone_search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.modal = ModalKind::CloneRepo;
+        self.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
         if self.github_token.is_some() && self.github_repos.is_empty() {
             self.refresh_github_repos(cx);
         }
@@ -2532,6 +2884,12 @@ impl GitHedgehogApp {
     pub fn create_branch(&mut self, name: &str, from_ref: Option<&str>, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if name.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language
+                    .t("Please enter a branch name", "브랜치 이름을 입력해 주세요"),
+                cx,
+            );
             return;
         }
         let Some(repo) = self.active_repo() else {
@@ -2823,12 +3181,21 @@ impl GitHedgehogApp {
     }
 
     pub fn create_tag(&mut self, name: &str, oid: &str, msg: Option<&str>, cx: &mut Context<Self>) {
+        let name_owned = name.trim().to_string();
+        if name_owned.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language
+                    .t("Please enter a tag name", "태그 이름을 입력해 주세요"),
+                cx,
+            );
+            return;
+        }
         let Some(repo) = self.active_repo() else {
             return;
         };
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
-        let name_owned = name.to_string();
         let oid_owned = oid.to_string();
         let msg_owned = msg.map(str::to_string);
         self.modal = ModalKind::None;
@@ -2980,6 +3347,7 @@ impl GitHedgehogApp {
             .update(cx, |s, cx| s.set_value(name, window, cx));
         self.modal_secondary_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -3024,6 +3392,7 @@ impl GitHedgehogApp {
         };
         self.modal_primary_input
             .update(cx, |s, cx| s.set_value(target, window, cx));
+        self.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -3043,6 +3412,14 @@ impl GitHedgehogApp {
         let engine = repo.engine.clone();
         let target = self.modal_primary_input.read(cx).value().trim().to_owned();
         if target.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter a destination branch name",
+                    "대상 브랜치 이름을 입력해 주세요",
+                ),
+                cx,
+            );
             return;
         }
         self.modal = ModalKind::None;
@@ -4128,6 +4505,14 @@ impl GitHedgehogApp {
     pub fn create_workspace(&mut self, name: String, desc: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if name.is_empty() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter a workspace name",
+                    "워크스페이스 이름을 입력해 주세요",
+                ),
+                cx,
+            );
             return;
         }
         let session = self
