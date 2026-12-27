@@ -93,19 +93,37 @@ mod integration_tests {
     }
 
     #[test]
+    fn stale_checkout_cannot_restore_a_same_named_working_file() {
+        let engine = file_test_repo();
+        let path = engine.repo_path.join("topic");
+        std::fs::write(&path, "base").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+        std::fs::write(&path, "edited").unwrap();
+        assert!(engine.checkout("topic").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited");
+        engine.create_branch("topic", None, false).unwrap();
+        engine.checkout("topic").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited");
+        assert!(engine.checkout("-f").is_err());
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
     fn untracked_discard_is_reversible_and_never_overwrites_a_new_file() {
         let engine = file_test_repo();
         let name = "draft/한글.txt";
         let path = engine.repo_path.join(name);
         std::fs::create_dir(path.parent().unwrap()).unwrap();
         std::fs::write(&path, [0, 255]).unwrap();
-        let id = engine.discard_file(name, true).unwrap().unwrap();
+        let (id, blob) = engine.discard_file(name, true).unwrap().unwrap();
         let mut history = UndoManager::new();
         history.push(
             "discard",
             UndoActionKind::DiscardUntracked {
                 file_path: name.into(),
                 recovery_id: id,
+                blob,
             },
         );
         assert!(!path.exists());
@@ -115,6 +133,10 @@ mod integration_tests {
         std::fs::remove_file(&path).unwrap();
         history.undo(&engine).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), [0, 255]);
+        std::fs::write(&path, "edited after restore").unwrap();
+        assert!(history.redo(&engine).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited after restore");
+        std::fs::write(&path, [0, 255]).unwrap();
         history.redo(&engine).unwrap();
         assert!(!path.exists());
         history.undo(&engine).unwrap();

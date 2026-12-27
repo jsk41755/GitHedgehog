@@ -65,6 +65,8 @@ pub enum DestructiveAction {
     },
     HardReset {
         oid: String,
+        prev_oid: String,
+        branch: Option<String>,
     },
 }
 
@@ -1970,7 +1972,11 @@ impl GitHedgehogApp {
             return;
         };
         match action {
-            DestructiveAction::HardReset { oid } => self.run_reset(&oid, ResetMode::Hard, cx),
+            DestructiveAction::HardReset {
+                oid,
+                prev_oid,
+                branch,
+            } => self.run_reset(&oid, ResetMode::Hard, prev_oid, branch, cx),
             DestructiveAction::Discard { path, untracked } => self.run_discard(&path, untracked, cx),
             DestructiveAction::Hunk { path, index, request } => {
                 if request == repo.file_request
@@ -2004,12 +2010,13 @@ impl GitHedgehogApp {
             };
             match repo.engine.discard_file(path, is_untracked) {
                 Ok(recovery_id) => {
-                    if let Some(id) = recovery_id {
+                    if let Some((id, blob)) = recovery_id {
                         repo.undo.push(
                             format!("Discard {path}"),
                             UndoActionKind::DiscardUntracked {
                                 file_path: path.to_owned(),
                                 recovery_id: id,
+                                blob,
                             },
                         );
                     } else if let Some(patch) = patch {
@@ -2473,20 +2480,41 @@ impl GitHedgehogApp {
     }
 
     pub fn reset_to_commit(&mut self, oid: &str, mode: ResetMode, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let Some(prev_oid) = repo.summary.head_oid.clone() else {
+            self.notify_toast(ToastKind::Error, "Cannot reset without a known HEAD", cx);
+            return;
+        };
+        let branch = repo.summary.head_branch.clone();
         if mode == ResetMode::Hard {
-            self.ask_confirmation(DestructiveAction::HardReset { oid: oid.into() }, cx);
+            self.ask_confirmation(
+                DestructiveAction::HardReset {
+                    oid: oid.into(),
+                    prev_oid,
+                    branch,
+                },
+                cx,
+            );
         } else {
-            self.run_reset(oid, mode, cx);
+            self.run_reset(oid, mode, prev_oid, branch, cx);
         }
     }
 
-    fn run_reset(&mut self, oid: &str, mode: ResetMode, cx: &mut Context<Self>) {
+    fn run_reset(
+        &mut self,
+        oid: &str,
+        mode: ResetMode,
+        prev_oid: String,
+        branch: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(repo) = self.active_repo() else {
             return;
         };
         let engine = repo.engine.clone();
         let repo_path = repo.engine.repo_path.clone();
-        let prev_oid = repo.summary.head_oid.clone().unwrap_or_default();
         let oid_owned = oid.to_string();
         let short = oid_owned[..7.min(oid_owned.len())].to_string();
         let label = match self.language {
@@ -2501,13 +2529,18 @@ impl GitHedgehogApp {
         let rt = Arc::clone(&self.runtime);
         let oid_run = oid_owned.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt.spawn_blocking(move || engine.reset(&oid_run, mode)).await;
+            let res = rt
+                .spawn_blocking(move || {
+                    engine.reset_from(&prev_oid, &branch, &oid_run, mode)?;
+                    hedgehog_core::Result::Ok((prev_oid, branch))
+                })
+                .await;
             let _ = this.update(cx, |app, cx| {
                 app.is_busy = false;
                 app.busy_label.clear();
                 app.loading_repo_label = None;
                 match res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok((prev_oid, branch))) => {
                         if mode == ResetMode::Hard {
                             if let Some(repo) = app
                                 .open_repos
@@ -2517,16 +2550,15 @@ impl GitHedgehogApp {
                                 repo.undo = UndoManager::new();
                                 repo.clear_file_selection();
                             }
-                        } else if !prev_oid.is_empty()
-                            && let Some(repo) = app
-                                .open_repos
-                                .iter_mut()
-                                .find(|r| r.engine.repo_path == repo_path)
+                        } else if let Some(repo) = app
+                            .open_repos
+                            .iter_mut()
+                            .find(|r| r.engine.repo_path == repo_path)
                         {
                             repo.undo.push(
                                 format!("Reset ({mode:?}) to {short}"),
                                 UndoActionKind::Reset {
-                                    branch: repo.summary.head_branch.clone(),
+                                    branch,
                                     mode,
                                     prev_oid,
                                     target_oid: oid_owned,

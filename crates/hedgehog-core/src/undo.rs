@@ -31,6 +31,7 @@ pub enum UndoActionKind {
     DiscardUntracked {
         file_path: String,
         recovery_id: String,
+        blob: String,
     },
     DiscardPatch {
         file_path: String,
@@ -183,6 +184,20 @@ fn checkout(engine: &GitEngine, expected: &str, target: &str) -> Result<()> {
     Ok(())
 }
 
+impl GitEngine {
+    /// Check the exact branch and tip the user saw before applying a reset.
+    pub fn reset_from(
+        &self,
+        expected_oid: &str,
+        branch: &Option<String>,
+        target: &str,
+        mode: ResetMode,
+    ) -> Result<()> {
+        verify_head(self, expected_oid, branch)?;
+        self.reset(target, mode)
+    }
+}
+
 impl UndoActionKind {
     fn replay(&self, engine: &GitEngine, redo: bool) -> Result<()> {
         if engine.detect_repo_state() != RepoState::Clean {
@@ -279,8 +294,9 @@ impl UndoActionKind {
             Self::DiscardUntracked {
                 file_path,
                 recovery_id,
+                blob,
             } => {
-                engine.replay_untracked(file_path, recovery_id, redo)?;
+                engine.replay_untracked(file_path, recovery_id, blob, redo)?;
             }
             Self::DiscardPatch { patch, .. } => {
                 // Never use --3way (writes the index) or checkout (discards
@@ -367,6 +383,28 @@ mod tests {
         engine.stage_all().unwrap();
         history.redo(&engine).unwrap();
         assert_eq!(oid(&engine, "HEAD"), commit_oid);
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn reset_checks_the_original_branch_and_tip() {
+        let engine = repo();
+        let old = oid(&engine, "HEAD");
+        let new = commit(&engine);
+        let branch = Some("main".to_string());
+        assert!(engine.reset_from(&old, &branch, &old, ResetMode::Soft).is_err());
+        assert_eq!(oid(&engine, "HEAD"), new);
+        engine.create_branch("other", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("file"), "protected").unwrap();
+        assert!(engine.reset_from(&new, &branch, &old, ResetMode::Hard).is_err());
+        assert_eq!(
+            std::fs::read(engine.repo_path.join("file")).unwrap(),
+            b"protected"
+        );
+        engine
+            .reset_from(&new, &Some("other".into()), &old, ResetMode::Soft)
+            .unwrap();
+        assert_eq!(oid(&engine, "HEAD"), old);
         std::fs::remove_dir_all(engine.repo_path).unwrap();
     }
 

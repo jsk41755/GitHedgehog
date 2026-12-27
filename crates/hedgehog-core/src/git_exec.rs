@@ -600,15 +600,24 @@ impl GitEngine {
         Ok(root)
     }
 
+    // Hash the exact working bytes without writing them to the Git object store.
+    fn untracked_blob(&self, path: &str) -> Result<String> {
+        Ok(self
+            .run_git(&["hash-object", "--no-filters", "--", path])?
+            .trim()
+            .to_owned())
+    }
+
     /// Keep discarded untracked files outside the index, even on unborn branches.
     /// Each operation gets a private directory. An unsupported move fails closed.
-    pub fn discard_file(&self, path: &str, is_untracked: bool) -> Result<Option<String>> {
+    pub fn discard_file(&self, path: &str, is_untracked: bool) -> Result<Option<(String, String)>> {
         self.check_discard_target(path, is_untracked)?;
         if !is_untracked {
             self.file_command(&["checkout", "--", path])?;
             return Ok(None);
         }
         let source = self.working_file_path(path)?;
+        let blob = self.untracked_blob(path)?;
         let id = uuid::Uuid::new_v4().to_string();
         let dir = self.recovery_root()?.join(&id);
         std::fs::create_dir(&dir)?;
@@ -617,17 +626,23 @@ impl GitEngine {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::rename(source, backup)?;
-        Ok(Some(id))
+        Ok(Some((id, blob)))
     }
 
-    pub(crate) fn replay_untracked(&self, path: &str, id: &str, redo: bool) -> Result<()> {
+    pub(crate) fn replay_untracked(&self, path: &str, id: &str, blob: &str, redo: bool) -> Result<()> {
         let id = uuid::Uuid::parse_str(id)
             .map_err(|_| HedgehogError::InvalidOperation("Invalid recovery ID".into()))?;
         let root = self.recovery_root()?;
         let saved = format!("{id}/{path}");
         let (from, to) = if redo {
             self.check_discard_target(path, true)?;
-            (self.working_file_path(path)?, root.join(&saved))
+            let file = self.working_file_path(path)?;
+            if self.untracked_blob(path)? != blob {
+                return Err(HedgehogError::InvalidOperation(
+                    "Restored file has been edited".into(),
+                ));
+            }
+            (file, root.join(&saved))
         } else {
             if !self.file_command(&["ls-files", "-z", "--", path])?.is_empty() {
                 return Err(HedgehogError::InvalidOperation("File is now tracked".into()));
@@ -799,7 +814,12 @@ impl GitEngine {
     }
 
     pub fn checkout(&self, target: &str) -> Result<()> {
-        self.run_git(&["checkout", target])?;
+        if target.is_empty() || target.starts_with('-') {
+            return Err(HedgehogError::InvalidOperation("Invalid checkout target".into()));
+        }
+        // Without the final separator Git may restore a same-named working
+        // file if a branch disappeared after the sidebar was populated.
+        self.run_git(&["checkout", target, "--"])?;
         Ok(())
     }
 

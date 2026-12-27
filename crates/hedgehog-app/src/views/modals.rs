@@ -128,7 +128,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                 DestructiveAction::Hunk {path, index, ..} => (
                     l.t("Discard this hunk?", "이 변경 구간을 버릴까요?"), format!("{path} #{}", index+1),
                     l.t("This will remove the selected changes from disk.", "선택한 변경 구간을 디스크에서 제거합니다.")),
-                DestructiveAction::HardReset {oid} => (
+                DestructiveAction::HardReset {oid, ..} => (
                     l.t("Hard reset to this commit?", "이 커밋으로 하드 리셋할까요?"), oid,
                     l.t("Staged and unstaged changes will be lost. This cannot be undone.",
                         "스테이징한 변경과 작업 중인 변경이 사라집니다. 실행 취소할 수 없습니다.")),
