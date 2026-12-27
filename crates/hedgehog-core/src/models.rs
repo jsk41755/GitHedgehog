@@ -227,6 +227,8 @@ pub enum ConflictSegment {
 pub struct ConflictFile {
     pub path: String,
     pub segments: Vec<ConflictSegment>,
+    #[serde(skip)]
+    pub(crate) original: std::sync::Arc<str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

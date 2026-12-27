@@ -1049,24 +1049,7 @@ impl GitEngine {
     /// Accept only existing, regular files within this worktree. Never follow
     /// a symlink (even an intermediate directory) into another location.
     pub fn working_file_path(&self, rel_path: &str) -> Result<PathBuf> {
-        let mut path = self.repo_path.clone();
-        let invalid = || HedgehogError::InvalidOperation(format!("Unsafe worktree file: {rel_path}"));
-        for component in Path::new(rel_path).components() {
-            let std::path::Component::Normal(name) = component else {
-                return Err(invalid());
-            };
-            if name.eq_ignore_ascii_case(".git") {
-                return Err(invalid());
-            }
-            path.push(name);
-            if path.symlink_metadata()?.is_symlink() {
-                return Err(invalid());
-            }
-        }
-        if !path.is_file() || !path.canonicalize()?.starts_with(self.repo_path.canonicalize()?) {
-            return Err(invalid());
-        }
-        Ok(path)
+        checked_working_file_path(&self.repo_path, rel_path)
     }
 
     pub fn read_working_file(&self, rel_path: &str) -> Result<String> {
@@ -1091,6 +1074,27 @@ impl GitEngine {
         }
         Ok(())
     }
+}
+
+pub(crate) fn checked_working_file_path(root: &Path, rel_path: &str) -> Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    let invalid = || HedgehogError::InvalidOperation(format!("Unsafe worktree file: {rel_path}"));
+    for component in Path::new(rel_path).components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(invalid());
+        };
+        if name.eq_ignore_ascii_case(".git") {
+            return Err(invalid());
+        }
+        path.push(name);
+        if path.symlink_metadata()?.is_symlink() {
+            return Err(invalid());
+        }
+    }
+    if !path.is_file() || !path.canonicalize()?.starts_with(root.canonicalize()?) {
+        return Err(invalid());
+    }
+    Ok(path)
 }
 
 fn base_command(git_binary: &Path) -> Command {
