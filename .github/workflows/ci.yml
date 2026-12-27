@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -13,28 +16,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  lint:
-    name: Lint & Format (rustfmt + clippy)
+  format:
+    name: Format Check (rustfmt)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux native dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential cmake pkg-config clang \
-            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
-            libsecret-1-dev libdbus-1-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+          components: rustfmt
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
-      - name: Run Clippy lints (-D warnings)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   check-and-test:
     strategy:
@@ -57,8 +48,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Add Apple Silicon target on macOS
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit tests
         run: cargo test --locked --workspace
       - name: Check full workspace compilation & Clippy lints
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Verify macOS arm64 cross-compilation
+        if: runner.os == 'macOS'
+        run: cargo check --locked --target aarch64-apple-darwin --bin git-hedgehog

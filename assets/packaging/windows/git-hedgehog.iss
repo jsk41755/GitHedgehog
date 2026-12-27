@@ -8,12 +8,18 @@
 #ifndef MyAppTag
   #define MyAppTag "v0.1.0"
 #endif
+#ifndef MyAppNumericVersion
+  #define MyAppNumericVersion "0.1.0.0"
+#endif
 
 [Setup]
 AppId={{7B6F5C41-3C2A-4D7E-A893-1F4D8C6B2E90}
 AppName=GitHedgehog
 AppVersion={#MyAppVersion}
 AppVerName=GitHedgehog {#MyAppTag}
+VersionInfoVersion={#MyAppNumericVersion}
+VersionInfoProductName=GitHedgehog
+VersionInfoProductVersion={#MyAppVersion}
 AppPublisher=GitHedgehog Contributors
 AppPublisherURL=https://github.com/jsk41755/GitHedgehog
 AppSupportURL=https://github.com/jsk41755/GitHedgehog/issues
@@ -36,6 +42,10 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
+#ifdef UseSignTool
+SignTool=signtool
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

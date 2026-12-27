@@ -54,6 +54,20 @@ fn handle_cli_flags() -> bool {
     true
 }
 
+fn cli_initial_repo_path() -> Option<std::path::PathBuf> {
+    std::env::args_os().skip(1).find_map(|arg| {
+        let s = arg.to_string_lossy();
+        if s.starts_with('-')
+            || s.get(..14)
+                .is_some_and(|p| p.eq_ignore_ascii_case("githedgehog://"))
+        {
+            return None;
+        }
+        let path = std::path::PathBuf::from(arg);
+        path.exists().then_some(path)
+    })
+}
+
 fn main() {
     // Package verification and CLI metadata flags should not register a URL scheme or initialize GPUI.
     if handle_cli_flags() {
@@ -66,6 +80,7 @@ fn main() {
         return;
     }
     deeplink::register_url_scheme();
+    let initial_repo_arg = cli_initial_repo_path();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -77,21 +92,30 @@ fn main() {
     gpui_kit::application()
         .with_assets(HedgehogAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Light, None, cx);
             crate::theme::apply_tooltip_theme_colors(false, cx);
 
             let bounds = Bounds::centered(None, size(px(1420.0), px(880.0)), cx);
             let options = WindowOptions {
+                // Sets X11 WM_CLASS / Wayland xdg_toplevel app_id to match `StartupWMClass=git-hedgehog`.
+                app_id: Some("git-hedgehog".into()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(1024.0), px(660.0))),
                 ..TitleBar::window_options()
             };
 
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let repo_arg = initial_repo_arg.clone();
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("GitHedgehog");
-                cx.new(|cx| GitHedgehogApp::new(window, cx))
+                cx.new(|cx| {
+                    let mut app = GitHedgehogApp::new(window, cx);
+                    if let Some(path) = repo_arg {
+                        app.open_repo_path(path, cx);
+                    }
+                    app
+                })
             })
             .detach_and_log_err(cx);
 

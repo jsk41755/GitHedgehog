@@ -112,6 +112,14 @@ impl AppLanguage {
 
         #[cfg(not(target_os = "windows"))]
         {
+            // Check POSIX/Ubuntu Desktop `LANGUAGE` (colon-separated preference list) first,
+            // then `LC_ALL`, `LC_MESSAGES`, `LANG`.
+            if let Ok(languages) = std::env::var("LANGUAGE")
+                && let Some(first) = languages.split(':').map(str::trim).find(|s| !s.is_empty())
+                && first.to_ascii_lowercase().starts_with("ko")
+            {
+                return Self::Ko;
+            }
             let env_loc = ["LC_ALL", "LC_MESSAGES", "LANG"]
                 .iter()
                 .filter_map(|k| std::env::var(k).ok())
@@ -122,14 +130,32 @@ impl AppLanguage {
                 return Self::Ko;
             }
             #[cfg(target_os = "macos")]
-            if env_loc.is_empty()
-                && let Ok(out) = std::process::Command::new("defaults")
+            if env_loc.is_empty() || matches!(env_loc.as_str(), "c" | "posix" | "utf-8" | "c.utf-8") {
+                // Prefer UI language (`AppleLanguages`) over region/format (`AppleLocale`).
+                if let Ok(out) = std::process::Command::new("defaults")
+                    .args(["read", "-g", "AppleLanguages"])
+                    .output()
+                    && let Some(first_lang) = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .map(|line| {
+                            line.trim()
+                                .trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')')
+                        })
+                        .find(|s| !s.is_empty())
+                {
+                    if first_lang.to_ascii_lowercase().starts_with("ko") {
+                        return Self::Ko;
+                    }
+                    return Self::En;
+                }
+                if let Ok(out) = std::process::Command::new("defaults")
                     .args(["read", "-g", "AppleLocale"])
                     .output()
-            {
-                let mac_loc = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
-                if mac_loc.starts_with("ko") {
-                    return Self::Ko;
+                {
+                    let mac_loc = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+                    if mac_loc.starts_with("ko") {
+                        return Self::Ko;
+                    }
                 }
             }
             Self::En
