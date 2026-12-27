@@ -192,14 +192,17 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(p.accent_green)
-                                                .child(format!("Staged files ({})", staged)),
+                                                .child(format!(
+                                                    "{} ({staged})",
+                                                    l.t("Staged files", "스테이징된 파일")
+                                                )),
                                         )
                                         .when(staged > 0, |r| {
                                             r.child(
                                                 Button::new("fs-unstage-all")
                                                     .ghost()
                                                     .xsmall()
-                                                    .label("Unstage all")
+                                                    .label(l.t("Unstage all", "모두 해제"))
                                                     .on_click(
                                                         cx.listener(|this, _, _, cx| this.unstage_all(cx)),
                                                     ),
@@ -228,14 +231,17 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(p.text_secondary)
-                                                .child(format!("Unstaged files ({})", unstaged)),
+                                                .child(format!(
+                                                    "{} ({unstaged})",
+                                                    l.t("Unstaged files", "스테이징되지 않은 파일")
+                                                )),
                                         )
                                         .when(unstaged > 0, |r| {
                                             r.child(
                                                 Button::new("fs-stage-all")
                                                     .secondary()
                                                     .xsmall()
-                                                    .label("Stage all")
+                                                    .label(l.t("Stage all", "모두 스테이징"))
                                                     .on_click(
                                                         cx.listener(|this, _, _, cx| this.stage_all(cx)),
                                                     ),
@@ -275,7 +281,11 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                             Button::new("fs-amend")
                                 .ghost()
                                 .xsmall()
-                                .label(if amend { "☑ Amend" } else { "☐ Amend" })
+                                .label(if amend {
+                                    l.t("☑ Amend", "☑ 커밋 수정")
+                                } else {
+                                    l.t("☐ Amend", "☐ 커밋 수정")
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_amend_commit(window, cx);
                                 })),
@@ -284,7 +294,11 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                             Button::new("fs-sign")
                                 .ghost()
                                 .xsmall()
-                                .label(if sign { "🔒 GPG Sign" } else { "GPG Sign" })
+                                .label(if sign {
+                                    l.t("🔒 GPG Sign", "🔒 GPG 서명")
+                                } else {
+                                    l.t("GPG Sign", "GPG 서명")
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(r) = this.active_repo_mut() {
                                         r.sign_commit = !r.sign_commit;
@@ -296,13 +310,14 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                             Button::new("fs-cloud-patch")
                                 .secondary()
                                 .xsmall()
-                                .label("☁ Cloud Patch")
+                                .label(l.t("☁ Cloud Patch", "☁ 클라우드 패치"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.modal_primary_input
                                         .update(cx, |s, cx| s.set_value("", window, cx));
                                     this.modal_secondary_input
                                         .update(cx, |s, cx| s.set_value("", window, cx));
                                     this.modal = ModalKind::CreateCloudPatch;
+                                    this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
                                     cx.notify();
                                 })),
                         )
@@ -311,7 +326,11 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                 .primary()
                                 .small()
                                 .disabled(!can_commit)
-                                .label(if amend { "Amend Commit" } else { "Commit" })
+                                .label(if amend {
+                                    l.t("Amend Commit", "커밋 수정 적용")
+                                } else {
+                                    l.t("Commit", "커밋")
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.commit_changes(window, cx);
                                 })),
@@ -347,7 +366,16 @@ fn file_list(count: usize, staged: bool, view: &Entity<GitHedgehogApp>) -> impl 
                         .active_file_diff
                         .as_ref()
                         .is_some_and(|d| d.path == file.path);
-                Some(render_file_row(id, idx, file, staged, active, app.palette, &view))
+                Some(render_file_row(
+                    id,
+                    idx,
+                    file,
+                    staged,
+                    active,
+                    app.palette,
+                    app.language,
+                    &view,
+                ))
             })
             .collect()
     })
@@ -356,6 +384,7 @@ fn file_list(count: usize, staged: bool, view: &Entity<GitHedgehogApp>) -> impl 
     .w_full()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_file_row(
     prefix: &'static str,
     idx: usize,
@@ -363,6 +392,7 @@ fn render_file_row(
     staged: bool,
     active: bool,
     p: crate::theme::HedgehogPalette,
+    l: crate::i18n::AppLanguage,
     view: &Entity<GitHedgehogApp>,
 ) -> AnyElement {
     let badge_color = match file.kind {
@@ -432,7 +462,7 @@ fn render_file_row(
                             .ghost()
                             .xsmall()
                             .label("↺")
-                            .tooltip("Discard changes")
+                            .tooltip(l.t("Discard changes", "변경 사항 버리기"))
                             .on_click(move |_, _, cx| {
                                 discard_view.update(cx, |this, cx| {
                                     this.discard_file(&p_disc, is_untracked, cx);
@@ -445,7 +475,11 @@ fn render_file_row(
                         .ghost()
                         .xsmall()
                         .label(if staged { "−" } else { "+" })
-                        .tooltip(if staged { "Unstage file" } else { "Stage file" })
+                        .tooltip(if staged {
+                            l.t("Unstage file", "스테이징 해제")
+                        } else {
+                            l.t("Stage file", "스테이징")
+                        })
                         .on_click(move |_, _, cx| {
                             action_view.update(cx, |this, cx| {
                                 if staged {

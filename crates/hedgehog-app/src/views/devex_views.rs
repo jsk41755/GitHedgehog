@@ -1,5 +1,5 @@
 use crate::state::{GitHedgehogApp, ModalKind};
-use crate::theme::format_relative_time;
+use crate::theme::format_relative_time_localized;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -128,10 +128,11 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                         .text_xs()
                                         .text_color(p.text_muted)
                                         .child(format!(
-                                            "{} · {} repo(s) · updated {}",
+                                            "{} · {} {} · {}",
                                             ws.description,
                                             paths.len(),
-                                            format_relative_time(ws.updated_at)
+                                            l.t("repo(s)", "개 저장소"),
+                                            format_relative_time_localized(ws.updated_at, l)
                                         )),
                                 ),
                         )
@@ -389,7 +390,7 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 Button::new(("lp-co", i))
                                     .secondary()
                                     .xsmall()
-                                    .label("Checkout Branch")
+                                    .label(l.t("Checkout Branch", "브랜치 체크아웃"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.checkout_ref(&br, cx);
                                     })),
@@ -400,7 +401,7 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 Button::new(("lp-new-br", i))
                                     .secondary()
                                     .xsmall()
-                                    .label("Create Branch")
+                                    .label(l.t("Create Branch", "브랜치 생성"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.create_branch(&suggested, None, cx);
                                     })),
@@ -410,7 +411,7 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                             Button::new(("lp-web", i))
                                 .ghost()
                                 .xsmall()
-                                .label("Open Web ↗")
+                                .label(l.t("Open Web ↗", "웹에서 열기 ↗"))
                                 .on_click(move |_, _, _| {
                                     let _ = open::that(&web_url);
                                 }),
@@ -687,7 +688,7 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                             cp.base_branch,
                             line_count,
                             l.t("diff lines", "줄 변경"),
-                            format_relative_time(cp.created_at)
+                            format_relative_time_localized(cp.created_at, l)
                         )))
                         .when(is_expanded, |card| {
                             card.child(

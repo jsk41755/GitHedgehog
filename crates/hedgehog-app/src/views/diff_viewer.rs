@@ -1,5 +1,5 @@
 use crate::state::{DiffViewMode, GitHedgehogApp};
-use crate::theme::format_relative_time;
+use crate::theme::format_relative_time_localized;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::theme::Theme;
@@ -12,6 +12,7 @@ use hedgehog_core::{DiffHunk, DiffLine, DiffLineKind, FileDiff};
 /// embedded directly inside the File Status workspace.
 pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
+    let l = app.language;
     let Some(repo) = app.active_repo() else {
         return div().into_any_element();
     };
@@ -19,7 +20,7 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
         return div()
             .p_3()
             .text_color(p.text_muted)
-            .child(app.language.t("Loading changes...", "변경 사항을 불러오는 중..."))
+            .child(l.t("Loading changes...", "변경 사항을 불러오는 중..."))
             .into_any_element();
     }
     let Some(diff) = repo.active_file_diff.as_ref() else {
@@ -34,11 +35,15 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_secondary)
-                    .child("Select a staged or unstaged file on the left"),
+                    .child(l.t(
+                        "Select a staged or unstaged file on the left",
+                        "왼쪽에서 스테이징된 파일 또는 변경된 파일을 선택하세요",
+                    )),
             )
-            .child(div().text_xs().text_color(p.text_muted).child(
+            .child(div().text_xs().text_color(p.text_muted).child(l.t(
                 "Inspect Inline/Split diffs, stage individual Hunks or Lines, edit files, or view Git Blame.",
-            ))
+                "인라인/분할 Diff를 확인하고, 구간(Hunk)이나 줄 단위로 스테이징하거나, 파일을 편집하고 Blame을 조회할 수 있습니다.",
+            )))
             .into_any_element();
     };
 
@@ -78,7 +83,11 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(0xFFFFFF))
-                                .child(if staged { "STAGED" } else { "UNSTAGED" }),
+                                .child(if staged {
+                                    l.t("STAGED", "스테이징됨")
+                                } else {
+                                    l.t("UNSTAGED", "미스테이징")
+                                }),
                         )
                         .child(
                             div()
@@ -125,14 +134,14 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                         ))
                         .child(mode_btn(
                             "dm-editor",
-                            "Edit File",
+                            l.t("Edit File", "파일 편집"),
                             mode == DiffViewMode::Editor,
                             DiffViewMode::Editor,
                             cx,
                         ))
                         .child(mode_btn(
                             "dm-blame",
-                            "Blame",
+                            l.t("Blame", "기여 기록"),
                             mode == DiffViewMode::Blame,
                             DiffViewMode::Blame,
                             cx,
@@ -156,7 +165,7 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                         .child(app.language.t("Loading blame...", "기여 기록을 불러오는 중..."))
                         .into_any_element(),
                     DiffViewMode::Blame => {
-                        render_blame_view(&repo.active_blame, p, &mono_font, cx).into_any_element()
+                        render_blame_view(&repo.active_blame, p, l, &mono_font, cx).into_any_element()
                     }
                 }),
         )
@@ -216,11 +225,12 @@ pub fn render_diff_rows(
     cx: &mut Context<GitHedgehogApp>,
 ) -> AnyElement {
     if diff.is_binary {
+        let l = cx.entity().read(cx).language;
         return div()
             .p_3()
             .text_xs()
             .text_color(p.text_muted)
-            .child("Binary file changed.")
+            .child(l.t("Binary file changed.", "바이너리 파일이 변경되었습니다."))
             .into_any_element();
     }
     let (starts, count, widest, width) = hunk_rows(&diff.hunks);
@@ -234,7 +244,9 @@ pub fn render_diff_rows(
         (false, false) => "history-inline",
     };
     uniform_list(id, count, move |range, _, cx| {
-        let Some(repo) = view.read(cx).active_repo() else {
+        let app = view.read(cx);
+        let l = app.language;
+        let Some(repo) = app.active_repo() else {
             return Vec::new();
         };
         let Some(diff) = (if working {
@@ -256,6 +268,7 @@ pub fn render_diff_rows(
                         repo.active_diff_staged,
                         readonly,
                         p,
+                        l,
                         &mono_font,
                         &view,
                     ));
@@ -350,11 +363,13 @@ pub fn render_diff_rows(
     .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_header(
     hunk: &DiffHunk,
     staged: bool,
     untracked: bool,
     p: crate::theme::HedgehogPalette,
+    l: crate::i18n::AppLanguage,
     mono_font: &SharedString,
     view: &Entity<GitHedgehogApp>,
 ) -> AnyElement {
@@ -377,7 +392,11 @@ fn render_header(
                         Button::new(("hunk-stage", hunk_idx))
                             .secondary()
                             .xsmall()
-                            .label(if staged { "Unstage Hunk" } else { "Stage Hunk" })
+                            .label(if staged {
+                                l.t("Unstage Hunk", "구간 해제")
+                            } else {
+                                l.t("Stage Hunk", "구간 스테이징")
+                            })
                             .on_click({
                                 let app = view.clone();
                                 move |_, _, cx| {
@@ -390,7 +409,7 @@ fn render_header(
                             Button::new(("hunk-disc", hunk_idx))
                                 .danger()
                                 .xsmall()
-                                .label("Discard Hunk")
+                                .label(l.t("Discard Hunk", "구간 버리기"))
                                 .on_click({
                                     let app = view.clone();
                                     move |_, _, cx| app.update(cx, |this, cx| this.discard_hunk(hunk_idx, cx))
@@ -567,6 +586,7 @@ fn render_file_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
 fn render_blame_view(
     blame: &[hedgehog_core::BlameLine],
     p: crate::theme::HedgehogPalette,
+    l: crate::i18n::AppLanguage,
     mono_font: &SharedString,
     cx: &mut Context<GitHedgehogApp>,
 ) -> impl IntoElement {
@@ -577,7 +597,10 @@ fn render_blame_view(
             .justify_center()
             .text_xs()
             .text_color(p.text_muted)
-            .child("Git Blame is unavailable for untracked or empty files.")
+            .child(l.t(
+                "Git Blame is unavailable for untracked or empty files.",
+                "추적되지 않거나 비어 있는 파일은 Git Blame을 조회할 수 없습니다.",
+            ))
             .into_any_element();
     }
 
@@ -629,7 +652,7 @@ fn render_blame_view(
                                 .w(px(66.))
                                 .flex_shrink_0()
                                 .text_color(p.text_muted)
-                                .child(format_relative_time(b.timestamp)),
+                                .child(format_relative_time_localized(b.timestamp, l)),
                         )
                         .child(
                             div()

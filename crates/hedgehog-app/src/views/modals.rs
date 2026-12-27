@@ -297,9 +297,13 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
         ModalKind::CloneRepo => render_clone_modal(app, cx).into_any_element(),
         ModalKind::MergeBranchPicker => render_merge_picker_modal(app, cx).into_any_element(),
         ModalKind::CreateBranch { from_ref } => render_simple_input_modal(
-            "Create & Checkout Branch",
-            "Branch name (e.g. feature/oauth-login)",
-            "Create Branch",
+            app.language
+                .t("Create & Checkout Branch", "새 브랜치 생성 및 체크아웃"),
+            app.language.t(
+                "Branch name (e.g. feature/oauth-login)",
+                "브랜치 이름 (예: feature/oauth-login)",
+            ),
+            app.language.t("Create Branch", "브랜치 생성"),
             app,
             cx,
             move |this, primary, _, cx| this.create_branch(&primary, from_ref.as_deref(), cx),
@@ -346,10 +350,11 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
         )
         .into_any_element(),
         ModalKind::CreateTag { target_oid } => render_two_input_modal(
-            "Create Git Tag",
-            "Tag name (e.g. v1.0.0)",
-            "Annotation message (optional)",
-            "Create Tag",
+            app.language.t("Create Git Tag", "Git 태그 생성"),
+            app.language.t("Tag name (e.g. v1.0.0)", "태그 이름 (예: v1.0.0)"),
+            app.language
+                .t("Annotation message (optional)", "주석 메시지 (선택 사항)"),
+            app.language.t("Create Tag", "태그 생성"),
             app,
             cx,
             move |this, name, msg, cx| {
@@ -359,9 +364,12 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
         )
         .into_any_element(),
         ModalKind::CreateStash => render_simple_input_modal(
-            "Stash Working Changes",
-            "Stash message (optional)",
-            "Stash All (+ Untracked)",
+            app.language
+                .t("Stash Working Changes", "작업 중인 변경 사항 스태시"),
+            app.language
+                .t("Stash message (optional)", "스태시 메시지 (선택 사항)"),
+            app.language
+                .t("Stash All (+ Untracked)", "전체 스태시 (추적 안 된 파일 포함)"),
             app,
             cx,
             |this, msg, _, cx| {
@@ -371,10 +379,12 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
         )
         .into_any_element(),
         ModalKind::CreatePullRequest => render_two_input_modal(
-            "Create GitHub Pull Request",
-            "Pull Request Title",
-            "Base branch (default: main)",
-            "Create Pull Request",
+            app.language
+                .t("Create GitHub Pull Request", "GitHub Pull Request 생성"),
+            app.language.t("Pull Request Title", "Pull Request 제목"),
+            app.language
+                .t("Base branch (default: main)", "대상 브랜치 (기본값: main)"),
+            app.language.t("Create Pull Request", "Pull Request 생성"),
             app,
             cx,
             |this, title, base, cx| this.create_github_pr(title, base, cx),
@@ -382,9 +392,10 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
         .into_any_element(),
         ModalKind::GitFlowMenu => render_gitflow_modal(app, cx).into_any_element(),
         ModalKind::AddWorktree => render_simple_input_modal(
-            "Add New Git Worktree",
-            "New branch name for worktree",
-            "Pick Folder & Create",
+            app.language.t("Add New Git Worktree", "새 Git 작업 트리 추가"),
+            app.language
+                .t("New branch name for worktree", "작업 트리용 새 브랜치 이름"),
+            app.language.t("Pick Folder & Create", "폴더 선택 후 생성"),
             app,
             cx,
             |this, branch, _, cx| this.add_worktree(&branch, cx),
@@ -409,10 +420,14 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
         )
         .into_any_element(),
         ModalKind::CreateWorkspace => render_two_input_modal(
-            "Create Multi-Repo Workspace",
-            "Workspace name (e.g. Core Services)",
-            "Description",
-            "Create Workspace",
+            app.language
+                .t("Create Multi-Repo Workspace", "멀티 저장소 워크스페이스 생성"),
+            app.language.t(
+                "Workspace name (e.g. Core Services)",
+                "워크스페이스 이름 (예: Core Services)",
+            ),
+            app.language.t("Description", "설명"),
+            app.language.t("Create Workspace", "워크스페이스 생성"),
             app,
             cx,
             |this, name, desc, cx| this.create_workspace(name, desc, cx),
@@ -700,6 +715,7 @@ fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> 
 
 fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
+    let l = app.language;
     let branches: Vec<String> = app
         .active_repo()
         .map(|r| {
@@ -730,7 +746,7 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                         .text_base()
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.text_primary)
-                        .child("Merge Branch into Current HEAD"),
+                        .child(l.t("Merge Branch into Current HEAD", "현재 HEAD로 브랜치 병합")),
                 )
                 .child(
                     Button::new("mp-close")
@@ -744,12 +760,10 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                 ),
         )
         .when(branches.is_empty(), |el| {
-            el.child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("No other branches available to merge."),
-            )
+            el.child(div().text_xs().text_color(p.text_muted).child(l.t(
+                "No other branches available to merge.",
+                "병합할 수 있는 다른 브랜치가 없습니다.",
+            )))
         })
         .child(
             div()
@@ -779,7 +793,12 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                     this.merge_branch(&br_click, cx);
                                 }))
                                 .child(div().text_xs().text_color(p.text_primary).child(br))
-                                .child(div().text_xs().text_color(p.accent_blue).child("Merge →"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.accent_blue)
+                                        .child(l.t("Merge →", "병합 →")),
+                                )
                         })),
                 ),
         )
@@ -1376,6 +1395,7 @@ fn render_simple_input_modal(
     on_submit: impl Fn(&mut GitHedgehogApp, String, &mut Window, &mut Context<GitHedgehogApp>) + 'static,
 ) -> impl IntoElement {
     let p = app.palette;
+    let l = app.language;
     v_flex()
         .w(px(440.))
         .p_5()
@@ -1401,7 +1421,7 @@ fn render_simple_input_modal(
                     Button::new("modal-cancel")
                         .ghost()
                         .small()
-                        .label("Cancel")
+                        .label(l.t("Cancel", "취소"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.modal = ModalKind::None;
                             cx.notify();
@@ -1430,6 +1450,7 @@ fn render_two_input_modal(
     on_submit: impl Fn(&mut GitHedgehogApp, String, String, &mut Context<GitHedgehogApp>) + 'static,
 ) -> impl IntoElement {
     let p = app.palette;
+    let l = app.language;
     v_flex()
         .w(px(460.))
         .p_5()
@@ -1457,7 +1478,7 @@ fn render_two_input_modal(
                     Button::new("modal2-cancel")
                         .ghost()
                         .small()
-                        .label("Cancel")
+                        .label(l.t("Cancel", "취소"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.modal = ModalKind::None;
                             cx.notify();

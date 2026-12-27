@@ -1,6 +1,6 @@
 use crate::i18n::AppLanguage;
 use crate::state::{DiffViewMode, GitHedgehogApp, ModalKind, WorkspaceView};
-use crate::theme::{format_relative_time, lane_color};
+use crate::theme::{format_relative_time_localized, lane_color};
 use crate::views::diff_viewer::render_diff_rows;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -80,7 +80,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                         .text_xs()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.text_primary)
-                                        .child("All Branches History"),
+                                        .child(app.language.t("All Branches History", "전체 브랜치 히스토리")),
                                 )
                                 .child(
                                     div()
@@ -89,7 +89,14 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                         .bg(p.bg_elevated)
                                         .text_xs()
                                         .text_color(p.text_muted)
-                                        .child(if repo.loading_history {app.language.t("Searching...", "검색 중...").to_string()} else {format!("{commits_len} commits")}),
+                                        .child(if repo.loading_history {
+                                            app.language.t("Searching...", "검색 중...").to_string()
+                                        } else {
+                                            match app.language {
+                                                AppLanguage::En => format!("{commits_len} commits"),
+                                                AppLanguage::Ko => format!("{commits_len}개 커밋"),
+                                            }
+                                        }),
                                 )
                                 .when(repo.summary.state != hedgehog_core::RepoState::Clean, |el| {
                                     let l = app.language;
@@ -135,7 +142,7 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                         .ghost()
                                         .xsmall()
                                         .label("↻")
-                                        .tooltip("Refresh history")
+                                        .tooltip(app.language.t("Refresh history", "히스토리 새로고침"))
                                         .on_click(cx.listener(|this, _, _, cx| this.refresh_active_repo(cx))),
                                 ),
                         ),
@@ -159,12 +166,27 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             div()
                                 .w(px(graph_col_width))
                                 .flex_shrink_0()
-                                .child("Graph"),
+                                .child(app.language.t("Graph", "그래프")),
                         )
-                        .child(div().flex_1().min_w_0().child("Description"))
-                        .child(div().w(px(COL_COMMIT_W)).flex_shrink_0().child("Commit"))
-                        .child(div().w(px(COL_AUTHOR_W)).flex_shrink_0().child("Author"))
-                        .child(div().w(px(COL_DATE_W)).flex_shrink_0().child("Date")),
+                        .child(div().flex_1().min_w_0().child(app.language.t("Description", "설명")))
+                        .child(
+                            div()
+                                .w(px(COL_COMMIT_W))
+                                .flex_shrink_0()
+                                .child(app.language.t("Commit", "커밋")),
+                        )
+                        .child(
+                            div()
+                                .w(px(COL_AUTHOR_W))
+                                .flex_shrink_0()
+                                .child(app.language.t("Author", "작성자")),
+                        )
+                        .child(
+                            div()
+                                .w(px(COL_DATE_W))
+                                .flex_shrink_0()
+                                .child(app.language.t("Date", "날짜")),
+                        ),
                 )
                 // Uncommitted changes row (click jumps straight to File Status!)
                 .when(total_changes > 0, |el| {
@@ -652,7 +674,7 @@ fn render_commit_row(
     let subject = commit.subject.clone();
     let author = commit.author_name.clone();
     let short_oid = commit.short_oid.clone();
-    let rel_time = format_relative_time(commit.timestamp);
+    let rel_time = format_relative_time_localized(commit.timestamp, lang);
     let is_signed = commit.is_signed;
 
     let view_click = view.clone();
@@ -940,6 +962,7 @@ fn render_commit_row(
 /// Right = Instant Live File Diff Viewer (Inline / Split)
 fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
+    let l = app.language;
     let repo = app.active_repo().unwrap();
     let Some(commit) = repo.selected_commit().cloned() else {
         return h_flex()
@@ -951,7 +974,10 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
             .border_color(p.border)
             .text_xs()
             .text_color(p.text_muted)
-            .child("Select a commit above to inspect details and file diffs.")
+            .child(l.t(
+                "Select a commit above to inspect details and file diffs.",
+                "위에서 커밋을 선택하면 상세 정보와 파일 Diff를 확인할 수 있습니다.",
+            ))
             .into_any_element();
     };
 
@@ -1005,13 +1031,13 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                         .text_xs()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.accent_blue)
-                                        .child(format!("Commit: {}", commit.short_oid)),
+                                        .child(format!("{}: {}", l.t("Commit", "커밋"), commit.short_oid)),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(p.text_muted)
-                                        .child(format_relative_time(commit.timestamp)),
+                                        .child(format_relative_time_localized(commit.timestamp, l)),
                                 ),
                         )
                         .child(
@@ -1037,8 +1063,10 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                             )
                         })
                         .child(div().text_xs().text_color(p.text_muted).child(format!(
-                            "Author: {} <{}>",
-                            commit.author_name, commit.author_email
+                            "{}: {} <{}>",
+                            l.t("Author", "작성자"),
+                            commit.author_name,
+                            commit.author_email
                         )))
                         // Quick Actions
                         .child(
@@ -1050,7 +1078,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                     Button::new("h-co")
                                         .secondary()
                                         .xsmall()
-                                        .label("Checkout")
+                                        .label(l.t("Checkout", "체크아웃"))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| this.checkout_ref(&oid_co, cx)),
                                         ),
@@ -1059,45 +1087,57 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                     Button::new("h-br")
                                         .secondary()
                                         .xsmall()
-                                        .label("+ Branch")
+                                        .label(l.t("+ Branch", "+ 브랜치"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.modal_primary_input
                                                 .update(cx, |s, cx| s.set_value("", window, cx));
                                             this.modal = ModalKind::CreateBranch {
                                                 from_ref: Some(oid_br.clone()),
                                             };
+                                            this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
                                             cx.notify();
                                         })),
                                 )
-                                .child(Button::new("h-tag").ghost().xsmall().label("+ Tag").on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.modal_primary_input
-                                            .update(cx, |s, cx| s.set_value("", window, cx));
-                                        this.modal_secondary_input
-                                            .update(cx, |s, cx| s.set_value("", window, cx));
-                                        this.modal = ModalKind::CreateTag {
-                                            target_oid: oid_tag.clone(),
-                                        };
-                                        cx.notify();
-                                    }),
-                                ))
+                                .child(
+                                    Button::new("h-tag")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(l.t("+ Tag", "+ 태그"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.modal_primary_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.modal_secondary_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.modal = ModalKind::CreateTag {
+                                                target_oid: oid_tag.clone(),
+                                            };
+                                            this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
+                                            cx.notify();
+                                        })),
+                                )
                                 .child(
                                     Button::new("h-cp")
                                         .ghost()
                                         .xsmall()
-                                        .label("Cherry-pick")
+                                        .label(l.t("Cherry-pick", "체리픽"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.cherry_pick_commit(&oid_cp, cx)
                                         })),
                                 )
-                                .child(Button::new("h-rev").ghost().xsmall().label("Revert").on_click(
-                                    cx.listener(move |this, _, _, cx| this.revert_commit(&oid_rev, cx)),
-                                ))
+                                .child(
+                                    Button::new("h-rev")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(l.t("Revert", "리버트"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.revert_commit(&oid_rev, cx)
+                                        })),
+                                )
                                 .child(
                                     Button::new("h-rb")
                                         .warning()
                                         .xsmall()
-                                        .label("Rebase -i")
+                                        .label(l.t("Rebase -i", "리베이스 -i"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_interactive_rebase(&oid_rb, cx)
                                         })),
@@ -1106,7 +1146,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                     Button::new("h-rs-s")
                                         .ghost()
                                         .xsmall()
-                                        .label("Reset Soft")
+                                        .label(l.t("Reset Soft", "소프트 리셋"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.reset_to_commit(&oid_rs_soft, ResetMode::Soft, cx);
                                         })),
@@ -1115,7 +1155,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                     Button::new("h-rs-h")
                                         .danger()
                                         .xsmall()
-                                        .label("Reset Hard")
+                                        .label(l.t("Reset Hard", "하드 리셋"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.reset_to_commit(&oid_rs_hard, ResetMode::Hard, cx);
                                         })),
@@ -1229,7 +1269,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                     } else if is_loading_diff {
                                         app.language.t("Loading...", "불러오는 중...").into()
                                     } else {
-                                        "No changed files".into()
+                                        l.t("No changed files", "변경된 파일 없음").into()
                                     }
                                 })),
                         )

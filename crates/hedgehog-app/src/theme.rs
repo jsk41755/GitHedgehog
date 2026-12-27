@@ -135,20 +135,39 @@ pub fn apply_tooltip_theme_colors(is_dark: bool, cx: &mut App) {
     theme.colors.border = border_color;
 }
 
-pub fn format_relative_time(ts: i64) -> String {
+pub fn format_relative_time_localized(ts: i64, lang: crate::i18n::AppLanguage) -> String {
     let now = chrono::Utc::now().timestamp();
     let diff = (now - ts).max(0);
-    if diff < 60 {
-        format!("{diff}s ago")
-    } else if diff < 3600 {
-        format!("{}m ago", diff / 60)
-    } else if diff < 86_400 {
-        format!("{}h ago", diff / 3600)
-    } else if diff < 86_400 * 30 {
-        format!("{}d ago", diff / 86_400)
-    } else if diff < 86_400 * 365 {
-        format!("{}mo ago", diff / (86_400 * 30))
-    } else {
-        format!("{}y ago", diff / (86_400 * 365))
+    match lang {
+        crate::i18n::AppLanguage::En => {
+            if diff < 60 {
+                format!("{diff}s ago")
+            } else if diff < 3600 {
+                format!("{}m ago", diff / 60)
+            } else if diff < 86_400 {
+                format!("{}h ago", diff / 3600)
+            } else if diff < 86_400 * 30 {
+                format!("{}d ago", diff / 86_400)
+            } else if diff < 86_400 * 365 {
+                format!("{}mo ago", diff / (86_400 * 30))
+            } else {
+                format!("{}y ago", diff / (86_400 * 365))
+            }
+        }
+        crate::i18n::AppLanguage::Ko => {
+            if diff < 60 {
+                "방금 전".to_string()
+            } else if diff < 3600 {
+                format!("{}분 전", diff / 60)
+            } else if diff < 86_400 {
+                format!("{}시간 전", diff / 3600)
+            } else if diff < 86_400 * 30 {
+                format!("{}일 전", diff / 86_400)
+            } else if diff < 86_400 * 365 {
+                format!("{}개월 전", diff / (86_400 * 30))
+            } else {
+                format!("{}년 전", diff / (86_400 * 365))
+            }
+        }
     }
 }

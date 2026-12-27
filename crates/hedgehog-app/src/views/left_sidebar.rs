@@ -214,7 +214,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 // === BRANCHES ===
                 .child(tree_header(
                     "sec-branches",
-                    "BRANCHES",
+                    l.t("BRANCHES", "브랜치"),
                     local_branch_count,
                     sec.branches,
                     p,
@@ -347,7 +347,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 // === TAGS ===
                 .child(tree_header(
                     "sec-tags",
-                    "TAGS",
+                    l.t("TAGS", "태그"),
                     tag_count,
                     sec.tags,
                     p,
@@ -432,7 +432,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 // === REMOTES ===
                 .child(tree_header(
                     "sec-remotes",
-                    "REMOTES",
+                    l.t("REMOTES", "원격 저장소"),
                     remote_branch_count,
                     sec.remotes,
                     p,
@@ -631,7 +631,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 // === STASHES ===
                 .child(tree_header(
                     "sec-stashes",
-                    "STASHES",
+                    l.t("STASHES", "스태시"),
                     stash_count,
                     sec.stashes,
                     p,
@@ -707,7 +707,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 // === WORKTREES ===
                 .child(tree_header(
                     "sec-wt",
-                    "WORKTREES",
+                    l.t("WORKTREES", "작업 트리"),
                     worktree_count,
                     sec.worktrees,
                     p,
@@ -722,11 +722,12 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             Button::new("st-add-wt")
                                 .ghost()
                                 .xsmall()
-                                .label("+ Add Worktree")
+                                .label(l.t("+ Add Worktree", "+ 작업 트리 추가"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.modal_primary_input
                                         .update(cx, |s, cx| s.set_value("", window, cx));
                                     this.modal = ModalKind::AddWorktree;
+                                    this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
                                     cx.notify();
                                 })),
                         ),
@@ -798,7 +799,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 // === SUBMODULES ===
                 .child(tree_header(
                     "sec-sub",
-                    "SUBMODULES",
+                    l.t("SUBMODULES", "서브모듈"),
                     submodule_count,
                     sec.submodules,
                     p,
@@ -813,7 +814,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             Button::new("st-sub-upd")
                                 .ghost()
                                 .xsmall()
-                                .label("↻ Update --init")
+                                .label(l.t("↻ Update --init", "↻ 서브모듈 업데이트"))
                                 .on_click(cx.listener(|this, _, _, cx| this.submodule_update(cx))),
                         ),
                     )
@@ -830,7 +831,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 // === PULL REQUESTS ===
                 .child(tree_header(
                     "sec-prs",
-                    "PULL REQUESTS",
+                    l.t("PULL REQUESTS", "Pull Request"),
                     pr_count,
                     sec.pull_requests,
                     p,
@@ -849,13 +850,14 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                 Button::new("st-new-pr")
                                     .ghost()
                                     .xsmall()
-                                    .label("+ Create PR")
+                                    .label(l.t("+ Create PR", "+ PR 생성"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.modal_primary_input
                                             .update(cx, |s, cx| s.set_value("", window, cx));
                                         this.modal_secondary_input
                                             .update(cx, |s, cx| s.set_value("main", window, cx));
                                         this.modal = ModalKind::CreatePullRequest;
+                                        this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
                                         cx.notify();
                                     })),
                             )
@@ -898,7 +900,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                 // === LFS & HOOKS ===
                 .child(tree_header(
                     "sec-lfs",
-                    "GIT LFS & HOOKS",
+                    l.t("GIT LFS & HOOKS", "Git LFS 및 훅"),
                     lfs_hooks_count,
                     sec.lfs_hooks,
                     p,

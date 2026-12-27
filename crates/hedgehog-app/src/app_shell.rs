@@ -451,7 +451,7 @@ impl GitHedgehogApp {
                     .child(st_toolbar_btn(
                         "st-commit",
                         "✓",
-                        "Commit",
+                        l.t("Commit", "커밋"),
                         if dirty > 0 { Some(dirty.to_string()) } else { None },
                         has_repo,
                         p.accent_green,
@@ -502,7 +502,7 @@ impl GitHedgehogApp {
                     .child(st_toolbar_btn(
                         "st-branch",
                         "⎇",
-                        "Branch",
+                        l.t("Branch", "브랜치"),
                         None,
                         has_repo,
                         p.accent_blue,
@@ -511,13 +511,14 @@ impl GitHedgehogApp {
                             this.modal_primary_input
                                 .update(cx, |s, cx| s.set_value("", window, cx));
                             this.modal = ModalKind::CreateBranch { from_ref: None };
+                            this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
                             cx.notify();
                         }),
                     ))
                     .child(st_toolbar_btn(
                         "st-merge",
                         "⑂",
-                        "Merge",
+                        l.t("Merge", "병합"),
                         None,
                         has_repo,
                         p.accent_purple,
@@ -530,7 +531,7 @@ impl GitHedgehogApp {
                     .child(st_toolbar_btn(
                         "st-tag",
                         "🏷",
-                        "Tag",
+                        l.t("Tag", "태그"),
                         None,
                         has_repo,
                         p.accent_amber,
@@ -545,13 +546,14 @@ impl GitHedgehogApp {
                             this.modal_secondary_input
                                 .update(cx, |s, cx| s.set_value("", window, cx));
                             this.modal = ModalKind::CreateTag { target_oid: head };
+                            this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
                             cx.notify();
                         }),
                     ))
                     .child(st_toolbar_btn(
                         "st-stash",
                         "▤",
-                        "Stash",
+                        l.t("Stash", "스태시"),
                         None,
                         has_repo,
                         p.accent_coral,
@@ -560,6 +562,7 @@ impl GitHedgehogApp {
                             this.modal_primary_input
                                 .update(cx, |s, cx| s.set_value("", window, cx));
                             this.modal = ModalKind::CreateStash;
+                            this.modal_primary_input.update(cx, |s, cx| s.focus(window, cx));
                             cx.notify();
                         }),
                     ))
@@ -567,7 +570,7 @@ impl GitHedgehogApp {
                     .child(st_toolbar_btn(
                         "st-undo",
                         "↶",
-                        "Undo",
+                        l.t("Undo", "실행 취소"),
                         None,
                         can_undo,
                         p.text_secondary,
@@ -577,7 +580,7 @@ impl GitHedgehogApp {
                     .child(st_toolbar_btn(
                         "st-redo",
                         "↷",
-                        "Redo",
+                        l.t("Redo", "다시 실행"),
                         None,
                         can_redo,
                         p.text_secondary,
@@ -613,7 +616,7 @@ impl GitHedgehogApp {
                     .child(st_toolbar_btn(
                         "st-terminal",
                         ">_",
-                        "Terminal",
+                        l.t("Terminal", "터미널"),
                         None,
                         has_repo,
                         p.text_primary,
@@ -625,7 +628,7 @@ impl GitHedgehogApp {
                     .child(st_toolbar_btn(
                         "st-remote",
                         "↗",
-                        "Remote",
+                        l.t("Remote", "원격 열기"),
                         None,
                         remote_url.is_some(),
                         p.accent_blue,

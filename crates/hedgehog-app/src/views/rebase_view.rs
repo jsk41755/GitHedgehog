@@ -43,7 +43,7 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                             Button::new("rb-back")
                                 .secondary()
                                 .xsmall()
-                                .label("← History")
+                                .label(l.t("← History", "← 히스토리"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(r) = this.active_repo_mut() {
                                         r.workspace_view = WorkspaceView::History;
@@ -57,7 +57,8 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text_primary)
                                 .child(format!(
-                                    "Interactive Rebase onto {}",
+                                    "{} {}",
+                                    l.t("Interactive Rebase onto", "인터랙티브 리베이스 대상:"),
                                     &onto[..7.min(onto.len())]
                                 )),
                         ),
@@ -69,28 +70,28 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                             Button::new("rb-continue").disabled(!paused)
                                 .secondary()
                                 .xsmall()
-                                .label("Continue")
+                                .label(l.t("Continue", "계속"))
                                 .on_click(cx.listener(|this, _, _, cx| this.rebase_control("continue", cx))),
                         )
                         .child(
                             Button::new("rb-skip").disabled(!paused)
                                 .ghost()
                                 .xsmall()
-                                .label("Skip")
+                                .label(l.t("Skip", "건너뛰기"))
                                 .on_click(cx.listener(|this, _, _, cx| this.rebase_control("skip", cx))),
                         )
                         .child(
                             Button::new("rb-abort").disabled(!paused)
                                 .danger()
                                 .xsmall()
-                                .label("Abort")
+                                .label(l.t("Abort", "중단"))
                                 .on_click(cx.listener(|this, _, _, cx| this.rebase_control("abort", cx))),
                         )
                         .child(
                             Button::new("rb-start").disabled(paused || missing_subject || items.is_empty())
                                 .primary()
                                 .xsmall()
-                                .label("Start Rebase")
+                                .label(l.t("Start Rebase", "리베이스 시작"))
                                 .on_click(cx.listener(|this, _, _, cx| this.execute_rebase(cx))),
                         ),
                 ),
