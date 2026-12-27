@@ -823,6 +823,21 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         ),
                 )
                 .child(div().text_xs().text_color(p.text_secondary).child(repo_user))
+                .when_some(app.active_repo(), |el,repo| {
+                    let root = repo.engine.repo_path.clone();
+                    let name = repo.summary.user_name.clone();
+                    let email = repo.summary.user_email.clone();
+                    el.child(h_flex().child(
+                        Button::new("edit-identity").secondary().small()
+                            .label(l.t("Edit repository identity", "저장소 커밋 작성자 수정"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.modal_primary_input.update(cx, |s,cx| s.set_value(name.clone(),window,cx));
+                                this.modal_secondary_input.update(cx, |s,cx| s.set_value(email.clone(),window,cx));
+                                this.modal = ModalKind::EditIdentity { root: root.clone() };
+                                cx.notify();
+                            }))
+                    ))
+                })
                 .child(
                     div()
                         .text_xs()

@@ -1291,6 +1291,48 @@ impl GitEngine {
         Ok(())
     }
 
+    /// Set the commit identity for this repository only.
+    pub fn configure_identity(&self, name: &str, email: &str) -> Result<()> {
+        let name = name.trim();
+        let email = email.trim();
+        if [name, email]
+            .iter()
+            .any(|s| s.is_empty() || s.contains(['<', '>']) || s.chars().any(char::is_control))
+            || email.chars().any(char::is_whitespace)
+            || !email.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+            })
+        {
+            return Err(HedgehogError::InvalidOperation(
+                "Enter a name and email address".into(),
+            ));
+        }
+        let previous = self.run_git(&["config", "--local", "--get", "user.name"]).ok();
+        self.run_git(&["config", "--local", "user.name", name])?;
+        if let Err(e) = self.run_git(&["config", "--local", "user.email", email]) {
+            // Git may reject a multi-valued key. Roll back only our own value.
+            let rollback = if let Some(old) = previous {
+                self.run_git(&[
+                    "config",
+                    "--local",
+                    "--fixed-value",
+                    "user.name",
+                    old.trim_end_matches(['\r', '\n']),
+                    name,
+                ])
+            } else {
+                self.run_git(&["config", "--local", "--fixed-value", "--unset", "user.name", name])
+            };
+            if rollback.is_err() {
+                return Err(HedgehogError::InvalidOperation(format!(
+                    "Could not restore user.name after email update failed: {e}"
+                )));
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn configure_signing(&self, enable: bool, format: &str, key: Option<&str>) -> Result<()> {
         self.run_git(&["config", "commit.gpgsign", if enable { "true" } else { "false" }])?;
         self.run_git(&["config", "gpg.format", format])?;

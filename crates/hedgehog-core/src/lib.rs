@@ -114,6 +114,31 @@ mod integration_tests {
     }
 
     #[test]
+    fn identity_updates_local_config_and_reverts_on_error() {
+        let engine = file_test_repo();
+        let get = |key| {
+            engine
+                .run_git(&["config", "--local", "--get", key])
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        assert!(engine.configure_identity("new", "invalid").is_err());
+        assert_eq!(get("user.name"), "Hedgehog CI");
+        engine
+            .configure_identity("홍 길동", "author@example.com")
+            .unwrap();
+        assert_eq!(get("user.name"), "홍 길동");
+        assert_eq!(get("user.email"), "author@example.com");
+        engine
+            .run_git(&["config", "--local", "--add", "user.email", "other@example.com"])
+            .unwrap();
+        assert!(engine.configure_identity("changed", "test@example.com").is_err());
+        assert_eq!(get("user.name"), "홍 길동");
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
     fn remote_preserves_local_paths_and_checks_changes_before_removal() {
         let engine = file_test_repo();
         for (name, url) in [

@@ -76,6 +76,9 @@ pub enum ModalKind {
     None,
     LoginGate,
     CloneRepo,
+    EditIdentity {
+        root: PathBuf,
+    },
     AddRemote {
         root: PathBuf,
     },

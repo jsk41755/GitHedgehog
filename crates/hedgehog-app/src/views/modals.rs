@@ -213,6 +213,26 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             move |this, primary, _, cx| this.create_branch(&primary, from_ref.as_deref(), cx),
         )
         .into_any_element(),
+        ModalKind::EditIdentity { root } => render_two_input_modal(
+            app.language
+                .t("Commit identity for this repository", "현재 저장소의 커밋 작성자"),
+            app.language.t("Name", "이름"),
+            app.language
+                .t("Email recorded in new commits", "새 커밋에 기록할 이메일"),
+            app.language.t("Save locally", "이 저장소에 저장"),
+            app,
+            cx,
+            move |this, name, email, cx| {
+                this.update_repo_config(
+                    &root,
+                    this.language
+                        .t("Commit identity updated", "커밋 작성자를 변경했습니다"),
+                    move |engine| engine.configure_identity(&name, &email),
+                    cx,
+                )
+            },
+        )
+        .into_any_element(),
         ModalKind::AddRemote { root } => render_two_input_modal(
             app.language.t("Add Remote", "원격 저장소 추가"),
             app.language.t("Remote name", "원격 저장소 이름"),
