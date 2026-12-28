@@ -331,6 +331,7 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
         .children(items.into_iter().enumerate().map(|(i, item)| {
             let web_url = item.web_url.clone();
             let head_br = item.head_branch.clone();
+            let pr_number = item.number.clone();
             let suggested = item.suggested_branch_name();
             let repo_full_co = item.repo_full_name.clone();
             let repo_full_br = item.repo_full_name.clone();
@@ -403,13 +404,20 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                         .gap_1p5()
                         .when(is_pr && head_br.is_some(), |row| {
                             let br = head_br.clone().unwrap();
+                            let pr_num = pr_number.clone();
                             row.child(
                                 Button::new(("lp-co", i))
                                     .secondary()
                                     .xsmall()
-                                    .label(l.t("Checkout Branch", "브랜치 체크아웃"))
+                                    .label(l.t("Checkout PR", "PR 체크아웃"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.launchpad_checkout_pr_branch(&repo_full_co, &br, window, cx);
+                                        this.launchpad_checkout_pr_branch(
+                                            &repo_full_co,
+                                            &pr_num,
+                                            &br,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                         })
@@ -563,9 +571,17 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                     )
                 })
                 .children(patches.into_iter().map(|(i, cp)| {
-                    // Compute O(1) card metadata without decoding Base64 or scanning diff lines per frame.
-                    let summary = hedgehog_core::git_exec::summarize_cloud_patch(&cp.patch_content);
-                    let size_label = format_patch_byte_size(summary.approx_bytes);
+                    // Compute O(1) card metadata without decoding Base64 or downloading bodies eagerly.
+                    let has_body = !cp.patch_content.is_empty();
+                    let summary = if has_body {
+                        Some(hedgehog_core::git_exec::summarize_cloud_patch(&cp.patch_content))
+                    } else {
+                        None
+                    };
+                    let meta_detail = match summary {
+                        Some(s) => format!(" · {}", format_patch_byte_size(s.approx_bytes)),
+                        None => String::new(),
+                    };
                     let patch_id = cp.id.clone();
                     let patch_id_toggle = cp.id.clone();
                     let share_code = cp.share_code.clone();
@@ -579,7 +595,7 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                     } else {
                         None
                     };
-                    let encoding_note = if summary.was_raw_encoded {
+                    let encoding_note = if summary.is_some_and(|s| s.was_raw_encoded) {
                         format!(" · {}", l.t("Lossless raw encoding", "원본 인코딩 무손실 보관"))
                     } else {
                         String::new()
@@ -704,10 +720,9 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                 ),
                         )
                         .child(div().text_xs().text_color(p.text_muted).child(format!(
-                            "{} ({}) · {} · {}{encoding_note}",
+                            "{} ({}){meta_detail} · {}{encoding_note}",
                             cp.repo_name,
                             cp.base_branch,
-                            size_label,
                             format_relative_time_localized(cp.created_at, l)
                         )))
                         .when(is_expanded, |card| {

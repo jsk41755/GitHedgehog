@@ -23,6 +23,7 @@ struct ActiveOAuthServer {
 
 static ACTIVE_OAUTH_SERVER: OnceLock<AsyncMutex<Option<ActiveOAuthServer>>> = OnceLock::new();
 static SESSION_REFRESH_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static SESSION_PERSIST_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 static OAUTH_FLOW_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn active_oauth_slot() -> &'static AsyncMutex<Option<ActiveOAuthServer>> {
@@ -31,6 +32,10 @@ fn active_oauth_slot() -> &'static AsyncMutex<Option<ActiveOAuthServer>> {
 
 fn session_refresh_lock() -> &'static AsyncMutex<()> {
     SESSION_REFRESH_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn session_persist_lock() -> &'static AsyncMutex<()> {
+    SESSION_PERSIST_LOCK.get_or_init(|| AsyncMutex::new(()))
 }
 
 async fn stop_active_oauth_server() {
@@ -140,6 +145,8 @@ pub struct CloudPatchRecord {
     pub base_branch: String,
     pub author_id: String,
     pub author_email: String,
+    /// Omitted during list queries (fetched lazily on preview/apply to avoid bulk downloads at login).
+    #[serde(default)]
     pub patch_content: String,
     pub created_at: i64,
 }
@@ -257,23 +264,52 @@ impl CloudClient {
             .await
     }
 
+    /// Synchronously invalidates any in-flight OAuth sign-in flow and returns the new generation.
+    /// Call on the UI thread immediately when cancelling sign-in, signing out, or switching modes.
+    pub fn bump_oauth_generation() -> u64 {
+        OAUTH_FLOW_GEN.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Cancels any active OAuth callback or post-login `/focus` loopback server so port 54329 is freed immediately.
     pub async fn cancel_active_oauth() {
-        OAUTH_FLOW_GEN.fetch_add(1, Ordering::AcqRel);
+        Self::bump_oauth_generation();
         stop_active_oauth_server().await;
     }
 
-    /// Signs in via GitHub OAuth 2.0 PKCE using callback page styling synced with the desktop app's
-    /// active theme, language, and mascot icon, while keeping a short-lived `/focus` endpoint alive.
-    pub async fn sign_in_github_only_with_options(
+    /// Stops any active OAuth server and serializes Keyring cleanup/restoration under
+    /// `SESSION_PERSIST_LOCK` so a cancelled sign-in can never overwrite OS Keyring and survive restart.
+    pub async fn cancel_oauth_and_sync_keyring(
+        &self,
+        expected_gen: u64,
+        restore_session: Option<AuthSession>,
+    ) {
+        stop_active_oauth_server().await;
+        let _guard = session_persist_lock().lock().await;
+        if OAUTH_FLOW_GEN.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        match restore_session {
+            Some(session) => {
+                let _ = self.persist_session(&session);
+            }
+            None => {
+                self.sign_out();
+            }
+        }
+    }
+
+    /// Signs in via GitHub OAuth 2.0 PKCE without persisting to OS Keyring yet.
+    /// Call [`Self::commit_oauth_session_if_current`] once post-login initialization succeeds so
+    /// cancelling during post-login sync never leaves a stale session in OS Keyring.
+    pub async fn sign_in_github_only_checked(
         &self,
         ui: OAuthCallbackUiOptions,
-    ) -> anyhow::Result<AuthSession> {
+    ) -> anyhow::Result<(AuthSession, u64)> {
         if !self.config.is_backend_configured() {
             return Err(anyhow!("Authentication service is not configured."));
         }
 
-        let flow_gen = OAUTH_FLOW_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let flow_gen = Self::bump_oauth_generation();
         // Release any previous OAuth callback or post-login `/focus` listener on port 54329 first.
         stop_active_oauth_server().await;
 
@@ -363,16 +399,47 @@ impl CloudClient {
             .await
             .map_err(|_| anyhow!("GitHub sign-in cancelled"))??;
 
-        // Never persist a cancelled or superseded sign-in attempt to OS Keyring.
         if OAUTH_FLOW_GEN.load(Ordering::Acquire) != flow_gen {
             return Err(anyhow!("GitHub sign-in cancelled"));
         }
 
-        if let Err(err) = self.persist_session(&session) {
-            tracing::warn!("Failed to persist session to OS Keyring (continuing in memory): {err}");
+        Ok((session, flow_gen))
+    }
+
+    /// Atomically verifies `flow_gen` is still active under `SESSION_PERSIST_LOCK` before
+    /// persisting `session` to OS Keyring and syncing the profile.
+    pub async fn commit_oauth_session_if_current(
+        &self,
+        session: &AuthSession,
+        flow_gen: u64,
+    ) -> anyhow::Result<bool> {
+        {
+            let _guard = session_persist_lock().lock().await;
+            if OAUTH_FLOW_GEN.load(Ordering::Acquire) != flow_gen {
+                return Ok(false);
+            }
+            if let Err(err) = self.persist_session(session) {
+                tracing::warn!("Failed to persist session to OS Keyring (continuing in memory): {err}");
+            }
         }
-        if let Err(err) = self.upsert_profile(&session).await {
+        if OAUTH_FLOW_GEN.load(Ordering::Acquire) != flow_gen {
+            return Ok(false);
+        }
+        if let Err(err) = self.upsert_profile(session).await {
             tracing::warn!("Failed to sync user profile: {err}");
+        }
+        Ok(OAUTH_FLOW_GEN.load(Ordering::Acquire) == flow_gen)
+    }
+
+    /// Signs in via GitHub OAuth 2.0 PKCE using callback page styling synced with the desktop app's
+    /// active theme, language, and mascot icon, while keeping a short-lived `/focus` endpoint alive.
+    pub async fn sign_in_github_only_with_options(
+        &self,
+        ui: OAuthCallbackUiOptions,
+    ) -> anyhow::Result<AuthSession> {
+        let (session, flow_gen) = self.sign_in_github_only_checked(ui).await?;
+        if !self.commit_oauth_session_if_current(&session, flow_gen).await? {
+            return Err(anyhow!("GitHub sign-in cancelled"));
         }
         Ok(session)
     }
@@ -668,12 +735,20 @@ impl CloudClient {
         Ok(())
     }
 
+    /// Lists up to 50 Cloud Patches with metadata only (omitting `patch_content` so login never
+    /// downloads tens or hundreds of megabytes of patch bodies eagerly).
     pub async fn list_cloud_patches(&self, session: &AuthSession) -> anyhow::Result<Vec<CloudPatchRecord>> {
         if self.is_local(session)? {
             let dir = AppBackendConfig::data_dir();
-            return tokio::task::spawn_blocking(move || Ok(OfflineDb::load(&dir)?.cloud_patches))
-                .await
-                .map_err(|e| anyhow!("Offline patches load failed: {e}"))?;
+            return tokio::task::spawn_blocking(move || {
+                let mut patches = OfflineDb::load(&dir)?.cloud_patches;
+                for p in &mut patches {
+                    p.patch_content.clear();
+                }
+                Ok(patches)
+            })
+            .await
+            .map_err(|e| anyhow!("Offline patches load failed: {e}"))?;
         }
         let token = self.resolve_access_token(session).await?;
         let mut url = Url::parse(&format!(
@@ -681,6 +756,10 @@ impl CloudClient {
             self.config.supabase_url
         ))?;
         url.query_pairs_mut()
+            .append_pair(
+                "select",
+                "id,share_code,title,description,repo_name,base_branch,author_id,author_email,created_at",
+            )
             .append_pair("author_id", &format!("eq.{}", session.user_id))
             .append_pair("order", "created_at.desc")
             .append_pair("limit", "50");
@@ -696,6 +775,57 @@ impl CloudClient {
             .await?;
         patches.retain(|patch| patch.author_id == session.user_id);
         Ok(patches)
+    }
+
+    /// Lazily fetches the `patch_content` of a single Cloud Patch when previewed or applied.
+    pub async fn get_cloud_patch_content(
+        &self,
+        session: &AuthSession,
+        patch_id: &str,
+    ) -> anyhow::Result<String> {
+        if self.is_local(session)? {
+            let dir = AppBackendConfig::data_dir();
+            let id = patch_id.to_string();
+            return tokio::task::spawn_blocking(move || {
+                let db = OfflineDb::load(&dir)?;
+                db.cloud_patches
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.patch_content)
+                    .ok_or_else(|| anyhow!("Patch not found locally"))
+            })
+            .await
+            .map_err(|e| anyhow!("Offline patch fetch failed: {e}"))?;
+        }
+        #[derive(Deserialize)]
+        struct PatchBodyRow {
+            #[serde(default)]
+            patch_content: String,
+        }
+        let token = self.resolve_access_token(session).await?;
+        let mut url = Url::parse(&format!(
+            "{}/rest/v1/private_cloud_patches",
+            self.config.supabase_url
+        ))?;
+        url.query_pairs_mut()
+            .append_pair("select", "patch_content")
+            .append_pair("id", &format!("eq.{patch_id}"))
+            .append_pair("author_id", &format!("eq.{}", session.user_id))
+            .append_pair("limit", "1");
+        let rows: Vec<PatchBodyRow> = self
+            .http
+            .get(url)
+            .header("apikey", &self.config.supabase_anon_key)
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        rows.into_iter()
+            .next()
+            .map(|r| r.patch_content)
+            .ok_or_else(|| anyhow!("Cloud patch not found"))
     }
 
     pub async fn create_cloud_patch(
@@ -1537,8 +1667,37 @@ mod tests {
             ..AuthSession::offline_local()
         };
         let responder = tokio::spawn(async move {
-            let body = serde_json::to_string(&[patch("alice"), patch("bob")]).unwrap();
-            for (status, body, method) in [("200 OK", body.as_str(), "GET"), ("404 Not Found", "", "POST")] {
+            let meta_body = serde_json::json!([
+                {
+                    "id": "p-alice",
+                    "share_code": "HGH-1",
+                    "title": "t",
+                    "description": "",
+                    "repo_name": "repo",
+                    "base_branch": "main",
+                    "author_id": "alice",
+                    "author_email": "",
+                    "created_at": 1
+                },
+                {
+                    "id": "p-bob",
+                    "share_code": "HGH-2",
+                    "title": "t",
+                    "description": "",
+                    "repo_name": "repo",
+                    "base_branch": "main",
+                    "author_id": "bob",
+                    "author_email": "",
+                    "created_at": 1
+                }
+            ])
+            .to_string();
+            let content_body = serde_json::json!([{"patch_content": "diff --git a/x b/x\n"}]).to_string();
+            for (status, body, method, expect_patch_content_col) in [
+                ("200 OK", meta_body.as_str(), "GET", false),
+                ("200 OK", content_body.as_str(), "GET", true),
+                ("404 Not Found", "", "POST", false),
+            ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 use tokio::io::{AsyncBufReadExt, BufReader};
                 let mut reader = BufReader::new(&mut socket);
@@ -1547,6 +1706,11 @@ mod tests {
                 assert!(request.starts_with(&format!("{method} /rest/v1/private_cloud_patches")));
                 if method == "GET" {
                     assert!(request.contains("author_id=eq.alice"));
+                    assert_eq!(
+                        request.contains("patch_content"),
+                        expect_patch_content_col,
+                        "unexpected select clause in {request}"
+                    );
                 }
                 let mut content_len = 0;
                 loop {
@@ -1572,12 +1736,32 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].author_id, "alice");
         assert!(
+            records[0].patch_content.is_empty(),
+            "list_cloud_patches must not download patch bodies eagerly"
+        );
+        let body = client
+            .get_cloud_patch_content(&session, &records[0].id)
+            .await
+            .unwrap();
+        assert_eq!(body, "diff --git a/x b/x\n");
+        assert!(
             client
                 .create_cloud_patch(&session, &patch("alice"))
                 .await
                 .is_err()
         );
         responder.await.unwrap();
+
+        // Cancelled OAuth flow generation must refuse to persist to OS Keyring.
+        let stale_gen = CloudClient::bump_oauth_generation();
+        let _newer_gen = CloudClient::bump_oauth_generation();
+        assert!(
+            !client
+                .commit_oauth_session_if_current(&session, stale_gen)
+                .await
+                .unwrap(),
+            "cancelled OAuth flow must never commit session to keyring"
+        );
         client.config.supabase_url.clear();
         assert!(client.list_workspaces(&session).await.is_err());
         assert!(client.list_cloud_patches(&session).await.is_err());

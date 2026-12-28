@@ -192,7 +192,22 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             let p = app.palette;
             let valid_tag = tag_full_ref
                 .as_ref()
-                .filter(|selected| tags.iter().any(|(full, _, _)| full == *selected));
+                .filter(|selected| tags.iter().any(|(full, _, _)| full == *selected))
+                .cloned();
+            let tag_query = app.modal_primary_input.read(cx).value().trim().to_lowercase();
+            let filtered_indices: Arc<[usize]> = tags
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, name, oid))| {
+                    tag_query.is_empty()
+                        || name.to_lowercase().contains(&tag_query)
+                        || oid.to_lowercase().starts_with(&tag_query)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let filtered_count = filtered_indices.len();
+            let tag_scroll = app.push_tag_scroll_handle.clone();
+            let view = cx.entity().clone();
             v_flex()
                 .w(px(470.))
                 .p_5()
@@ -211,7 +226,21 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                             repo.summary.name
                         )),
                 )
-                .child(div().text_sm().child(l.t("Choose a tag", "태그 선택")))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(div().text_sm().child(l.t("Choose a tag", "태그 선택")))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(format!("{filtered_count} / {}", tags.len())),
+                        ),
+                )
+                .when(!tags.is_empty(), |col| {
+                    col.child(Input::new(&app.modal_primary_input).small())
+                })
                 .child(if tags.is_empty() {
                     div()
                         .text_xs()
@@ -221,42 +250,118 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                             "이 저장소에 로컬 태그가 아직 없습니다.",
                         ))
                         .into_any_element()
-                } else {
+                } else if filtered_count == 0 {
                     div()
-                        .id("push-tag-list")
-                        .max_h(px(150.))
-                        .overflow_y_scroll()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(l.t("No matching tags.", "일치하는 태그가 없습니다."))
+                        .into_any_element()
+                } else {
+                    let list_h = (filtered_count.min(6) as f32 * 30.0).max(32.0);
+                    div()
+                        .w_full()
+                        .h(px(list_h))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .bg(p.bg_base)
+                        .p_1()
                         .child(
-                            v_flex()
-                                .gap_1()
-                                .children(tags.iter().enumerate().map(|(i, (full, name, oid))| {
-                                    let full_c = full.clone();
-                                    let name_c = name.clone();
-                                    let oid_c = oid.clone();
-                                    let short_oid = &oid[..oid.len().min(7)];
-                                    let btn = Button::new(("push-tag-item", i))
-                                        .small()
-                                        .label(format!("{name}  ({short_oid})"));
-                                    let btn = if valid_tag == Some(full) {
-                                        btn.primary()
-                                    } else {
-                                        btn.secondary()
-                                    };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        if let ModalKind::PushTag {
-                                            tag_full_ref,
-                                            tag_name,
-                                            tag_oid,
-                                            ..
-                                        } = &mut this.modal
-                                        {
-                                            *tag_full_ref = Some(full_c.clone());
-                                            *tag_name = Some(name_c.clone());
-                                            *tag_oid = Some(oid_c.clone());
-                                        }
-                                        cx.notify();
-                                    }))
-                                })),
+                            uniform_list("push-tag-list", filtered_count, move |range, _, cx| {
+                                let app_ref = view.read(cx);
+                                let ModalKind::PushTag {
+                                    tags: ref modal_tags,
+                                    tag_full_ref: ref cur_full,
+                                    ..
+                                } = app_ref.modal
+                                else {
+                                    return Vec::new();
+                                };
+                                let p = app_ref.palette;
+                                range
+                                    .filter_map(|row_i| {
+                                        let orig_idx = *filtered_indices.get(row_i)?;
+                                        let (full, name, oid) = modal_tags.get(orig_idx)?;
+                                        let full_c = full.clone();
+                                        let name_c = name.clone();
+                                        let oid_c = oid.clone();
+                                        let short_oid = &oid[..oid.len().min(7)];
+                                        let is_selected = cur_full.as_deref() == Some(full.as_str());
+                                        let v = view.clone();
+                                        Some(
+                                            h_flex()
+                                                .id(("push-tag-item", orig_idx))
+                                                .w_full()
+                                                .h(px(28.))
+                                                .px_2p5()
+                                                .rounded_sm()
+                                                .items_center()
+                                                .justify_between()
+                                                .cursor_pointer()
+                                                .bg(if is_selected {
+                                                    p.accent_blue
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .hover(|s| {
+                                                    s.bg(if is_selected {
+                                                        p.accent_blue
+                                                    } else {
+                                                        p.bg_hover
+                                                    })
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    v.update(cx, |this, cx| {
+                                                        if let ModalKind::PushTag {
+                                                            tag_full_ref,
+                                                            tag_name,
+                                                            tag_oid,
+                                                            ..
+                                                        } = &mut this.modal
+                                                        {
+                                                            *tag_full_ref = Some(full_c.clone());
+                                                            *tag_name = Some(name_c.clone());
+                                                            *tag_oid = Some(oid_c.clone());
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(if is_selected {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_selected {
+                                                            rgb(0xFFFFFF).into()
+                                                        } else {
+                                                            p.text_primary
+                                                        })
+                                                        .child(name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .pl_2()
+                                                        .text_xs()
+                                                        .text_color(if is_selected {
+                                                            rgba(0xFFFFFFCC).into()
+                                                        } else {
+                                                            p.text_muted
+                                                        })
+                                                        .child(short_oid.to_string()),
+                                                ),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .track_scroll(&tag_scroll)
+                            .size_full(),
                         )
                         .into_any_element()
                 })
@@ -1005,7 +1110,7 @@ fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> 
 fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
-    let branches: Vec<String> = app
+    let branches: Vec<(String, String)> = app
         .active_repo()
         .map(|r| {
             r.refs
@@ -1013,7 +1118,7 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                 .filter(|rf| {
                     matches!(rf.kind, RefKind::LocalBranch | RefKind::RemoteBranch) && !rf.is_current
                 })
-                .map(|rf| rf.name.clone())
+                .map(|rf| (rf.canonical_name().to_string(), rf.full_name.clone()))
                 .collect()
         })
         .unwrap_or_default();
@@ -1065,31 +1170,33 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                     v_flex()
                         .w_full()
                         .gap_1()
-                        .children(branches.into_iter().take(150).enumerate().map(|(i, br)| {
-                            let br_click = br.clone();
-                            h_flex()
-                                .id(("mp-br", i))
-                                .w_full()
-                                .flex_shrink_0()
-                                .h(px(30.))
-                                .px_3()
-                                .rounded_md()
-                                .bg(p.bg_surface)
-                                .hover(|s| s.bg(p.bg_selected))
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.merge_branch(&br_click, cx);
-                                }))
-                                .child(div().text_xs().text_color(p.text_primary).child(br))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.accent_blue)
-                                        .child(l.t("Merge →", "병합 →")),
-                                )
-                        }))
+                        .children(branches.into_iter().take(150).enumerate().map(
+                            |(i, (display, full_ref))| {
+                                let ref_click = full_ref;
+                                h_flex()
+                                    .id(("mp-br", i))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .h(px(30.))
+                                    .px_3()
+                                    .rounded_md()
+                                    .bg(p.bg_surface)
+                                    .hover(|s| s.bg(p.bg_selected))
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.merge_branch(&ref_click, cx);
+                                    }))
+                                    .child(div().text_xs().text_color(p.text_primary).child(display))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.accent_blue)
+                                            .child(l.t("Merge →", "병합 →")),
+                                    )
+                            },
+                        ))
                         .when(total_branches > 150, |col| {
                             col.child(
                                 div()

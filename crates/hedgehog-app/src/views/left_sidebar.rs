@@ -252,11 +252,11 @@ fn render_sidebar_row(
             };
             let is_cur = b.is_current;
             let is_focused = selected_oid == Some(b.oid.as_str());
-            let name = b.name.clone();
+            let name = b.canonical_name().to_string();
             let name_focus = name.clone();
             let oid_focus = b.oid.clone();
             let name_co = name.clone();
-            let name_merge = name.clone();
+            let name_merge = b.full_name.clone();
             let name_ren = name.clone();
             let root_ren = repo.engine.repo_path.clone();
             let name_del = name.clone();
@@ -946,6 +946,7 @@ fn render_sidebar_row(
             let Some(pr) = repo.repo_prs.get(pr_idx) else {
                 return div().h(px(SIDEBAR_ROW_H)).into_any_element();
             };
+            let pr_number = pr.number.clone();
             let branch = pr.head_branch.clone();
             let url = pr.web_url.clone();
             let v = view.clone();
@@ -960,7 +961,11 @@ fn render_sidebar_row(
                 .hover(|s| s.bg(p.bg_hover))
                 .cursor_pointer()
                 .on_click(move |_, _, cx| {
-                    if let Some(ref br) = branch {
+                    if !pr_number.is_empty() {
+                        v.update(cx, |this, cx| {
+                            this.checkout_pull_request_for_repo(&pr_number, branch.as_deref(), cx)
+                        });
+                    } else if let Some(ref br) = branch {
                         v.update(cx, |this, cx| this.checkout_ref(br, cx));
                     } else {
                         let _ = open::that(&url);

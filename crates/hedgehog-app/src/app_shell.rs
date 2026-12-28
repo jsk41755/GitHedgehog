@@ -237,8 +237,8 @@ impl GitHedgehogApp {
                                         .border_x_1()
                                         .border_color(if is_new_active { p.accent_blue } else { p.border })
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_new_tab(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_tab(window, cx);
                                         }))
                                         .child(
                                             div()
@@ -252,10 +252,9 @@ impl GitHedgehogApp {
                                                 .ghost()
                                                 .xsmall()
                                                 .label("×")
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     cx.stop_propagation();
-                                                    this.show_new_tab = false;
-                                                    cx.notify();
+                                                    this.close_new_tab(window, cx);
                                                 })),
                                         ),
                                 )
@@ -273,8 +272,8 @@ impl GitHedgehogApp {
                                         "New Tab — Drag & drop, open, clone, or create a repository",
                                         "새 탭 — 프로젝트 드래그 앤 드롭, 열기, 클론 또는 생성",
                                     ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_new_tab(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_tab(window, cx);
                                     })),
                             ),
                         )
