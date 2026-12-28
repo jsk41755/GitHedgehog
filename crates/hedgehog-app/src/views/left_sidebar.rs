@@ -399,9 +399,11 @@ fn render_sidebar_row(
             let tname = t.name.clone();
             let tname_focus = t.name.clone();
             let toid = t.oid.clone();
+            let tpush = t.name.clone();
             let tdel = t.name.clone();
             let is_focused = selected_oid == Some(t.oid.as_str());
             let v_row = view.clone();
+            let v_push = view.clone();
             let v_del = view.clone();
             h_flex()
                 .id(("st-tag", row_idx))
@@ -457,15 +459,34 @@ fn render_sidebar_row(
                         ),
                 )
                 .child(
-                    Button::new(("tag-d", row_idx))
-                        .ghost()
-                        .xsmall()
-                        .label("×")
-                        .tooltip(l.t("Delete tag", "태그 삭제"))
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            v_del.update(cx, |this, cx| this.confirm_delete_tag(&tdel, cx));
-                        }),
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_0p5()
+                        .child(
+                            Button::new(("tag-p", row_idx))
+                                .ghost()
+                                .xsmall()
+                                .label("↑")
+                                .tooltip(l.t("Push tag to remote", "원격에 태그 푸시"))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    v_push.update(cx, |this, cx| {
+                                        this.open_push_tag(Some(tpush.clone()), window, cx)
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(("tag-d", row_idx))
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .tooltip(l.t("Delete tag", "태그 삭제"))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    v_del.update(cx, |this, cx| this.confirm_delete_tag(&tdel, cx));
+                                }),
+                        ),
                 )
                 .into_any_element()
         }

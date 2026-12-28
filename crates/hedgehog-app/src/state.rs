@@ -139,6 +139,11 @@ pub enum ModalKind {
         track: bool,
         force_with_lease: bool,
     },
+    PushTag {
+        root: PathBuf,
+        tag: Option<String>,
+        remote: Option<String>,
+    },
     CreateBranch {
         from_ref: Option<String>,
     },
@@ -1976,7 +1981,7 @@ impl GitHedgehogApp {
     pub fn filtered_command_palette_entries(&self, cx: &App) -> Vec<(&'static str, &'static str, bool)> {
         let l = self.language;
         let query = self.command_palette_input.read(cx).value().trim().to_lowercase();
-        let commands: [(&'static str, &'static str, bool); 21] = [
+        let commands: [(&'static str, &'static str, bool); 22] = [
             (
                 "fetch",
                 l.t("Git: Fetch All Remotes", "Git: 모든 원격 Fetch"),
@@ -1991,6 +1996,11 @@ impl GitHedgehogApp {
             (
                 "push",
                 l.t("Git: Push Current Branch", "Git: 현재 브랜치 Push"),
+                true,
+            ),
+            (
+                "push-tag",
+                l.t("Git: Push Tag to Remote", "Git: 원격 저장소에 태그 Push"),
                 true,
             ),
             (
@@ -2113,6 +2123,7 @@ impl GitHedgehogApp {
                 | "pull"
                 | "pull-rebase"
                 | "push"
+                | "push-tag"
                 | "branch"
                 | "rename-branch"
                 | "merge"
@@ -2139,6 +2150,7 @@ impl GitHedgehogApp {
             "pull" => self.pull_current(PullMode::Merge, cx),
             "pull-rebase" => self.pull_current(PullMode::Rebase, cx),
             "push" => self.open_push(window, cx),
+            "push-tag" => self.open_push_tag(None, window, cx),
             "branch" => {
                 self.open_input_modal(ModalKind::CreateBranch { from_ref: None }, "", "", window, cx);
                 return;
@@ -2275,6 +2287,7 @@ impl GitHedgehogApp {
                 }
             }
             ModalKind::Push { .. } => self.push_current(cx),
+            ModalKind::PushTag { .. } => self.push_tag_confirm(cx),
             ModalKind::CreateBranch { from_ref } => {
                 self.create_branch(&v1, from_ref.as_deref(), cx);
             }
@@ -5105,6 +5118,101 @@ impl GitHedgehogApp {
             force_with_lease: false,
         };
         self.open_input_modal(modal, &target, "", window, cx);
+    }
+
+    pub fn open_push_tag(&mut self, tag: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo() else { return };
+        if repo.remotes.is_empty() {
+            self.open_add_remote(window, cx);
+            return;
+        }
+        let remote = repo
+            .refs
+            .iter()
+            .find(|r| r.is_current)
+            .and_then(|head| head.push_remote.clone())
+            .filter(|name| repo.remotes.iter().any(|r| r.name == *name))
+            .or_else(|| {
+                repo.remotes
+                    .iter()
+                    .find(|r| r.name == "origin")
+                    .map(|r| r.name.clone())
+            })
+            .or_else(|| (repo.remotes.len() == 1).then(|| repo.remotes[0].name.clone()));
+        let selected_tag = tag.or_else(|| {
+            let mut tags = repo.refs.iter().filter(|r| r.kind == hedgehog_core::RefKind::Tag);
+            let first = tags.next()?;
+            tags.next().is_none().then(|| first.name.clone())
+        });
+        self.modal = ModalKind::PushTag {
+            root: repo.engine.repo_path.clone(),
+            tag: selected_tag,
+            remote,
+        };
+        cx.notify();
+    }
+
+    pub fn push_tag_confirm(&mut self, cx: &mut Context<Self>) {
+        let ModalKind::PushTag {
+            root,
+            tag: Some(tag),
+            remote: Some(remote),
+        } = self.modal.clone()
+        else {
+            return;
+        };
+        let Some(repo) = self.active_repo().filter(|r| r.engine.repo_path == root) else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        self.modal = ModalKind::None;
+        self.begin_busy(
+            match self.language {
+                crate::i18n::AppLanguage::En => format!("Pushing tag {tag} to {remote}..."),
+                crate::i18n::AppLanguage::Ko => format!("태그 {tag}을(를) {remote}(으)로 Push 중..."),
+            },
+            cx,
+        );
+        let tag_run = tag.clone();
+        let remote_run = remote.clone();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.push_tag(&remote_run, &tag_run))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                app.refresh_repo_by_path(&root, cx);
+                match res {
+                    Ok(Ok(_)) => app.notify_toast(
+                        ToastKind::Success,
+                        match app.language {
+                            crate::i18n::AppLanguage::En => {
+                                format!("Pushed tag {tag} to {remote}")
+                            }
+                            crate::i18n::AppLanguage::Ko => {
+                                format!("태그 {tag}을(를) {remote}(으)로 푸시했습니다")
+                            }
+                        },
+                        cx,
+                    ),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Tag push failed", "태그 푸시 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!(
+                            "{}: {e}",
+                            app.language.t("Tag push task error", "태그 푸시 작업 오류")
+                        ),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn push_current(&mut self, cx: &mut Context<Self>) {

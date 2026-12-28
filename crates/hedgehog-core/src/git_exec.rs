@@ -1471,7 +1471,7 @@ impl GitEngine {
         let destination = format!("refs/heads/{target}");
         self.run_git(&["check-ref-format", &destination])?;
         let spec = format!("refs/heads/{source}:{destination}");
-        let mut args = vec!["push"];
+        let mut args = vec!["push", "--no-follow-tags"];
         if force_with_lease {
             args.push("--force-with-lease");
         }
@@ -1507,7 +1507,7 @@ impl GitEngine {
                 ));
             }
         }
-        let mut args = vec!["push"];
+        let mut args = vec!["push", "--no-follow-tags"];
         if force_with_lease {
             args.push("--force-with-lease");
         }
@@ -1521,6 +1521,28 @@ impl GitEngine {
         }
         let use_github_auth = self.remote_uses_github_https(remote, true);
         self.run_git_network_for(&args, use_github_auth)
+    }
+
+    /// Explicitly push a single local tag to a chosen remote. Normal branch pushes always pass
+    /// `--no-follow-tags`, so publishing a release tag requires an intentional tag push.
+    pub fn push_tag(&self, remote: &str, tag_name: &str) -> Result<String> {
+        validate_non_flag(remote, "remote name")?;
+        validate_non_flag(tag_name, "tag name")?;
+        if !self.run_git(&["remote"])?.lines().any(|name| name == remote) {
+            return Err(HedgehogError::InvalidOperation(
+                "Remote not found. Refresh and try again.".into(),
+            ));
+        }
+        let full_ref = format!("refs/tags/{tag_name}");
+        self.run_git(&["check-ref-format", &full_ref])?;
+        self.run_git(&["rev-parse", "--verify", "--quiet", &full_ref])
+            .map_err(|_| HedgehogError::InvalidOperation(format!("Tag '{tag_name}' not found.")))?;
+        let spec = format!("{full_ref}:{full_ref}");
+        let use_github_auth = self.remote_uses_github_https(remote, true);
+        self.run_git_network_for(
+            &["push", "--no-follow-tags", "--", remote, &spec],
+            use_github_auth,
+        )
     }
 
     // --- Stashes ---

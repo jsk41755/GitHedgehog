@@ -199,6 +199,91 @@ mod integration_tests {
     }
 
     #[test]
+    fn normal_push_does_not_follow_tags_and_push_tag_is_explicit() {
+        let engine = file_test_repo();
+        engine
+            .run_git(&["commit", "--allow-empty", "-m", "initial"])
+            .unwrap();
+        let origin_path = engine.repo_path.join("origin.git");
+        engine.run_git(&["init", "--bare", "origin.git"]).unwrap();
+        engine
+            .add_remote("origin", origin_path.to_str().unwrap())
+            .unwrap();
+        // Simulate a user whose Git config enables push.followTags globally/locally.
+        engine.run_git(&["config", "push.followTags", "true"]).unwrap();
+        engine
+            .create_tag("v0.1.0", "HEAD", Some("Release v0.1.0"))
+            .unwrap();
+
+        // Normal branch push must NOT transmit annotated tags even with push.followTags=true.
+        engine.push_branch("origin", "main", "main", true).unwrap();
+        assert!(
+            engine
+                .run_git(&["--git-dir=origin.git", "rev-parse", "--verify", "refs/heads/main"])
+                .is_ok()
+        );
+        assert!(
+            engine
+                .run_git(&[
+                    "--git-dir=origin.git",
+                    "rev-parse",
+                    "--verify",
+                    "refs/tags/v0.1.0"
+                ])
+                .is_err(),
+            "push_branch must pass --no-follow-tags and not push annotated tags"
+        );
+
+        // Plain `push()` must also refuse to follow tags.
+        engine
+            .run_git(&["commit", "--allow-empty", "-m", "second"])
+            .unwrap();
+        engine
+            .create_tag("v0.1.1", "HEAD", Some("Release v0.1.1"))
+            .unwrap();
+        engine.push(false, false, "origin", Some("main")).unwrap();
+        assert!(
+            engine
+                .run_git(&[
+                    "--git-dir=origin.git",
+                    "rev-parse",
+                    "--verify",
+                    "refs/tags/v0.1.1"
+                ])
+                .is_err(),
+            "push() must pass --no-follow-tags and not push annotated tags"
+        );
+
+        // Explicit `push_tag` publishes only the requested tag and rejects invalid inputs.
+        assert!(engine.push_tag("origin", "does-not-exist").is_err());
+        assert!(engine.push_tag("missing-remote", "v0.1.0").is_err());
+        assert!(engine.push_tag("origin", "--delete").is_err());
+        engine.push_tag("origin", "v0.1.0").unwrap();
+        assert!(
+            engine
+                .run_git(&[
+                    "--git-dir=origin.git",
+                    "rev-parse",
+                    "--verify",
+                    "refs/tags/v0.1.0"
+                ])
+                .is_ok()
+        );
+        assert!(
+            engine
+                .run_git(&[
+                    "--git-dir=origin.git",
+                    "rev-parse",
+                    "--verify",
+                    "refs/tags/v0.1.1"
+                ])
+                .is_err(),
+            "push_tag must only push the explicitly requested tag"
+        );
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
     fn stale_checkout_cannot_restore_a_same_named_working_file() {
         let engine = file_test_repo();
         let path = engine.repo_path.join("topic");

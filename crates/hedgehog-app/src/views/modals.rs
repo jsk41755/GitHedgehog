@@ -119,6 +119,10 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         "마지막 Fetch 이후 원격에 새 커밋이 없는 경우에만 안전하게 원격 히스토리를 덮어씁니다.",
                     )))
                 })
+                .child(div().text_xs().text_color(p.text_muted).child(l.t(
+                    "Tags are not pushed automatically (--no-follow-tags). Push tags separately from the Tags list.",
+                    "태그는 자동으로 푸시되지 않습니다(--no-follow-tags). 태그 푸시는 사이드바의 태그 목록에서 별도로 실행하세요.",
+                )))
                 .child(
                     h_flex()
                         .justify_end()
@@ -149,6 +153,130 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                             };
                             btn.on_click(cx.listener(|this, _, _, cx| this.push_current(cx)))
                         }),
+                )
+                .into_any_element()
+        }
+        ModalKind::PushTag { root, tag, remote } => {
+            let repo = app.active_repo().filter(|r| r.engine.repo_path == root)?;
+            let l = app.language;
+            let p = app.palette;
+            let tags: Vec<String> = repo
+                .refs
+                .iter()
+                .filter(|r| r.kind == RefKind::Tag)
+                .map(|r| r.name.clone())
+                .collect();
+            let valid_tag = tag.filter(|selected| tags.iter().any(|t| t == selected));
+            v_flex()
+                .w(px(470.))
+                .p_5()
+                .gap_3()
+                .rounded_xl()
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!(
+                            "{}   {}",
+                            l.t("Push Tag", "태그 푸시"),
+                            repo.summary.name
+                        )),
+                )
+                .child(div().text_sm().child(l.t("Choose a tag", "태그 선택")))
+                .child(if tags.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(l.t(
+                            "No local tags exist in this repository yet.",
+                            "이 저장소에 로컬 태그가 아직 없습니다.",
+                        ))
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("push-tag-list")
+                        .max_h(px(150.))
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .children(tags.iter().enumerate().map(|(i, t)| {
+                                    let name = t.clone();
+                                    let btn = Button::new(("push-tag-item", i))
+                                        .small()
+                                        .label(name.clone());
+                                    let btn = if valid_tag.as_ref() == Some(&name) {
+                                        btn.primary()
+                                    } else {
+                                        btn.secondary()
+                                    };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        if let ModalKind::PushTag { tag, .. } = &mut this.modal {
+                                            *tag = Some(name.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                })),
+                        )
+                        .into_any_element()
+                })
+                .child(div().text_sm().child(l.t("Choose a remote", "원격 저장소 선택")))
+                .child(
+                    div()
+                        .id("push-tag-remote-list")
+                        .max_h(px(130.))
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .children(repo.remotes.iter().enumerate().map(|(i, r)| {
+                                    let name = r.name.clone();
+                                    let btn = Button::new(("push-tag-remote", i))
+                                        .small()
+                                        .label(name.clone());
+                                    let btn = if remote.as_ref() == Some(&name) {
+                                        btn.primary()
+                                    } else {
+                                        btn.secondary()
+                                    };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        if let ModalKind::PushTag { remote, .. } = &mut this.modal {
+                                            *remote = Some(name.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                })),
+                        ),
+                )
+                .child(div().text_xs().text_color(p.accent_amber).child(l.t(
+                    "Only the selected tag will be pushed. Publishing release tags may trigger CI/release workflows.",
+                    "선택한 태그만 원격 저장소에 푸시됩니다. 릴리즈 태그를 푸시하면 CI/배포 워크플로가 실행될 수 있습니다.",
+                )))
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-push-tag")
+                                .small()
+                                .secondary()
+                                .label(l.t("Cancel", "취소"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal = ModalKind::None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm-push-tag")
+                                .primary()
+                                .small()
+                                .label(l.t("Push Tag", "태그 푸시"))
+                                .disabled(valid_tag.is_none() || remote.is_none())
+                                .on_click(cx.listener(|this, _, _, cx| this.push_tag_confirm(cx))),
+                        ),
                 )
                 .into_any_element()
         }
