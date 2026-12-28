@@ -94,6 +94,9 @@ pub struct AuthSession {
     pub expires_at: i64,
     pub provider: String,
     pub is_offline_local: bool,
+    /// Generation stamped when this session was authenticated/restored so late refreshes after sign-out are rejected.
+    #[serde(skip)]
+    pub session_gen: Option<u64>,
 }
 
 const OFFLINE_USER_ID: &str = "local-hedgehog-user";
@@ -112,6 +115,7 @@ impl AuthSession {
             expires_at: i64::MAX,
             provider: "local".into(),
             is_offline_local: true,
+            session_gen: None,
         }
     }
 
@@ -182,17 +186,39 @@ pub struct OAuthCallbackUiOptions {
 /// Cloud Auth & Sync Client (GitHub OAuth 2.0 PKCE Only).
 pub struct CloudClient {
     config: AppBackendConfig,
-    http: reqwest::Client,
+    http: OnceLock<std::result::Result<reqwest::Client, String>>,
 }
 
 impl CloudClient {
     pub fn new(config: AppBackendConfig) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { config, http }
+        Self {
+            config,
+            http: OnceLock::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_http(config: AppBackendConfig, http: reqwest::Client) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(Ok(http));
+        Self { config, http: cell }
+    }
+
+    fn http(&self) -> anyhow::Result<&reqwest::Client> {
+        self.http
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(30))
+                    .build()
+                    .map_err(|e| {
+                        format!(
+                            "Failed to initialize HTTPS client (ensure system CA certificates such as ca-certificates are installed): {e}"
+                        )
+                    })
+            })
+            .as_ref()
+            .map_err(|e| anyhow!("{e}"))
     }
 
     pub fn config(&self) -> &AppBackendConfig {
@@ -206,12 +232,22 @@ impl CloudClient {
         if !self.config.is_backend_configured() {
             return self.config.allow_offline_local.then(AuthSession::offline_local);
         }
+        let flow_gen = OAUTH_FLOW_GEN.load(Ordering::Acquire);
         let mut session = self.load_persisted_session()?;
         if session.is_offline_local {
             return Some(session);
         }
         if session.provider != "github" {
-            self.sign_out();
+            let _guard = session_persist_lock().lock().await;
+            if OAUTH_FLOW_GEN.load(Ordering::Acquire) == flow_gen {
+                let cfg = self.config.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if OAUTH_FLOW_GEN.load(Ordering::Acquire) == flow_gen {
+                        CloudClient::new(cfg).clear_keyring_entries();
+                    }
+                })
+                .await;
+            }
             return None;
         }
         // Preserve GitHub provider token from OS keyring
@@ -227,14 +263,24 @@ impl CloudClient {
                 if refreshed.github_provider_token.is_none() {
                     refreshed.github_provider_token = saved_gh_token;
                 }
+                refreshed.session_gen = Some(flow_gen);
+                if !self
+                    .persist_refreshed_session_if_current(&refreshed, flow_gen)
+                    .await
+                {
+                    return None;
+                }
                 session = refreshed;
-                let _ = self.persist_session(&session);
             } else {
                 return None;
             }
         } else if session.github_provider_token.is_none() {
             session.github_provider_token = saved_gh_token;
         }
+        if OAUTH_FLOW_GEN.load(Ordering::Acquire) != flow_gen {
+            return None;
+        }
+        session.session_gen = Some(flow_gen);
         Some(session)
     }
 
@@ -254,6 +300,7 @@ impl CloudClient {
                 expires_at: meta.expires_at,
                 provider: meta.provider,
                 is_offline_local: meta.is_offline_local,
+                session_gen: None,
             });
         }
         // Fallback for legacy single-entry sessions
@@ -304,7 +351,7 @@ impl CloudClient {
                     let _ = client.persist_session(&session);
                 }
                 None => {
-                    client.sign_out();
+                    client.clear_keyring_entries();
                 }
             }
         })
@@ -332,7 +379,7 @@ impl CloudClient {
                         .filter(|s| !s.is_offline_local && !s.access_token.is_empty())
                         .map(|s| s.access_token)
                         .or(fallback_token);
-                    client.sign_out();
+                    client.clear_keyring_entries();
                     token
                 })
                 .await
@@ -352,6 +399,7 @@ impl CloudClient {
         if !self.config.is_backend_configured() {
             return Err(anyhow!("Authentication service is not configured."));
         }
+        let http = self.http()?.clone();
 
         let flow_gen = Self::bump_oauth_generation();
         // Release any previous OAuth callback or post-login `/focus` listener on port 54329 first.
@@ -377,7 +425,6 @@ impl CloudClient {
         let (session_tx, session_rx) = oneshot::channel::<anyhow::Result<AuthSession>>();
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let ui_task = ui.clone();
-        let http = self.http.clone();
         let backend_url = self.config.supabase_url.clone();
         let backend_key = self.config.supabase_anon_key.clone();
         let focus_token_task = focus_token.clone();
@@ -439,13 +486,14 @@ impl CloudClient {
             return Err(err);
         }
 
-        let session = session_rx
+        let mut session = session_rx
             .await
             .map_err(|_| anyhow!("GitHub sign-in cancelled"))??;
 
         if OAUTH_FLOW_GEN.load(Ordering::Acquire) != flow_gen {
             return Err(anyhow!("GitHub sign-in cancelled"));
         }
+        session.session_gen = Some(flow_gen);
 
         Ok((session, flow_gen))
     }
@@ -502,7 +550,7 @@ impl CloudClient {
             self.config.supabase_url
         );
         let resp = self
-            .http
+            .http()?
             .post(&token_url)
             .header("apikey", &self.config.supabase_anon_key)
             .header("Content-Type", "application/json")
@@ -520,6 +568,24 @@ impl CloudClient {
             refreshed.provider
         );
         Ok(refreshed)
+    }
+
+    async fn persist_refreshed_session_if_current(&self, refreshed: &AuthSession, expected_gen: u64) -> bool {
+        let _guard = session_persist_lock().lock().await;
+        if OAUTH_FLOW_GEN.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        let cfg = self.config.clone();
+        let session_clone = refreshed.clone();
+        tokio::task::spawn_blocking(move || {
+            if OAUTH_FLOW_GEN.load(Ordering::Acquire) != expected_gen {
+                return false;
+            }
+            let _ = CloudClient::new(cfg).persist_session(&session_clone);
+            OAUTH_FLOW_GEN.load(Ordering::Acquire) == expected_gen
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub fn persist_session(&self, session: &AuthSession) -> anyhow::Result<()> {
@@ -564,7 +630,7 @@ impl CloudClient {
         Ok(())
     }
 
-    pub fn sign_out(&self) {
+    fn clear_keyring_entries(&self) {
         KeyringStore::delete_secret(KeyringStore::KEY_AUTH_META);
         KeyringStore::delete_secret(KeyringStore::KEY_ACCESS_TOKEN);
         KeyringStore::delete_secret(KeyringStore::KEY_AUTH_SESSION_JSON);
@@ -573,15 +639,20 @@ impl CloudClient {
         KeyringStore::delete_secret(KeyringStore::KEY_GITHUB_USER);
     }
 
+    pub fn sign_out(&self) {
+        Self::bump_oauth_generation();
+        self.clear_keyring_entries();
+    }
+
     /// Revokes ONLY the current device's remote session (`scope=local`) without touching
     /// local keyring state or any newly-started OAuth listener (call `sign_out()` synchronously first).
     pub async fn revoke_remote_session(&self, access_token: Option<&str>) {
         if let Some(tok) = access_token.filter(|t| !t.is_empty())
             && self.config.is_backend_configured()
+            && let Ok(http) = self.http()
         {
             let url = format!("{}/auth/v1/logout?scope=local", self.config.supabase_url);
-            let _ = self
-                .http
+            let _ = http
                 .post(&url)
                 .header("apikey", &self.config.supabase_anon_key)
                 .bearer_auth(tok)
@@ -592,30 +663,47 @@ impl CloudClient {
 
     /// Best-effort local keyring cleanup followed by remote `scope=local` token revocation.
     pub async fn sign_out_with_revoke(&self, access_token: Option<&str>) {
-        self.sign_out();
-        Self::cancel_active_oauth().await;
-        self.revoke_remote_session(access_token).await;
+        let flow_gen = Self::bump_oauth_generation();
+        self.sign_out_and_revoke_for_gen(flow_gen, access_token.map(str::to_string))
+            .await;
     }
 
     /// Ensures a valid, non-expired `AuthSession`, serializing refreshes across concurrent
-    /// callers so Supabase GoTrue refresh-token reuse detection is never triggered.
+    /// callers so GoTrue refresh-token reuse detection is never triggered and verifying
+    /// `OAUTH_FLOW_GEN` so late refresh responses after sign-out are never re-persisted.
     pub async fn ensure_fresh_session(&self, session: &AuthSession) -> anyhow::Result<AuthSession> {
         if session.is_offline_local {
             return Ok(session.clone());
         }
+        let flow_gen = session
+            .session_gen
+            .unwrap_or_else(|| OAUTH_FLOW_GEN.load(Ordering::Acquire));
+        ensure!(
+            OAUTH_FLOW_GEN.load(Ordering::Acquire) == flow_gen,
+            "Session was signed out"
+        );
         if !session.is_expired() && !session.access_token.is_empty() {
             return Ok(session.clone());
         }
 
         let _refresh_guard = session_refresh_lock().lock().await;
+        ensure!(
+            OAUTH_FLOW_GEN.load(Ordering::Acquire) == flow_gen,
+            "Session was signed out"
+        );
         // Re-check OS Keyring first: a sibling task or earlier request may have already rotated tokens.
-        if let Some(persisted) = self.load_persisted_session()
+        if let Some(mut persisted) = self.load_persisted_session()
             && !persisted.is_offline_local
             && persisted.user_id == session.user_id
             && persisted.provider == "github"
             && !persisted.is_expired()
             && !persisted.access_token.is_empty()
         {
+            ensure!(
+                OAUTH_FLOW_GEN.load(Ordering::Acquire) == flow_gen,
+                "Session was signed out"
+            );
+            persisted.session_gen = Some(flow_gen);
             return Ok(persisted);
         }
 
@@ -634,7 +722,12 @@ impl CloudClient {
                 .clone()
                 .or_else(|| session.github_provider_token.clone());
         }
-        let _ = self.persist_session(&refreshed);
+        refreshed.session_gen = Some(flow_gen);
+        ensure!(
+            self.persist_refreshed_session_if_current(&refreshed, flow_gen)
+                .await,
+            "Session was signed out during token refresh"
+        );
         Ok(refreshed)
     }
 
@@ -652,7 +745,7 @@ impl CloudClient {
         let token = self.resolve_access_token(session).await?;
         let url = format!("{}/rest/v1/profiles", self.config.supabase_url);
         let resp = self
-            .http
+            .http()?
             .post(&url)
             .header("apikey", &self.config.supabase_anon_key)
             .bearer_auth(&token)
@@ -709,7 +802,7 @@ impl CloudClient {
             .append_pair("user_id", &format!("eq.{}", session.user_id))
             .append_pair("order", "updated_at.desc");
         let mut workspaces: Vec<WorkspaceRecord> = self
-            .http
+            .http()?
             .get(url)
             .header("apikey", &self.config.supabase_anon_key)
             .bearer_auth(&token)
@@ -739,7 +832,7 @@ impl CloudClient {
         let token = self.resolve_access_token(session).await?;
         let url = format!("{}/rest/v1/workspaces", self.config.supabase_url);
         let resp = self
-            .http
+            .http()?
             .post(&url)
             .header("apikey", &self.config.supabase_anon_key)
             .bearer_auth(&token)
@@ -773,7 +866,7 @@ impl CloudClient {
             .append_pair("id", &format!("eq.{workspace_id}"))
             .append_pair("user_id", &format!("eq.{}", session.user_id));
         let resp = self
-            .http
+            .http()?
             .delete(url)
             .header("apikey", &self.config.supabase_anon_key)
             .bearer_auth(&token)
@@ -787,17 +880,34 @@ impl CloudClient {
         Ok(())
     }
 
-    /// Lists up to 50 Cloud Patches with metadata only (omitting `patch_content` so login never
+    fn load_offline_patches_page(
+        dir: &Path,
+        page_size: usize,
+        offset: usize,
+    ) -> anyhow::Result<(Vec<CloudPatchRecord>, bool)> {
+        let all = OfflineDb::load(dir)?.cloud_patches;
+        let has_more = all.len() > offset.saturating_add(page_size);
+        let mut patches: Vec<CloudPatchRecord> = all.into_iter().skip(offset).take(page_size).collect();
+        for p in &mut patches {
+            p.patch_content.clear();
+        }
+        Ok((patches, has_more))
+    }
+
+    /// Lists a page of Saved Patches with metadata only (omitting `patch_content` so login never
     /// downloads tens or hundreds of megabytes of patch bodies eagerly).
-    pub async fn list_cloud_patches(&self, session: &AuthSession) -> anyhow::Result<Vec<CloudPatchRecord>> {
+    /// Returns `(patches, has_more)` using a `limit + 1` probe.
+    pub async fn list_cloud_patches_page(
+        &self,
+        session: &AuthSession,
+        limit: usize,
+        offset: usize,
+    ) -> anyhow::Result<(Vec<CloudPatchRecord>, bool)> {
+        let page_size = limit.clamp(1, 200);
         if self.is_local(session)? {
             let dir = AppBackendConfig::data_dir();
             return tokio::task::spawn_blocking(move || {
-                let mut patches = OfflineDb::load(&dir)?.cloud_patches;
-                for p in &mut patches {
-                    p.patch_content.clear();
-                }
-                Ok(patches)
+                Self::load_offline_patches_page(&dir, page_size, offset)
             })
             .await
             .map_err(|e| anyhow!("Offline patches load failed: {e}"))?;
@@ -807,16 +917,18 @@ impl CloudClient {
             "{}/rest/v1/private_cloud_patches",
             self.config.supabase_url
         ))?;
+        let fetch_limit = page_size + 1;
         url.query_pairs_mut()
             .append_pair(
                 "select",
                 "id,share_code,title,description,repo_name,base_branch,author_id,author_email,created_at",
             )
             .append_pair("author_id", &format!("eq.{}", session.user_id))
-            .append_pair("order", "created_at.desc")
-            .append_pair("limit", "50");
+            .append_pair("order", "created_at.desc,id.desc")
+            .append_pair("limit", &fetch_limit.to_string())
+            .append_pair("offset", &offset.to_string());
         let mut patches: Vec<CloudPatchRecord> = self
-            .http
+            .http()?
             .get(url)
             .header("apikey", &self.config.supabase_anon_key)
             .bearer_auth(&token)
@@ -825,8 +937,18 @@ impl CloudClient {
             .error_for_status()?
             .json()
             .await?;
+        let has_more = patches.len() > page_size;
+        if has_more {
+            patches.truncate(page_size);
+        }
         patches.retain(|patch| patch.author_id == session.user_id);
-        Ok(patches)
+        Ok((patches, has_more))
+    }
+
+    /// Lists up to 50 Saved Patches with metadata only (omitting `patch_content` so login never
+    /// downloads tens or hundreds of megabytes of patch bodies eagerly).
+    pub async fn list_cloud_patches(&self, session: &AuthSession) -> anyhow::Result<Vec<CloudPatchRecord>> {
+        Ok(self.list_cloud_patches_page(session, 50, 0).await?.0)
     }
 
     /// Lazily fetches the `patch_content` of a single Cloud Patch when previewed or applied.
@@ -858,7 +980,7 @@ impl CloudClient {
             .append_pair("author_id", &format!("eq.{}", session.user_id))
             .append_pair("limit", "1");
         let rows: Vec<PatchBodyRow> = self
-            .http
+            .http()?
             .get(url)
             .header("apikey", &self.config.supabase_anon_key)
             .bearer_auth(&token)
@@ -889,7 +1011,7 @@ impl CloudClient {
         let token = self.resolve_access_token(session).await?;
         let url = format!("{}/rest/v1/private_cloud_patches", self.config.supabase_url);
         let resp = self
-            .http
+            .http()?
             .post(&url)
             .header("apikey", &self.config.supabase_anon_key)
             .bearer_auth(&token)
@@ -922,7 +1044,7 @@ impl CloudClient {
             .append_pair("id", &format!("eq.{patch_id}"))
             .append_pair("author_id", &format!("eq.{}", session.user_id));
         let resp = self
-            .http
+            .http()?
             .delete(url)
             .header("apikey", &self.config.supabase_anon_key)
             .bearer_auth(&token)
@@ -1568,6 +1690,7 @@ fn parse_auth_response(val: Value) -> anyhow::Result<AuthSession> {
         expires_at,
         provider,
         is_offline_local: false,
+        session_gen: None,
     })
 }
 
@@ -1730,31 +1853,6 @@ impl OfflineDb {
         Ok(())
     }
 
-    fn sweep_orphan_sidecars(dir: &Path, active_patches: &[CloudPatchRecord]) {
-        let patches_dir = dir.join("offline_patches");
-        let Ok(entries) = std::fs::read_dir(&patches_dir) else {
-            return;
-        };
-        let mut active_files = std::collections::HashSet::with_capacity(active_patches.len() * 2);
-        for p in active_patches {
-            if let Ok(name) = Self::sidecar_filename(&p.id) {
-                active_files.insert(name);
-            }
-            if let Some(legacy) = Self::legacy_sidecar_filename(&p.id) {
-                active_files.insert(legacy);
-            }
-        }
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if fname.ends_with(".patch") && !active_files.contains(fname) {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-    }
-
     fn insert_patch(dir: &Path, patch: CloudPatchRecord) -> anyhow::Result<()> {
         Self::validate_patch_id(&patch.id)?;
         ensure!(!patch.patch_content.is_empty(), "Offline patch content is empty");
@@ -1854,11 +1952,12 @@ impl OfflineDb {
             return Err(e);
         }
 
-        // Remove sidecars for deleted/orphaned patches while STILL holding `offline_db.lock`.
+        // Remove ONLY the explicitly deleted patch's sidecar while STILL holding `offline_db.lock`.
+        // Never sweep unreferenced sidecars automatically so restoring an older `offline_db.json`
+        // backup cannot silently delete newer `.patch` files.
         if let Some(del_id) = deleted_patch_id {
             Self::remove_patch_sidecars_checked(dir, del_id)?;
         }
-        Self::sweep_orphan_sidecars(dir, &db.cloud_patches);
         Ok(())
     }
 }
@@ -1923,14 +2022,14 @@ mod tests {
     #[tokio::test]
     async fn cloud_sync_requires_owner_and_a_migrated_backend() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = CloudClient {
-            config: AppBackendConfig {
+        let mut client = CloudClient::with_http(
+            AppBackendConfig {
                 supabase_url: format!("http://{}", listener.local_addr().unwrap()),
                 supabase_anon_key: "test".into(),
                 allow_offline_local: true,
             },
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
-        };
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
         let session = AuthSession {
             user_id: "alice".into(),
             access_token: "test".into(),
@@ -2167,5 +2266,131 @@ mod tests {
         assert!(!dir.join("offline_patches").join("orphan-check.patch").exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restoring_older_offline_backup_preserves_newer_patch_sidecars_and_paginates() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_backup_keep_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut old_patch = patch(OFFLINE_USER_ID);
+        old_patch.id = "patch-old".into();
+        old_patch.patch_content = "diff --git a/old b/old\n+old\n".into();
+        OfflineDb::insert_patch(&dir, old_patch).unwrap();
+        let older_backup = std::fs::read(dir.join("offline_db.json")).unwrap();
+
+        let mut newer_patch = patch(OFFLINE_USER_ID);
+        newer_patch.id = "patch-newer".into();
+        newer_patch.patch_content = "diff --git a/new b/new\n+newer\n".into();
+        OfflineDb::insert_patch(&dir, newer_patch).unwrap();
+        let newer_sidecar = dir.join("offline_patches").join("patch-newer.patch");
+        assert!(newer_sidecar.exists());
+
+        // User restores the older `offline_db.json` backup, then performs an unrelated DB update.
+        std::fs::write(dir.join("offline_db.json"), &older_backup).unwrap();
+        OfflineDb::update(&dir, |db| {
+            db.workspaces.push(WorkspaceRecord {
+                id: "ws-1".into(),
+                user_id: OFFLINE_USER_ID.into(),
+                name: "Backup Test".into(),
+                description: String::new(),
+                repo_paths: vec![],
+                updated_at: 1,
+            });
+        })
+        .unwrap();
+
+        // Newer patch sidecar must still exist untouched for recovery!
+        assert!(
+            newer_sidecar.exists(),
+            "restoring an older offline_db.json backup must not delete newer .patch sidecars"
+        );
+        assert_eq!(
+            OfflineDb::read_patch_body(&dir, "patch-newer").unwrap(),
+            "diff --git a/new b/new\n+newer\n"
+        );
+
+        // Verify offline pagination past 50 items.
+        for i in 0..55usize {
+            let mut p = patch(OFFLINE_USER_ID);
+            p.id = format!("page-patch-{i:03}");
+            p.patch_content = format!("diff --git a/f{i} b/f{i}\n+{i}\n");
+            OfflineDb::insert_patch(&dir, p).unwrap();
+        }
+        let (page1, has_more1) = CloudClient::load_offline_patches_page(&dir, 50, 0).unwrap();
+        assert_eq!(page1.len(), 50);
+        assert!(has_more1);
+        assert!(page1.iter().all(|p| p.patch_content.is_empty()));
+
+        let (page2, has_more2) = CloudClient::load_offline_patches_page(&dir, 50, 50).unwrap();
+        assert_eq!(page2.len(), 6); // 55 inserted + patch-old = 56 total
+        assert!(!has_more2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_refresh_response_after_sign_out_is_rejected_without_persisting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = CloudClient::with_http(
+            AppBackendConfig {
+                supabase_url: format!("http://{addr}"),
+                supabase_anon_key: "test".into(),
+                allow_offline_local: true,
+            },
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let initial_gen = CloudClient::bump_oauth_generation();
+        let (req_seen_tx, req_seen_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&mut socket).await;
+            let _ = req_seen_tx.send(());
+            let _ = release_rx.await;
+            let body = serde_json::json!({
+                "access_token": "late-rotated-token",
+                "refresh_token": "late-rotated-refresh",
+                "expires_in": 3600,
+                "user": {
+                    "id": "alice",
+                    "email": "alice@example.org",
+                    "app_metadata": { "provider": "github" },
+                    "user_metadata": { "user_name": "alice" }
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let expired_session = AuthSession {
+            user_id: "alice".into(),
+            access_token: "old-token".into(),
+            refresh_token: "old-refresh".into(),
+            expires_at: 1, // expired
+            provider: "github".into(),
+            is_offline_local: false,
+            session_gen: Some(initial_gen),
+            ..AuthSession::offline_local()
+        };
+
+        let refresh_task = tokio::spawn(async move { client.ensure_fresh_session(&expired_session).await });
+        // Wait until the refresh HTTP request is in flight, then simulate Sign Out bumping generation.
+        req_seen_rx.await.unwrap();
+        let _signed_out_gen = CloudClient::bump_oauth_generation();
+        let _ = release_tx.send(());
+
+        let err = refresh_task
+            .await
+            .unwrap()
+            .expect_err("late refresh arriving after sign-out must fail instead of re-persisting");
+        assert!(err.to_string().contains("signed out"), "unexpected error: {err}");
+        server.await.unwrap();
     }
 }

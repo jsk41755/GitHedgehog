@@ -64,7 +64,7 @@ pub struct GitHubIssue {
 
 /// GitHub Private & Public Repository REST API Client powered by the unified GitHub OAuth token.
 pub struct GitHubClient {
-    http: reqwest::Client,
+    http: std::sync::OnceLock<std::result::Result<reqwest::Client, String>>,
 }
 
 impl Default for GitHubClient {
@@ -75,13 +75,27 @@ impl Default for GitHubClient {
 
 impl GitHubClient {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent("GitHedgehog/0.1 (Rust GPUI Desktop)")
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http }
+        Self {
+            http: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn http(&self) -> anyhow::Result<&reqwest::Client> {
+        self.http
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .user_agent("GitHedgehog/0.1 (Rust GPUI Desktop)")
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(30))
+                    .build()
+                    .map_err(|e| {
+                        format!(
+                            "Failed to initialize HTTPS client (ensure system CA certificates such as ca-certificates are installed): {e}"
+                        )
+                    })
+            })
+            .as_ref()
+            .map_err(|e| anyhow!("{e}"))
     }
 
     async fn format_github_error(label: &str, resp: reqwest::Response) -> anyhow::Error {
@@ -138,7 +152,7 @@ impl GitHubClient {
                 break;
             };
             let resp = self
-                .http
+                .http()?
                 .get(url)
                 .bearer_auth(token)
                 .header("Accept", "application/vnd.github+json")
@@ -188,7 +202,7 @@ impl GitHubClient {
 
     pub async fn get_authenticated_user(&self, token: &str) -> anyhow::Result<GitHubUser> {
         let resp = self
-            .http
+            .http()?
             .get("https://api.github.com/user")
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
@@ -233,7 +247,7 @@ impl GitHubClient {
     ) -> anyhow::Result<GitHubPullRequest> {
         let url = Self::repo_api_url(owner, repo, &["pulls"], &[])?;
         let resp = self
-            .http
+            .http()?
             .post(url)
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
@@ -262,7 +276,7 @@ impl GitHubClient {
         let pr_str = pr_number.to_string();
         let url = Self::repo_api_url(owner, repo, &["pulls", &pr_str, "merge"], &[])?;
         let resp = self
-            .http
+            .http()?
             .put(url)
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
