@@ -21,6 +21,12 @@ const NOISY_WORKTREE_DIRS: &[&str] = &["target", "node_modules", "dist", ".next"
 /// - Watches external `git_dir` / `git_common_dir` for linked worktrees and submodules.
 /// - On Linux (`inotify`), recursively watches `refs/` and dynamically registers newly created
 ///   non-noisy directories while capping total watches so `max_user_watches` is never exhausted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatcherSeq {
+    pub change: u64,
+    pub meta: u64,
+}
+
 pub struct RepoWatcher {
     #[cfg(target_os = "linux")]
     watcher: Mutex<RecommendedWatcher>,
@@ -28,6 +34,8 @@ pub struct RepoWatcher {
     _watcher: RecommendedWatcher,
     change_seq: Arc<AtomicU64>,
     acked_seq: AtomicU64,
+    meta_seq: Arc<AtomicU64>,
+    acked_meta_seq: AtomicU64,
     last_fired: Mutex<Instant>,
     #[cfg(target_os = "linux")]
     pending_new_dirs: Arc<Mutex<Vec<PathBuf>>>,
@@ -47,6 +55,8 @@ impl RepoWatcher {
     ) -> notify::Result<Self> {
         let change_seq = Arc::new(AtomicU64::new(0));
         let change_seq_cb = Arc::clone(&change_seq);
+        let meta_seq = Arc::new(AtomicU64::new(0));
+        let meta_seq_cb = Arc::clone(&meta_seq);
 
         let root_owned = repo_path.to_path_buf();
         let git_dir_owned = git_dir.map(Path::to_path_buf);
@@ -83,6 +93,9 @@ impl RepoWatcher {
 
             if should_trigger_refresh(&res, &cb_root, cb_git.as_deref(), cb_common.as_deref()) {
                 change_seq_cb.fetch_add(1, Ordering::Release);
+                if is_git_meta_event(&res, &cb_root, cb_git.as_deref(), cb_common.as_deref()) {
+                    meta_seq_cb.fetch_add(1, Ordering::Release);
+                }
             }
         })?;
 
@@ -128,6 +141,8 @@ impl RepoWatcher {
             _watcher: watcher,
             change_seq,
             acked_seq: AtomicU64::new(0),
+            meta_seq,
+            acked_meta_seq: AtomicU64::new(0),
             last_fired: Mutex::new(Instant::now()),
             #[cfg(target_os = "linux")]
             pending_new_dirs,
@@ -136,17 +151,38 @@ impl RepoWatcher {
         })
     }
 
-    /// Returns the monotonic filesystem change sequence number observed so far.
+    /// Returns the monotonic filesystem change sequence numbers observed so far.
     /// Capture this *before* starting an async repository refresh and pass it to
-    /// [`Self::clear_up_to`] on completion so external edits arriving mid-refresh are never lost.
-    pub fn current_seq(&self) -> u64 {
-        self.change_seq.load(Ordering::Acquire)
+    /// [`Self::clear_up_to`] (full refresh) or [`Self::clear_worktree_up_to`] (working-tree-only
+    /// refresh) on completion so external edits and branch switches are never lost.
+    pub fn current_seq(&self) -> WatcherSeq {
+        WatcherSeq {
+            change: self.change_seq.load(Ordering::Acquire),
+            meta: self.meta_seq.load(Ordering::Acquire),
+        }
     }
 
-    /// Acknowledges all FS events up to `seq` without discarding events that arrived later.
-    pub fn clear_up_to(&self, seq: u64) {
-        self.acked_seq.fetch_max(seq, Ordering::AcqRel);
-        if self.change_seq.load(Ordering::Acquire) <= seq
+    /// Acknowledges all FS events (including `.git/HEAD` / ref changes) up to `seq`.
+    pub fn clear_up_to(&self, seq: WatcherSeq) {
+        self.acked_seq.fetch_max(seq.change, Ordering::AcqRel);
+        self.acked_meta_seq.fetch_max(seq.meta, Ordering::AcqRel);
+        if self.change_seq.load(Ordering::Acquire) <= seq.change
+            && self.meta_seq.load(Ordering::Acquire) <= seq.meta
+            && let Ok(mut last) = self.last_fired.lock()
+        {
+            *last = Instant::now();
+        }
+    }
+
+    /// Acknowledges ONLY working-tree / `.git/index` events up to `seq.change`, never clearing
+    /// pending `.git/HEAD` or ref metadata changes so a fast Stage/Unstage refresh can never
+    /// swallow an external branch checkout or commit.
+    pub fn clear_worktree_up_to(&self, seq: WatcherSeq) {
+        self.acked_seq.fetch_max(seq.change, Ordering::AcqRel);
+        let meta_pending =
+            self.meta_seq.load(Ordering::Acquire) > self.acked_meta_seq.load(Ordering::Acquire);
+        if !meta_pending
+            && self.change_seq.load(Ordering::Acquire) <= seq.change
             && let Ok(mut last) = self.last_fired.lock()
         {
             *last = Instant::now();
@@ -166,7 +202,9 @@ impl RepoWatcher {
 
         let cur = self.change_seq.load(Ordering::Acquire);
         let acked = self.acked_seq.load(Ordering::Acquire);
-        if cur <= acked {
+        let cur_meta = self.meta_seq.load(Ordering::Acquire);
+        let acked_meta = self.acked_meta_seq.load(Ordering::Acquire);
+        if cur <= acked && cur_meta <= acked_meta {
             return false;
         }
         if let Ok(mut last) = self.last_fired.lock() {
@@ -176,6 +214,7 @@ impl RepoWatcher {
             *last = Instant::now();
         }
         self.acked_seq.fetch_max(cur, Ordering::AcqRel);
+        self.acked_meta_seq.fetch_max(cur_meta, Ordering::AcqRel);
         true
     }
 
@@ -239,6 +278,65 @@ fn should_trigger_refresh(
         .paths
         .iter()
         .all(|p| is_noisy_path(p, repo_root, git_dir, git_common_dir))
+}
+
+fn is_git_meta_rel(rel: &Path) -> bool {
+    if is_noisy_git_rel(rel) {
+        return false;
+    }
+    let mut comps = rel.components().filter_map(|c| match c {
+        Component::Normal(s) => Some(s.to_string_lossy()),
+        _ => None,
+    });
+    match (comps.next(), comps.next()) {
+        // Pure index staging writes do not move HEAD or refs.
+        (Some(first), None) if first.eq_ignore_ascii_case("index") => false,
+        _ => true,
+    }
+}
+
+fn is_git_meta_path(
+    path: &Path,
+    repo_root: &Path,
+    git_dir: Option<&Path>,
+    git_common_dir: Option<&Path>,
+) -> bool {
+    if let Some(gd) = git_dir
+        && let Ok(rel) = path.strip_prefix(gd)
+    {
+        return is_git_meta_rel(rel);
+    }
+    if let Some(gc) = git_common_dir
+        && let Ok(rel) = path.strip_prefix(gc)
+    {
+        return is_git_meta_rel(rel);
+    }
+    if let Ok(rel) = path.strip_prefix(repo_root)
+        && let Some(Component::Normal(first)) = rel.components().next()
+        && first.to_string_lossy().eq_ignore_ascii_case(".git")
+    {
+        let after_git: PathBuf = rel.components().skip(1).collect();
+        return is_git_meta_rel(&after_git);
+    }
+    false
+}
+
+fn is_git_meta_event(
+    res: &notify::Result<Event>,
+    repo_root: &Path,
+    git_dir: Option<&Path>,
+    git_common_dir: Option<&Path>,
+) -> bool {
+    let Ok(event) = res else {
+        return true;
+    };
+    if event.need_rescan() || event.paths.is_empty() {
+        return true;
+    }
+    event
+        .paths
+        .iter()
+        .any(|p| is_git_meta_path(p, repo_root, git_dir, git_common_dir))
 }
 
 fn is_noisy_git_rel(rel: &Path) -> bool {
@@ -486,5 +584,39 @@ mod tests {
         let access =
             Event::new(EventKind::Access(notify::event::AccessKind::Any)).add_path(root.join("src/main.rs"));
         assert!(!should_trigger_refresh(&Ok(access), root, None, None));
+    }
+
+    #[test]
+    fn clear_worktree_up_to_never_swallows_git_head_or_ref_changes() {
+        let root = Path::new("/tmp/my-repo");
+        let head_event = Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(root.join(".git/HEAD"));
+        let index_event = Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(root.join(".git/index"));
+        assert!(is_git_meta_event(&Ok(head_event), root, None, None));
+        assert!(!is_git_meta_event(&Ok(index_event), root, None, None));
+
+        let dir = std::env::temp_dir().join(format!("hedgehog_watcher_meta_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let watcher = RepoWatcher::watch(&dir).unwrap();
+        // Simulate external `git checkout` bumping both change_seq and meta_seq before Stage runs.
+        watcher.change_seq.fetch_add(1, Ordering::Release);
+        watcher.meta_seq.fetch_add(1, Ordering::Release);
+        let stage_seq = watcher.current_seq();
+        // Working-tree-only Stage refresh calls clear_worktree_up_to -> MUST NOT swallow meta_seq!
+        watcher.clear_worktree_up_to(stage_seq);
+        if let Ok(mut last) = watcher.last_fired.lock() {
+            *last = Instant::now() - Duration::from_secs(5);
+        }
+        assert!(
+            watcher.poll_changed(),
+            "external .git/HEAD change must stay pending after clear_worktree_up_to"
+        );
+        assert!(!watcher.poll_changed());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -294,6 +294,18 @@ impl GitEngine {
         }
     }
 
+    /// Lightweight live snapshot of `(current_branch_name, head_oid)` used to detect
+    /// external `HEAD` / branch switches without reloading full commit history.
+    pub fn head_snapshot(&self) -> (Option<String>, Option<String>) {
+        let branch = self.current_branch_name().ok().flatten();
+        let oid = self
+            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        (branch, oid)
+    }
+
     /// Reads repository summary (HEAD, branch, ahead/behind, state, GitFlow/LFS/signing config).
     pub fn summary(&self) -> Result<RepoSummary> {
         let name = self
@@ -1448,6 +1460,25 @@ impl GitEngine {
         Ok(())
     }
 
+    /// Applies `patch_content` only if the live checked-out branch and `HEAD` commit OID still
+    /// match what was active when the user initiated the apply action (prevents applying a
+    /// downloaded patch onto a different branch after a mid-download checkout).
+    pub fn apply_patch_for_head(
+        &self,
+        patch_content: &str,
+        expected_branch: Option<&str>,
+        expected_head_oid: Option<&str>,
+    ) -> Result<()> {
+        let (live_branch, live_oid) = self.head_snapshot();
+        if live_branch.as_deref() != expected_branch || live_oid.as_deref() != expected_head_oid {
+            return Err(HedgehogError::InvalidOperation(
+                "The checked-out branch or HEAD commit changed before the patch could be applied. Switch back or apply again on the current branch."
+                    .into(),
+            ));
+        }
+        self.apply_patch(patch_content)
+    }
+
     // --- Commits, Branches, Tags, Remotes ---
 
     pub fn commit(&self, message: &str, amend: bool, sign: bool) -> Result<String> {
@@ -1581,7 +1612,7 @@ impl GitEngine {
                 branch.to_string()
             }
         };
-        let mut args = vec!["merge", "--no-edit"];
+        let mut args = vec!["merge", "--no-edit", "--commit", "--no-squash"];
         if no_ff {
             args.push("--no-ff");
         }
@@ -1659,6 +1690,142 @@ impl GitEngine {
         }
     }
 
+    /// Checks whether switching `HEAD` to `target_rev` would silently overwrite any untracked
+    /// `.gitignore`d local file (or an ignored file inside a directory colliding with a tracked
+    /// file in `target_rev`). Git protects untracked non-ignored files during checkout/merge,
+    /// but overwrites ignored files unless explicitly guarded beforehand.
+    fn check_ignored_file_conflicts(&self, target_rev: &str) -> Result<()> {
+        let has_head = self
+            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_ok();
+        let raw_paths = if has_head {
+            self.run_git(&[
+                "diff",
+                "--name-only",
+                "--diff-filter=ACMRT",
+                "-z",
+                "HEAD",
+                target_rev,
+            ])?
+        } else {
+            self.run_git(&["ls-tree", "-r", "--name-only", "-z", target_rev])?
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        let mut candidates: Vec<String> = Vec::new();
+        let mut ignored_conflicts: Vec<String> = Vec::new();
+
+        for rel in raw_paths.split('\0').filter(|p| !p.is_empty()) {
+            // Check ancestor file-vs-directory collisions (e.g. ignored file `a` when PR adds `a/b.txt`).
+            let mut prefix = String::new();
+            let parts: Vec<&str> = rel.split('/').collect();
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                if seen.insert(prefix.clone())
+                    && let Ok(meta) = self.repo_path.join(&prefix).symlink_metadata()
+                    && !meta.is_dir()
+                {
+                    candidates.push(prefix.clone());
+                }
+            }
+
+            if seen.insert(rel.to_string())
+                && let Ok(meta) = self.repo_path.join(rel).symlink_metadata()
+            {
+                if meta.is_dir() {
+                    // Directory on disk colliding with a tracked file `rel` in `target_rev`:
+                    // inspect only this directory for ignored files that would be destroyed.
+                    if let Ok(inner) = self.run_git(&[
+                        "ls-files",
+                        "--others",
+                        "--ignored",
+                        "--exclude-standard",
+                        "-z",
+                        "--",
+                        rel,
+                    ]) {
+                        for item in inner.split('\0').filter(|s| !s.is_empty()) {
+                            ignored_conflicts.push(item.to_string());
+                        }
+                    }
+                    candidates.push(rel.to_string());
+                } else {
+                    candidates.push(rel.to_string());
+                }
+            }
+        }
+
+        if !candidates.is_empty() {
+            let mut payload = Vec::new();
+            for c in &candidates {
+                payload.extend_from_slice(c.as_bytes());
+                payload.push(0);
+            }
+            let mut cmd = base_command(&self.git_binary);
+            cmd.current_dir(&self.repo_path)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["check-ignore", "--stdin", "-z"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn()?;
+            let stdin_pipe = child.stdin.take();
+            let (write_res, output_res) = std::thread::scope(|s| {
+                let writer = s.spawn(move || {
+                    if let Some(mut stdin) = stdin_pipe {
+                        stdin.write_all(&payload)
+                    } else {
+                        Ok(())
+                    }
+                });
+                let output_res = child.wait_with_output();
+                let write_res = writer
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
+                (write_res, output_res)
+            });
+            let output = output_res?;
+            if let Err(e) = write_res
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(e.into());
+            }
+            // `git check-ignore` exits 0 when one or more paths are ignored, 1 when none are ignored.
+            if output.status.code() == Some(0) {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for item in stdout.split('\0').filter(|s| !s.is_empty()) {
+                    if !ignored_conflicts.iter().any(|existing| existing == item) {
+                        ignored_conflicts.push(item.to_string());
+                    }
+                }
+            } else if output.status.code() != Some(1) {
+                return Err(HedgehogError::GitCommandFailed {
+                    command: "git check-ignore --stdin -z".into(),
+                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                });
+            }
+        }
+
+        if !ignored_conflicts.is_empty() {
+            ignored_conflicts.sort();
+            ignored_conflicts.dedup();
+            let shown: Vec<&str> = ignored_conflicts.iter().take(5).map(String::as_str).collect();
+            let suffix = if ignored_conflicts.len() > 5 {
+                format!(" (+{} more)", ignored_conflicts.len() - 5)
+            } else {
+                String::new()
+            };
+            return Err(HedgehogError::InvalidOperation(format!(
+                "Cannot check out PR because ignored local file(s) would be overwritten: {}{suffix}. Move or back them up first.",
+                shown.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
     /// Fetches a Pull Request head directly via `refs/pull/<pr_number>/head` on `remote`
     /// and checks it out onto a dedicated `pr/<pr_number>` branch without ever running
     /// `checkout -B` or `reset --hard`, so local commits and ignored files are never overwritten.
@@ -1691,6 +1858,7 @@ impl GitEngine {
 
         match existing_oid {
             None => {
+                self.check_ignored_file_conflicts(&fetched_oid)?;
                 // Brand-new PR branch: use safe `-b` (never `-B` or `--force`).
                 self.run_git(&["checkout", "-b", &local_branch, &fetched_oid])?;
             }
@@ -1701,14 +1869,19 @@ impl GitEngine {
                     .map(|s| s.trim().to_string());
                 if old_oid == fetched_oid {
                     if current_head.as_deref() != Some(local_full_ref.as_str()) {
+                        self.check_ignored_file_conflicts(&local_full_ref)?;
                         self.run_git(&["checkout", &local_branch, "--"])?;
                     }
                 } else if self
                     .run_git(&["merge-base", "--is-ancestor", &old_oid, &fetched_oid])
                     .is_ok()
                 {
-                    // Pure fast-forward update: switch cleanly and fast-forward (Git protects
-                    // uncommitted and untracked/ignored worktree files from being clobbered).
+                    // Guard ignored files against BOTH the target PR commit and the intermediate
+                    // branch switch before modifying HEAD or the working tree.
+                    if current_head.as_deref() != Some(local_full_ref.as_str()) {
+                        self.check_ignored_file_conflicts(&local_full_ref)?;
+                    }
+                    self.check_ignored_file_conflicts(&fetched_oid)?;
                     if current_head.as_deref() != Some(local_full_ref.as_str()) {
                         self.run_git(&["checkout", &local_branch, "--"])?;
                     }
@@ -2415,19 +2588,51 @@ pub fn summarize_cloud_patch(patch: &str) -> CloudPatchSummary {
     }
 }
 
+/// Cap each preview line and total preview payload so a 4 MiB minified single-line patch
+/// never duplicates megabytes of text into memory or stalls UI text shaping.
+const MAX_CLOUD_PATCH_PREVIEW_LINE_BYTES: usize = 512;
+const MAX_CLOUD_PATCH_PREVIEW_TOTAL_BYTES: usize = 64 * 1024;
+
+fn truncate_preview_line(line: &str, max_bytes: usize) -> (String, bool) {
+    if line.len() <= max_bytes {
+        return (line.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 20);
+    out.push_str(&line[..end]);
+    out.push_str(" ... (truncated)");
+    (out, true)
+}
+
 /// Decodes a single Cloud Patch lazily (intended for a background worker thread when expanded).
+/// Truncates oversized single lines and bounds total preview bytes so multi-megabyte minified
+/// patches never clone or shape the entire string.
 pub fn build_cloud_patch_preview(patch: &str, max_lines: usize) -> CloudPatchPreview {
     let (decoded, was_raw_encoded) = decode_patch_for_preview(patch);
     let mut lines = Vec::with_capacity(max_lines.min(256));
     let mut total_lines = 0usize;
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
     for line in decoded.lines() {
         total_lines += 1;
-        if lines.len() < max_lines {
-            lines.push(line.to_string());
+        if lines.len() < max_lines && total_bytes < MAX_CLOUD_PATCH_PREVIEW_TOTAL_BYTES {
+            let remaining = MAX_CLOUD_PATCH_PREVIEW_TOTAL_BYTES - total_bytes;
+            let limit = MAX_CLOUD_PATCH_PREVIEW_LINE_BYTES.min(remaining.max(64));
+            let (snippet, line_cut) = truncate_preview_line(line, limit);
+            total_bytes = total_bytes.saturating_add(snippet.len());
+            if line_cut {
+                truncated = true;
+            }
+            lines.push(snippet);
+        } else {
+            truncated = true;
         }
     }
     CloudPatchPreview {
-        truncated: total_lines > max_lines,
+        truncated,
         lines: lines.into(),
         total_lines,
         was_raw_encoded,

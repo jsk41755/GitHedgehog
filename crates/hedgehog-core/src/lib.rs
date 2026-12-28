@@ -1127,4 +1127,98 @@ mod integration_tests {
 
         std::fs::remove_dir_all(&engine.repo_path).unwrap();
     }
+
+    #[test]
+    fn pr_checkout_guards_ignored_files_patch_guards_branch_and_preview_bounds_single_line() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), ".env\nignored_dir/\n").unwrap();
+        std::fs::write(engine.repo_path.join("base.txt"), "base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("initial", false, false).unwrap();
+
+        let origin_path = std::env::temp_dir().join(format!("hedgehog_ign_origin_{}", uuid::Uuid::new_v4()));
+        let peer_dir = std::env::temp_dir().join(format!("hedgehog_ign_peer_{}", uuid::Uuid::new_v4()));
+        engine
+            .run_git(&["init", "--bare", "-b", "main", origin_path.to_str().unwrap()])
+            .unwrap();
+        engine
+            .add_remote("origin", origin_path.to_str().unwrap())
+            .unwrap();
+        engine.push_branch("origin", "main", "main", true).unwrap();
+
+        // Peer creates a PR commit that force-adds `.env` (which is ignored locally in `engine`)
+        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir, None).unwrap();
+        let peer = GitEngine::open(&peer_dir).unwrap();
+        peer.run_git(&["config", "user.name", "Peer"]).unwrap();
+        peer.run_git(&["config", "user.email", "peer@git-hedgehog.app"])
+            .unwrap();
+        peer.run_git(&["config", "commit.gpgSign", "false"]).unwrap();
+        peer.create_branch("pr-branch", None, true).unwrap();
+        std::fs::write(peer_dir.join(".env"), "PR_OVERWRITE=1\n").unwrap();
+        peer.run_git(&["add", "-f", ".env"]).unwrap();
+        peer.commit("commit ignored file in PR", false, false).unwrap();
+        peer.run_git(&["push", "origin", "HEAD:refs/pull/77/head"])
+            .unwrap();
+
+        // Local repo has an ignored `.env` file with precious local secrets
+        std::fs::write(engine.repo_path.join(".env"), "MY_LOCAL_SECRET=keep\n").unwrap();
+        let err = engine.checkout_pull_request("origin", 77).unwrap_err();
+        assert!(
+            err.to_string().contains(".env"),
+            "expected ignored-file guard error mentioning .env, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join(".env")).unwrap(),
+            "MY_LOCAL_SECRET=keep\n",
+            "local .gitignore'd file must NEVER be overwritten by PR checkout"
+        );
+        assert_eq!(engine.current_branch_name().unwrap().as_deref(), Some("main"));
+
+        // 2. apply_patch_for_head rejects applying if branch changed mid-download
+        let (branch_before, oid_before) = engine.head_snapshot();
+        assert_eq!(branch_before.as_deref(), Some("main"));
+        std::fs::write(engine.repo_path.join("base.txt"), "patched\n").unwrap();
+        let patch = engine.export_wip_patch().unwrap();
+        engine.discard_file("base.txt", false).unwrap();
+
+        engine.create_branch("other", None, true).unwrap();
+        let apply_err = engine
+            .apply_patch_for_head(&patch, branch_before.as_deref(), oid_before.as_deref())
+            .unwrap_err();
+        assert!(
+            apply_err.to_string().contains("changed"),
+            "expected head-changed error, got: {apply_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("base.txt")).unwrap(),
+            "base\n",
+            "rejected patch must not modify the other branch"
+        );
+
+        // Switching back to main allows apply_patch_for_head to succeed
+        engine.checkout("main").unwrap();
+        engine
+            .apply_patch_for_head(&patch, branch_before.as_deref(), oid_before.as_deref())
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("base.txt")).unwrap(),
+            "patched\n"
+        );
+
+        // 3. 4 MiB single-line patch preview must truncate rather than cloning 4 MiB
+        let single_line = format!("+{}", "A".repeat(4 * 1024 * 1024));
+        let preview = crate::git_exec::build_cloud_patch_preview(&single_line, 200);
+        assert_eq!(preview.total_lines, 1);
+        assert_eq!(preview.lines.len(), 1);
+        assert!(preview.truncated);
+        assert!(
+            preview.lines[0].len() < 1024,
+            "single-line preview must be bounded, got {} bytes",
+            preview.lines[0].len()
+        );
+
+        std::fs::remove_dir_all(&peer_dir).unwrap();
+        std::fs::remove_dir_all(&origin_path).unwrap();
+        std::fs::remove_dir_all(&engine.repo_path).unwrap();
+    }
 }

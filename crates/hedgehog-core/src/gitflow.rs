@@ -202,9 +202,15 @@ impl GitFlow {
 
         engine.checkout(&cfg.master_branch)?;
         engine.merge(&branch, true)?;
-        engine.create_tag(&tag, "HEAD", Some(&format!("Release {tag}")))?;
+        let master_merged_oid = verify_completed_gitflow_merge(engine, &branch, &cfg.master_branch)?;
+
+        // Merge back into develop BEFORE creating the release tag so a failed finish never leaves
+        // a premature release tag behind, and pin the tag explicitly to `master_merged_oid`.
         engine.checkout(&cfg.develop_branch)?;
         engine.merge(&branch, true)?;
+        let _ = verify_completed_gitflow_merge(engine, &branch, &cfg.develop_branch)?;
+
+        engine.create_tag(&tag, &master_merged_oid, Some(&format!("Release {tag}")))?;
         engine.delete_branch(&branch, false)?;
         Ok(())
     }
@@ -258,12 +264,44 @@ impl GitFlow {
 
         engine.checkout(&cfg.master_branch)?;
         engine.merge(&branch, true)?;
-        engine.create_tag(&tag, "HEAD", Some(&format!("Hotfix {tag}")))?;
+        let master_merged_oid = verify_completed_gitflow_merge(engine, &branch, &cfg.master_branch)?;
+
+        // Merge back into develop BEFORE creating the hotfix tag so a failed finish never leaves
+        // a premature release/hotfix tag behind, and pin the tag explicitly to `master_merged_oid`.
         engine.checkout(&cfg.develop_branch)?;
         engine.merge(&branch, true)?;
+        let _ = verify_completed_gitflow_merge(engine, &branch, &cfg.develop_branch)?;
+
+        engine.create_tag(&tag, &master_merged_oid, Some(&format!("Hotfix {tag}")))?;
         engine.delete_branch(&branch, false)?;
         Ok(())
     }
+}
+
+fn verify_completed_gitflow_merge(
+    engine: &GitEngine,
+    source_branch: &str,
+    target_branch: &str,
+) -> Result<String> {
+    if engine.detect_repo_state() != RepoState::Clean {
+        return Err(HedgehogError::InvalidOperation(format!(
+            "Merge of '{source_branch}' into '{target_branch}' did not finish cleanly; resolve or abort before retrying."
+        )));
+    }
+    let head_oid = engine
+        .run_git(&["rev-parse", "--verify", "HEAD"])?
+        .trim()
+        .to_string();
+    let source_ref = format!("refs/heads/{source_branch}");
+    if engine
+        .run_git(&["merge-base", "--is-ancestor", &source_ref, &head_oid])
+        .is_err()
+    {
+        return Err(HedgehogError::InvalidOperation(format!(
+            "Branch '{source_branch}' was not merged into '{target_branch}'."
+        )));
+    }
+    Ok(head_oid)
 }
 
 #[cfg(test)]
@@ -307,6 +345,76 @@ mod tests {
         engine.commit("add auth", false, false).unwrap();
         GitFlow::finish_feature(&engine, "auth", true).unwrap();
         assert_eq!(engine.summary().unwrap().head_branch.as_deref(), Some("develop"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_release_overrides_no_commit_mergeoptions_and_never_tags_on_failure() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_gf_rel_{}", uuid::Uuid::new_v4()));
+        let engine = GitEngine::init_repo(&dir, "main").unwrap();
+        engine.run_git(&["config", "user.name", "Hedgehog CI"]).unwrap();
+        engine
+            .run_git(&["config", "user.email", "ci@git-hedgehog.app"])
+            .unwrap();
+        engine.run_git(&["config", "commit.gpgSign", "false"]).unwrap();
+
+        std::fs::write(dir.join("app.txt"), "v0\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("initial", false, false).unwrap();
+        let prev_main_oid = engine.run_git(&["rev-parse", "main"]).unwrap().trim().to_string();
+
+        GitFlow::init(&engine, &GitFlowConfig::default()).unwrap();
+
+        // Case 1: branch.main.mergeoptions = --no-commit must NOT leave release tag on previous commit!
+        engine
+            .run_git(&["config", "--local", "branch.main.mergeoptions", "--no-commit"])
+            .unwrap();
+        GitFlow::start_release(&engine, "1.0.0").unwrap();
+        std::fs::write(dir.join("app.txt"), "v1.0.0\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("bump 1.0.0", false, false).unwrap();
+        let rel_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        GitFlow::finish_release(&engine, "1.0.0").unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+        let tag_oid = engine
+            .run_git(&["rev-parse", "v1.0.0^{commit}"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(
+            tag_oid, prev_main_oid,
+            "release tag must never point at the pre-release commit"
+        );
+        assert!(
+            engine
+                .run_git(&["merge-base", "--is-ancestor", &rel_oid, &tag_oid])
+                .is_ok(),
+            "release tag must include the release branch commit"
+        );
+
+        // Case 2: Conflict when merging release back into develop must NOT create the release tag!
+        GitFlow::start_release(&engine, "2.0.0").unwrap();
+        std::fs::write(dir.join("conflict.txt"), "release-2\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("release 2 change", false, false).unwrap();
+
+        engine.checkout("develop").unwrap();
+        std::fs::write(dir.join("conflict.txt"), "develop-diverged\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("develop conflict", false, false).unwrap();
+
+        assert!(
+            GitFlow::finish_release(&engine, "2.0.0").is_err(),
+            "conflicting develop merge must fail finish_release"
+        );
+        assert!(
+            engine
+                .run_git(&["show-ref", "--verify", "--quiet", "refs/tags/v2.0.0"])
+                .is_err(),
+            "failed finish_release must NOT create tag v2.0.0"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
