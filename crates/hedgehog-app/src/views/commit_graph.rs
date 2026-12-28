@@ -319,14 +319,19 @@ pub fn render_history_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
 
                                 range
                                     .filter_map(|idx| {
-                                        let commit = repo.commits.get(idx)?.clone();
+                                        let (commit, row) = repo.commits.get(idx)?;
+                                        let commit = std::sync::Arc::clone(commit);
+                                        let row = row.clone();
                                         let is_selected = selected_idx == Some(idx);
                                         let is_head = head_oid.as_deref() == Some(commit.oid.as_str());
+                                        let is_signed = repo.is_commit_signed(&commit);
                                         Some(render_commit_row(
                                             idx,
                                             commit,
+                                            row,
                                             is_selected,
                                             is_head,
+                                            is_signed,
                                             graph_col_width,
                                             p,
                                             lang,
@@ -656,9 +661,11 @@ fn render_ref_tooltip_view(
 #[allow(clippy::too_many_arguments)]
 fn render_commit_row(
     idx: usize,
-    commit: CommitNode,
+    commit: std::sync::Arc<CommitNode>,
+    row: hedgehog_core::CommitGraphRow,
     is_selected: bool,
     is_head: bool,
+    is_signed: bool,
     graph_col_width: f32,
     p: crate::theme::HedgehogPalette,
     lang: AppLanguage,
@@ -677,11 +684,11 @@ fn render_commit_row(
         p.bg_base
     };
 
-    let lane = commit.lane;
-    let color_idx = commit.color_idx;
+    let lane = row.lane;
+    let color_idx = row.color_idx;
     let is_merge = commit.parents.len() > 1;
-    let incoming = commit.incoming_edges.clone();
-    let outgoing = commit.outgoing_edges.clone();
+    let incoming = row.incoming_edges;
+    let outgoing = row.outgoing_edges;
     let bg_base = p.bg_base;
     let head_col = p.accent_blue;
 
@@ -692,7 +699,6 @@ fn render_commit_row(
     let author = commit.author_name.clone();
     let short_oid = commit.short_oid.clone();
     let rel_time = format_relative_time_localized(commit.timestamp, lang);
-    let is_signed = commit.is_signed;
 
     let view_click = view.clone();
     let view_ctx = view;
@@ -1539,6 +1545,7 @@ mod tests {
             name: name.into(),
             full_name: name.into(),
             oid: "abc1234".into(),
+            ref_oid: "abc1234".into(),
             kind,
             is_current,
             upstream: None,

@@ -332,6 +332,8 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
             let web_url = item.web_url.clone();
             let head_br = item.head_branch.clone();
             let suggested = item.suggested_branch_name();
+            let repo_full_co = item.repo_full_name.clone();
+            let repo_full_br = item.repo_full_name.clone();
             let is_pr = item.is_pr;
 
             h_flex()
@@ -406,8 +408,8 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                     .secondary()
                                     .xsmall()
                                     .label(l.t("Checkout Branch", "브랜치 체크아웃"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.checkout_ref(&br, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.launchpad_checkout_pr_branch(&repo_full_co, &br, window, cx);
                                     })),
                             )
                         })
@@ -417,8 +419,13 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                     .secondary()
                                     .xsmall()
                                     .label(l.t("Create Branch", "브랜치 생성"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.create_branch(&suggested, None, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.launchpad_create_issue_branch(
+                                            &repo_full_br,
+                                            &suggested,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                         })
@@ -556,21 +563,23 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                     )
                 })
                 .children(patches.into_iter().map(|(i, cp)| {
-                    let (decoded_preview, was_raw_encoded) =
-                        hedgehog_core::git_exec::decode_patch_for_preview(&cp.patch_content);
-                    let line_count = decoded_preview.lines().count();
+                    // Compute O(1) card metadata without decoding Base64 or scanning diff lines per frame.
+                    let summary = hedgehog_core::git_exec::summarize_cloud_patch(&cp.patch_content);
+                    let size_label = format_patch_byte_size(summary.approx_bytes);
                     let patch_id = cp.id.clone();
                     let patch_id_toggle = cp.id.clone();
                     let share_code = cp.share_code.clone();
                     let share_code_copy = cp.share_code.clone();
                     let is_expanded = expanded_id.as_deref() == Some(patch_id.as_str());
-                    let preview_lines: Vec<String> = if is_expanded {
-                        decoded_preview.lines().take(200).map(str::to_string).collect()
+                    let active_preview = if is_expanded {
+                        app.expanded_patch_preview
+                            .as_ref()
+                            .filter(|pv| pv.patch_id == patch_id)
+                            .cloned()
                     } else {
-                        Vec::new()
+                        None
                     };
-                    let truncated_preview = is_expanded && line_count > 200;
-                    let encoding_note = if was_raw_encoded {
+                    let encoding_note = if summary.was_raw_encoded {
                         format!(" · {}", l.t("Lossless raw encoding", "원본 인코딩 무손실 보관"))
                     } else {
                         String::new()
@@ -668,15 +677,10 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                                     l.t("Preview Diff", "Diff 미리보기")
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if this.expanded_patch_id.as_deref()
-                                                        == Some(patch_id_toggle.as_str())
-                                                    {
-                                                        this.expanded_patch_id = None;
-                                                    } else {
-                                                        this.expanded_patch_id =
-                                                            Some(patch_id_toggle.clone());
-                                                    }
-                                                    cx.notify();
+                                                    this.toggle_cloud_patch_preview(
+                                                        patch_id_toggle.clone(),
+                                                        cx,
+                                                    );
                                                 })),
                                         )
                                         .child(
@@ -700,14 +704,46 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                 ),
                         )
                         .child(div().text_xs().text_color(p.text_muted).child(format!(
-                            "{} ({}) · {} {} · {}{encoding_note}",
+                            "{} ({}) · {} · {}{encoding_note}",
                             cp.repo_name,
                             cp.base_branch,
-                            line_count,
-                            l.t("diff lines", "줄 변경"),
+                            size_label,
                             format_relative_time_localized(cp.created_at, l)
                         )))
                         .when(is_expanded, |card| {
+                            let preview_body: AnyElement = match active_preview {
+                                Some(pv) if !pv.loading => {
+                                    let lines = pv.lines;
+                                    let truncated = pv.truncated;
+                                    let remaining = pv.total_lines.saturating_sub(lines.len());
+                                    v_flex()
+                                        .gap_0p5()
+                                        .children(lines.iter().cloned().map(|line| {
+                                            let col = if line.starts_with('+') && !line.starts_with("+++") {
+                                                p.accent_green
+                                            } else if line.starts_with('-') && !line.starts_with("---") {
+                                                p.accent_red
+                                            } else if line.starts_with("@@") {
+                                                p.accent_blue
+                                            } else {
+                                                p.text_secondary
+                                            };
+                                            div().whitespace_nowrap().text_color(col).child(line)
+                                        }))
+                                        .when(truncated, |col| {
+                                            col.child(div().pt_1().text_color(p.text_muted).child(format!(
+                                                "… ({remaining} {})",
+                                                l.t("more lines", "줄 더 있음")
+                                            )))
+                                        })
+                                        .into_any_element()
+                                }
+                                _ => div()
+                                    .py_2()
+                                    .text_color(p.text_muted)
+                                    .child(l.t("Loading diff preview...", "Diff 미리보기 불러오는 중..."))
+                                    .into_any_element(),
+                            };
                             card.child(
                                 div()
                                     .id(("cp-diff-box", i))
@@ -722,32 +758,7 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                     .overflow_x_scroll()
                                     .font_family(mono_font.clone())
                                     .text_xs()
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .children(preview_lines.into_iter().map(|line| {
-                                                let col = if line.starts_with('+') && !line.starts_with("+++")
-                                                {
-                                                    p.accent_green
-                                                } else if line.starts_with('-') && !line.starts_with("---") {
-                                                    p.accent_red
-                                                } else if line.starts_with("@@") {
-                                                    p.accent_blue
-                                                } else {
-                                                    p.text_secondary
-                                                };
-                                                div().whitespace_nowrap().text_color(col).child(line)
-                                            }))
-                                            .when(truncated_preview, |col| {
-                                                col.child(div().pt_1().text_color(p.text_muted).child(
-                                                    format!(
-                                                        "… ({} {})",
-                                                        line_count - 200,
-                                                        l.t("more lines", "줄 더 있음")
-                                                    ),
-                                                ))
-                                            }),
-                                    ),
+                                    .child(preview_body),
                             )
                         })
                 })),
@@ -1169,4 +1180,14 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                 ),
         ),
         )
+}
+
+fn format_patch_byte_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }

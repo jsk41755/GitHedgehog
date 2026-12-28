@@ -1,7 +1,7 @@
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,8 @@ pub struct RepoWatcher {
     watcher: Mutex<RecommendedWatcher>,
     #[cfg(not(target_os = "linux"))]
     _watcher: RecommendedWatcher,
-    dirty: Arc<AtomicBool>,
+    change_seq: Arc<AtomicU64>,
+    acked_seq: AtomicU64,
     last_fired: Mutex<Instant>,
     #[cfg(target_os = "linux")]
     pending_new_dirs: Arc<Mutex<Vec<PathBuf>>>,
@@ -44,8 +45,8 @@ impl RepoWatcher {
         git_dir: Option<&Path>,
         git_common_dir: Option<&Path>,
     ) -> notify::Result<Self> {
-        let dirty = Arc::new(AtomicBool::new(false));
-        let dirty_cb = Arc::clone(&dirty);
+        let change_seq = Arc::new(AtomicU64::new(0));
+        let change_seq_cb = Arc::clone(&change_seq);
 
         let root_owned = repo_path.to_path_buf();
         let git_dir_owned = git_dir.map(Path::to_path_buf);
@@ -101,7 +102,7 @@ impl RepoWatcher {
             }
 
             if !is_noisy {
-                dirty_cb.store(true, Ordering::Relaxed);
+                change_seq_cb.fetch_add(1, Ordering::Release);
             }
         })?;
 
@@ -145,7 +146,8 @@ impl RepoWatcher {
             watcher: Mutex::new(watcher),
             #[cfg(not(target_os = "linux"))]
             _watcher: watcher,
-            dirty,
+            change_seq,
+            acked_seq: AtomicU64::new(0),
             last_fired: Mutex::new(Instant::now()),
             #[cfg(target_os = "linux")]
             pending_new_dirs,
@@ -154,21 +156,37 @@ impl RepoWatcher {
         })
     }
 
-    /// Clears pending dirty state and resets cooldown (call after manual refreshes so
-    /// our own Git index/HEAD writes do not trigger a redundant second refresh).
-    pub fn clear(&self) {
-        self.dirty.store(false, Ordering::Release);
-        if let Ok(mut last) = self.last_fired.lock() {
+    /// Returns the monotonic filesystem change sequence number observed so far.
+    /// Capture this *before* starting an async repository refresh and pass it to
+    /// [`Self::clear_up_to`] on completion so external edits arriving mid-refresh are never lost.
+    pub fn current_seq(&self) -> u64 {
+        self.change_seq.load(Ordering::Acquire)
+    }
+
+    /// Acknowledges all FS events up to `seq` without discarding events that arrived later.
+    pub fn clear_up_to(&self, seq: u64) {
+        self.acked_seq.fetch_max(seq, Ordering::AcqRel);
+        if self.change_seq.load(Ordering::Acquire) <= seq
+            && let Ok(mut last) = self.last_fired.lock()
+        {
             *last = Instant::now();
         }
     }
 
-    /// Returns `true` if at least one relevant FS mutation occurred and the cooldown elapsed.
+    /// Clears all pending dirty state observed up to now.
+    pub fn clear(&self) {
+        self.clear_up_to(self.current_seq());
+    }
+
+    /// Returns `true` if at least one relevant FS mutation occurred after the last acknowledged
+    /// sequence and the cooldown elapsed.
     pub fn poll_changed(&self) -> bool {
         #[cfg(target_os = "linux")]
         self.register_pending_linux_dirs();
 
-        if !self.dirty.load(Ordering::Relaxed) {
+        let cur = self.change_seq.load(Ordering::Acquire);
+        let acked = self.acked_seq.load(Ordering::Acquire);
+        if cur <= acked {
             return false;
         }
         if let Ok(mut last) = self.last_fired.lock() {
@@ -177,7 +195,8 @@ impl RepoWatcher {
             }
             *last = Instant::now();
         }
-        self.dirty.swap(false, Ordering::AcqRel)
+        self.acked_seq.fetch_max(cur, Ordering::AcqRel);
+        true
     }
 
     #[cfg(target_os = "linux")]
@@ -407,5 +426,29 @@ mod tests {
             None
         ));
         assert!(!is_noisy_path(&ext_git.join("HEAD"), root, Some(ext_git), None));
+    }
+
+    #[test]
+    fn clear_up_to_preserves_events_arriving_during_refresh() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_watcher_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let watcher = RepoWatcher::watch(&dir).unwrap();
+        // Simulate an initial event before refresh begins
+        watcher.change_seq.fetch_add(1, Ordering::Release);
+        let refresh_start_seq = watcher.current_seq();
+        // Simulate an external file edit occurring WHILE the refresh is running
+        watcher.change_seq.fetch_add(1, Ordering::Release);
+        // Refresh finishes and acknowledges only events up to `refresh_start_seq`
+        watcher.clear_up_to(refresh_start_seq);
+        // Force cooldown elapsed and confirm the mid-refresh event was NOT lost
+        if let Ok(mut last) = watcher.last_fired.lock() {
+            *last = Instant::now() - Duration::from_secs(5);
+        }
+        assert!(
+            watcher.poll_changed(),
+            "event arriving during refresh must remain pending after clear_up_to(start_seq)"
+        );
+        assert!(!watcher.poll_changed());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

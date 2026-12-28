@@ -396,11 +396,11 @@ fn render_sidebar_row(
             let Some(t) = repo.refs.get(ref_idx) else {
                 return div().h(px(SIDEBAR_ROW_H)).into_any_element();
             };
-            let tname = t.name.clone();
-            let tname_focus = t.name.clone();
+            let tname = t.canonical_name().to_string();
+            let tname_focus = tname.clone();
             let toid = t.oid.clone();
-            let tpush = t.name.clone();
-            let tdel = t.name.clone();
+            let tpush_ref = t.full_name.clone();
+            let tdel = tname.clone();
             let is_focused = selected_oid == Some(t.oid.as_str());
             let v_row = view.clone();
             let v_push = view.clone();
@@ -472,7 +472,7 @@ fn render_sidebar_row(
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     v_push.update(cx, |this, cx| {
-                                        this.open_push_tag(Some(tpush.clone()), window, cx)
+                                        this.open_push_tag(Some(tpush_ref.clone()), window, cx)
                                     });
                                 }),
                         )

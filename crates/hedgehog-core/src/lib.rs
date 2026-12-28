@@ -13,6 +13,7 @@ pub mod watcher;
 pub use error::{HedgehogError, Result};
 pub use git_exec::GitEngine;
 pub use gitflow::GitFlow;
+pub use graph::{CommitGraphRow, PagedCommitHistory};
 pub use models::*;
 pub use undo::{UndoActionKind, UndoManager};
 pub use watcher::RepoWatcher;
@@ -205,7 +206,9 @@ mod integration_tests {
             .run_git(&["commit", "--allow-empty", "-m", "initial"])
             .unwrap();
         let origin_path = engine.repo_path.join("origin.git");
-        engine.run_git(&["init", "--bare", "origin.git"]).unwrap();
+        engine
+            .run_git(&["init", "--bare", "-b", "main", "origin.git"])
+            .unwrap();
         engine
             .add_remote("origin", origin_path.to_str().unwrap())
             .unwrap();
@@ -279,6 +282,191 @@ mod integration_tests {
                 ])
                 .is_err(),
             "push_tag must only push the explicitly requested tag"
+        );
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn force_with_lease_pins_exact_oid_and_tag_push_handles_same_name_and_moves() {
+        let engine = file_test_repo();
+        engine
+            .run_git(&["commit", "--allow-empty", "-m", "base"])
+            .unwrap();
+        let origin_path = engine.repo_path.join("origin.git");
+        engine
+            .run_git(&["init", "--bare", "-b", "main", "origin.git"])
+            .unwrap();
+        engine
+            .add_remote("origin", origin_path.to_str().unwrap())
+            .unwrap();
+        engine.push_branch("origin", "main", "main", true).unwrap();
+        let remote_oid_when_opened = engine
+            .run_git(&["rev-parse", "refs/remotes/origin/main"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Simulate a collaborator pushing a new commit to origin/main, AND our background fetch
+        // updating local refs/remotes/origin/main AFTER the user opened the Push dialog!
+        let peer_dir = std::env::temp_dir().join(format!("hedgehog_peer_{}", uuid::Uuid::new_v4()));
+        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir, None).unwrap();
+        let peer = GitEngine::open(&peer_dir).unwrap();
+        peer.run_git(&["config", "user.name", "Peer"]).unwrap();
+        peer.run_git(&["config", "user.email", "peer@example.com"])
+            .unwrap();
+        peer.run_git(&["commit", "--allow-empty", "-m", "peer commit"])
+            .unwrap();
+        peer.push_branch("origin", "main", "main", false).unwrap();
+        // Background fetch updates our local remote-tracking ref to peer's commit
+        engine.fetch_all().unwrap();
+
+        // Amend locally so we need a force push
+        engine
+            .run_git(&["commit", "--amend", "--allow-empty", "-m", "rewritten base"])
+            .unwrap();
+        // Pinned --force-with-lease=refs/heads/main:<remote_oid_when_opened> MUST fail even though
+        // refs/remotes/origin/main was updated by background fetch!
+        assert!(
+            engine
+                .push_branch_with_options(
+                    "origin",
+                    "main",
+                    "main",
+                    false,
+                    true,
+                    Some(&remote_oid_when_opened),
+                )
+                .is_err(),
+            "pinned force-with-lease must reject overwriting a newer remote commit"
+        );
+        // Empty expect (None) for a branch that already exists on remote MUST also fail!
+        assert!(
+            engine
+                .push_branch_with_options("origin", "main", "main", false, true, None)
+                .is_err(),
+            "force-with-lease with empty expect must not overwrite an existing remote branch"
+        );
+        // Once the user reopens Push and observes the latest remote OID, force push succeeds.
+        let latest_remote_oid = engine
+            .run_git(&["rev-parse", "refs/remotes/origin/main"])
+            .unwrap()
+            .trim()
+            .to_string();
+        engine
+            .push_branch_with_options("origin", "main", "main", false, true, Some(&latest_remote_oid))
+            .unwrap();
+
+        // Same-named branch AND tag (`v0.0.0-test`) must list canonical names without `heads/` or `tags/`
+        // prefixes, reject moved tags when pushing checked, and push cleanly when OID matches.
+        engine.create_branch("v0.0.0-test", None, false).unwrap();
+        engine
+            .create_tag("v0.0.0-test", "HEAD", Some("Tag v0.0.0-test"))
+            .unwrap();
+        let refs = engine.list_refs().unwrap();
+        let br_ref = refs
+            .iter()
+            .find(|r| r.kind == RefKind::LocalBranch && r.full_name == "refs/heads/v0.0.0-test")
+            .expect("local branch v0.0.0-test");
+        let tag_ref = refs
+            .iter()
+            .find(|r| r.kind == RefKind::Tag && r.full_name == "refs/tags/v0.0.0-test")
+            .expect("tag v0.0.0-test");
+        assert_eq!(br_ref.name, "v0.0.0-test");
+        assert_eq!(tag_ref.name, "v0.0.0-test");
+        let pinned_tag_oid = tag_ref.target_ref_oid().to_string();
+
+        // Move the tag to a new commit after dialog opened -> push_tag_checked must refuse!
+        engine
+            .run_git(&["commit", "--allow-empty", "-m", "later commit"])
+            .unwrap();
+        engine
+            .run_git(&["tag", "-f", "-a", "-m", "Moved tag", "v0.0.0-test", "HEAD"])
+            .unwrap();
+        assert!(
+            engine
+                .push_tag_checked("origin", &tag_ref.full_name, &pinned_tag_oid)
+                .is_err(),
+            "push_tag_checked must fail when tag moved after opening confirmation"
+        );
+
+        // Freshly pinned tag OID pushes cleanly to refs/tags/v0.0.0-test (NOT refs/tags/tags/v0.0.0-test)
+        let refreshed_tag = engine
+            .list_refs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == RefKind::Tag && r.full_name == "refs/tags/v0.0.0-test")
+            .unwrap();
+        engine
+            .push_tag_checked("origin", &refreshed_tag.full_name, refreshed_tag.target_ref_oid())
+            .unwrap();
+        assert!(
+            engine
+                .run_git(&[
+                    "--git-dir=origin.git",
+                    "rev-parse",
+                    "--verify",
+                    "refs/tags/v0.0.0-test"
+                ])
+                .is_ok()
+        );
+        assert!(
+            engine
+                .run_git(&[
+                    "--git-dir=origin.git",
+                    "rev-parse",
+                    "--verify",
+                    "refs/tags/tags/v0.0.0-test"
+                ])
+                .is_err()
+        );
+
+        std::fs::remove_dir_all(&peer_dir).unwrap();
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn unborn_cloud_patch_keeps_all_staged_files_and_partial_staging_keeps_trailing_spaces() {
+        // 1. Unborn repo: stage two files, re-edit one -> Cloud Patch must contain BOTH files
+        //    and reflect the re-edited working content!
+        let unborn = file_test_repo();
+        std::fs::write(unborn.repo_path.join("a.txt"), "a-v1\n").unwrap();
+        std::fs::write(unborn.repo_path.join("b.txt"), "b-staged\n").unwrap();
+        unborn.stage_all().unwrap();
+        std::fs::write(unborn.repo_path.join("a.txt"), "a-v2\n").unwrap();
+        let patch = unborn.export_wip_patch().unwrap();
+        assert!(patch.contains("a.txt"), "missing a.txt in unborn patch");
+        assert!(patch.contains("a-v2"), "missing re-edited content of a.txt");
+        assert!(patch.contains("b.txt"), "missing staged b.txt in unborn patch");
+        assert!(patch.contains("b-staged"), "missing content of b.txt");
+        assert_eq!(unborn.head_commit_message().unwrap(), None);
+        std::fs::remove_dir_all(unborn.repo_path).unwrap();
+
+        // 2. Partial staging & apply_patch must preserve Markdown trailing spaces even with apply.whitespace=fix
+        let engine = file_test_repo();
+        engine.run_git(&["config", "apply.whitespace", "fix"]).unwrap();
+        let md = engine.repo_path.join("README.md");
+        std::fs::write(&md, "title\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("initial\n\nbody text", false, false).unwrap();
+        assert_eq!(
+            engine.head_commit_message().unwrap(),
+            Some(("initial".to_string(), "body text".to_string()))
+        );
+
+        std::fs::write(&md, "title\nline with two spaces  \nsecond line  \n").unwrap();
+        let diff = engine.file_diff("README.md", false, false).unwrap();
+        engine.stage_lines(&diff, 0, &[1]).unwrap();
+        let staged_blob = engine.run_git(&["show", ":README.md"]).unwrap();
+        assert_eq!(
+            staged_blob, "title\nline with two spaces  \n",
+            "stage_lines must preserve trailing spaces under apply.whitespace=fix"
+        );
+        let diff2 = engine.file_diff("README.md", false, false).unwrap();
+        engine.stage_hunk(&diff2, 0).unwrap();
+        let staged_blob2 = engine.run_git(&["show", ":README.md"]).unwrap();
+        assert_eq!(
+            staged_blob2, "title\nline with two spaces  \nsecond line  \n",
+            "stage_hunk must preserve trailing spaces under apply.whitespace=fix"
         );
         std::fs::remove_dir_all(engine.repo_path).unwrap();
     }

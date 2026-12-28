@@ -24,10 +24,15 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             remote,
             track,
             force_with_lease,
+            remote_oids,
         } => {
             let repo = app.active_repo().filter(|r| r.engine.repo_path == root)?;
             let l = app.language;
             let p = app.palette;
+            let current_target = app.modal_primary_input.read(cx).value().trim().to_string();
+            let pinned_remote_oid = remote
+                .as_ref()
+                .and_then(|rem| remote_oids.get(&(rem.clone(), current_target.clone())));
             v_flex()
                 .w(px(470.))
                 .p_5()
@@ -114,10 +119,28 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         })),
                 )
                 .when(force_with_lease, |el| {
-                    el.child(div().text_xs().text_color(p.accent_amber).child(l.t(
-                        "Rewrites remote history only if nobody else pushed new commits since your last fetch.",
-                        "마지막 Fetch 이후 원격에 새 커밋이 없는 경우에만 안전하게 원격 히스토리를 덮어씁니다.",
-                    )))
+                    let lease_summary = match pinned_remote_oid {
+                        Some(oid) => {
+                            let short = &oid[..oid.len().min(7)];
+                            match l {
+                                crate::i18n::AppLanguage::En => format!(
+                                    "Pinned lease: refs/heads/{current_target} @ {short} — fails if remote moved."
+                                ),
+                                crate::i18n::AppLanguage::Ko => format!(
+                                    "고정 리스: refs/heads/{current_target} @ {short} — 원격이 변경되면 실패합니다."
+                                ),
+                            }
+                        }
+                        None => match l {
+                            crate::i18n::AppLanguage::En => format!(
+                                "Pinned lease: refs/heads/{current_target} must not exist on remote yet."
+                            ),
+                            crate::i18n::AppLanguage::Ko => format!(
+                                "고정 리스: 원격에 refs/heads/{current_target} 브랜치가 아직 없을 때만 성공합니다."
+                            ),
+                        },
+                    };
+                    el.child(div().text_xs().text_color(p.accent_amber).child(lease_summary))
                 })
                 .child(div().text_xs().text_color(p.text_muted).child(l.t(
                     "Tags are not pushed automatically (--no-follow-tags). Push tags separately from the Tags list.",
@@ -156,17 +179,20 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                 )
                 .into_any_element()
         }
-        ModalKind::PushTag { root, tag, remote } => {
+        ModalKind::PushTag {
+            root,
+            tag_full_ref,
+            tag_oid,
+            tags,
+            remote,
+            ..
+        } => {
             let repo = app.active_repo().filter(|r| r.engine.repo_path == root)?;
             let l = app.language;
             let p = app.palette;
-            let tags: Vec<String> = repo
-                .refs
-                .iter()
-                .filter(|r| r.kind == RefKind::Tag)
-                .map(|r| r.name.clone())
-                .collect();
-            let valid_tag = tag.filter(|selected| tags.iter().any(|t| t == selected));
+            let valid_tag = tag_full_ref
+                .as_ref()
+                .filter(|selected| tags.iter().any(|(full, _, _)| full == *selected));
             v_flex()
                 .w(px(470.))
                 .p_5()
@@ -203,19 +229,30 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         .child(
                             v_flex()
                                 .gap_1()
-                                .children(tags.iter().enumerate().map(|(i, t)| {
-                                    let name = t.clone();
+                                .children(tags.iter().enumerate().map(|(i, (full, name, oid))| {
+                                    let full_c = full.clone();
+                                    let name_c = name.clone();
+                                    let oid_c = oid.clone();
+                                    let short_oid = &oid[..oid.len().min(7)];
                                     let btn = Button::new(("push-tag-item", i))
                                         .small()
-                                        .label(name.clone());
-                                    let btn = if valid_tag.as_ref() == Some(&name) {
+                                        .label(format!("{name}  ({short_oid})"));
+                                    let btn = if valid_tag == Some(full) {
                                         btn.primary()
                                     } else {
                                         btn.secondary()
                                     };
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        if let ModalKind::PushTag { tag, .. } = &mut this.modal {
-                                            *tag = Some(name.clone());
+                                        if let ModalKind::PushTag {
+                                            tag_full_ref,
+                                            tag_name,
+                                            tag_oid,
+                                            ..
+                                        } = &mut this.modal
+                                        {
+                                            *tag_full_ref = Some(full_c.clone());
+                                            *tag_name = Some(name_c.clone());
+                                            *tag_oid = Some(oid_c.clone());
                                         }
                                         cx.notify();
                                     }))
@@ -252,8 +289,8 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         ),
                 )
                 .child(div().text_xs().text_color(p.accent_amber).child(l.t(
-                    "Only the selected tag will be pushed. Publishing release tags may trigger CI/release workflows.",
-                    "선택한 태그만 원격 저장소에 푸시됩니다. 릴리즈 태그를 푸시하면 CI/배포 워크플로가 실행될 수 있습니다.",
+                    "Only the selected tag at its pinned object OID will be pushed. Publishing release tags may trigger CI/release workflows.",
+                    "선택한 태그가 고정된 대상 OID와 일치할 때만 푸시됩니다. 릴리즈 태그를 푸시하면 CI/배포 워크플로가 실행될 수 있습니다.",
                 )))
                 .child(
                     h_flex()
@@ -274,7 +311,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                 .primary()
                                 .small()
                                 .label(l.t("Push Tag", "태그 푸시"))
-                                .disabled(valid_tag.is_none() || remote.is_none())
+                                .disabled(valid_tag.is_none() || tag_oid.is_none() || remote.is_none())
                                 .on_click(cx.listener(|this, _, _, cx| this.push_tag_confirm(cx))),
                         ),
                 )
@@ -342,6 +379,19 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                     path.display().to_string(),
                     l.t("WARNING: This worktree contains uncommitted or untracked files. Force removing (--force) will permanently delete them and cannot be undone.",
                         "경고: 이 작업 트리에 커밋되지 않은 변경 또는 추적되지 않는 파일이 있습니다. 강제 삭제(--force) 시 모든 파일이 영구 삭제되며 복구할 수 없습니다.")),
+                DestructiveAction::CloseTabWithUnsavedEdits { name, count } => (
+                    l.t("Close tab with unsaved edits?", "저장되지 않은 편집 내용이 있는 탭을 닫을까요?"),
+                    match l {
+                        crate::i18n::AppLanguage::En => format!("{name} ({count} unsaved file(s))"),
+                        crate::i18n::AppLanguage::Ko => {
+                            format!("{name} (미저장 파일 {count}개)")
+                        }
+                    },
+                    l.t(
+                        "Unsaved editor changes in this tab will be discarded if you close it.",
+                        "탭을 닫으면 이 저장소에서 저장하지 않은 편집 내용이 모두 사라집니다.",
+                    ),
+                ),
                 DestructiveAction::InitGitFlow => (
                     l.t("Initialize Git Flow?", "Git Flow를 초기화할까요?"),
                     l.t("Creates 'develop' branch & sets gitflow.* config", "'develop' 브랜치를 생성하고 gitflow.* 설정을 기록합니다").into(),
@@ -385,7 +435,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                 .danger()
                                 .small()
                                 .label(l.t("Proceed", "진행"))
-                                .on_click(cx.listener(|this, _, _, cx| this.confirm_action(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| this.confirm_action(window, cx))),
                         ),
                 )
                 .into_any_element()

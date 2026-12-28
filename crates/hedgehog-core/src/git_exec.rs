@@ -415,12 +415,13 @@ impl GitEngine {
                 continue;
             }
             let full_name = parts[0].to_string();
-            let name = parts[1].to_string();
+            let short_name = parts[1];
+            let ref_oid = parts[2].trim().to_string();
             let peeled = parts.get(6).map(|s| s.trim()).unwrap_or("");
             let oid = if !peeled.is_empty() {
                 peeled.to_string()
             } else {
-                parts[2].trim().to_string()
+                ref_oid.clone()
             };
             let is_current = parts[3].trim() == "*";
             let upstream = if parts[4].is_empty() {
@@ -430,18 +431,22 @@ impl GitEngine {
             };
             let (ahead, behind) = parse_track_counts(parts[5]);
 
-            let kind = if full_name.starts_with("refs/heads/") {
-                RefKind::LocalBranch
-            } else if full_name.starts_with("refs/remotes/") {
+            // Derive canonical names from `full_name` instead of `%(refname:short)`.
+            // When a branch and a tag share the same name (e.g. `v0.0.0-test`), Git's
+            // `%(refname:short)` prepends `heads/` or `tags/`, which would corrupt
+            // downstream ref paths like `refs/tags/tags/v0.0.0-test`.
+            let (kind, name) = if let Some(local) = full_name.strip_prefix("refs/heads/") {
+                (RefKind::LocalBranch, local.to_string())
+            } else if let Some(remote_br) = full_name.strip_prefix("refs/remotes/") {
                 // Skip symbolic remote HEAD pointers (`refs/remotes/<remote>/HEAD`):
                 // Git shortens their `%(refname:short)` to bare `<remote>` (e.g. `"origin"`),
                 // which is the remote server alias, not an actual remote-tracking branch.
-                if full_name.ends_with("/HEAD") || !name.contains('/') {
+                if full_name.ends_with("/HEAD") || !remote_br.contains('/') || !short_name.contains('/') {
                     continue;
                 }
-                RefKind::RemoteBranch
-            } else if full_name.starts_with("refs/tags/") {
-                RefKind::Tag
+                (RefKind::RemoteBranch, remote_br.to_string())
+            } else if let Some(tag) = full_name.strip_prefix("refs/tags/") {
+                (RefKind::Tag, tag.to_string())
             } else {
                 continue;
             };
@@ -458,6 +463,7 @@ impl GitEngine {
                 full_name,
                 kind,
                 oid,
+                ref_oid,
                 is_current,
                 upstream,
                 ahead,
@@ -539,6 +545,20 @@ impl GitEngine {
     /// instead of spawning a redundant `git for-each-ref`, and skips bulk `%G?` GPG
     /// verification (which would otherwise spawn `gpg --verify` up to `limit` times).
     pub fn load_commit_graph_with_refs(
+        &self,
+        limit: usize,
+        skip: usize,
+        search_query: Option<&str>,
+        preloaded_refs: Option<&[GitRef]>,
+    ) -> Result<Vec<CommitNode>> {
+        let mut commits = self.load_commit_page_with_refs(limit, skip, search_query, preloaded_refs)?;
+        compute_commit_graph_layout(&mut commits);
+        Ok(commits)
+    }
+
+    /// Loads one raw commit page without running full graph layout, for feeding directly
+    /// into [`crate::graph::PagedCommitHistory`] for incremental layout.
+    pub fn load_commit_page_with_refs(
         &self,
         limit: usize,
         skip: usize,
@@ -647,8 +667,34 @@ impl GitEngine {
             });
         }
 
-        compute_commit_graph_layout(&mut commits);
         Ok(commits)
+    }
+
+    /// Reads the exact `(subject, body)` of `HEAD` directly from Git so Amend never reads
+    /// a filtered search result when `HEAD` is absent from the current graph page.
+    pub fn head_commit_message(&self) -> Result<Option<(String, String)>> {
+        if self
+            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let raw = self.run_git(&[
+            "log",
+            "-n",
+            "1",
+            "--no-show-signature",
+            "--format=%s%x1f%b",
+            "HEAD",
+        ])?;
+        let mut parts = raw.splitn(2, '\x1f');
+        let subject = parts
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        let body = parts.next().unwrap_or_default().trim().to_string();
+        Ok(Some((subject, body)))
     }
 
     /// Lazily verifies whether a single commit has a valid cryptographic signature.
@@ -1146,31 +1192,83 @@ impl GitEngine {
 
     pub fn stage_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
         let patch = build_hunk_patch(file, hunk_index)?;
-        self.run_git_with_stdin(&["apply", "--cached", "--unidiff-zero"], &patch)?;
+        self.run_git_with_stdin(
+            &[
+                "-c",
+                "apply.ignoreWhitespace=no",
+                "apply",
+                "--cached",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+            ],
+            &patch,
+        )?;
         Ok(())
     }
 
     pub fn unstage_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
         let patch = build_hunk_patch(file, hunk_index)?;
-        self.run_git_with_stdin(&["apply", "--cached", "-R", "--unidiff-zero"], &patch)?;
+        self.run_git_with_stdin(
+            &[
+                "-c",
+                "apply.ignoreWhitespace=no",
+                "apply",
+                "--cached",
+                "-R",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+            ],
+            &patch,
+        )?;
         Ok(())
     }
 
     pub fn discard_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
         let patch = build_hunk_patch(file, hunk_index)?;
-        self.run_git_with_stdin(&["apply", "-R", "--unidiff-zero"], &patch)?;
+        self.run_git_with_stdin(
+            &[
+                "-c",
+                "apply.ignoreWhitespace=no",
+                "apply",
+                "-R",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+            ],
+            &patch,
+        )?;
         Ok(())
     }
 
     pub fn stage_lines(&self, file: &FileDiff, hunk_index: usize, line_indices: &[usize]) -> Result<()> {
         let patch = build_line_patch(file, hunk_index, line_indices, false)?;
-        self.run_git_with_stdin(&["apply", "--cached", "--unidiff-zero"], &patch)?;
+        self.run_git_with_stdin(
+            &[
+                "-c",
+                "apply.ignoreWhitespace=no",
+                "apply",
+                "--cached",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+            ],
+            &patch,
+        )?;
         Ok(())
     }
 
     pub fn unstage_lines(&self, file: &FileDiff, hunk_index: usize, line_indices: &[usize]) -> Result<()> {
         let patch = build_line_patch(file, hunk_index, line_indices, true)?;
-        self.run_git_with_stdin(&["apply", "--cached", "-R", "--unidiff-zero"], &patch)?;
+        self.run_git_with_stdin(
+            &[
+                "-c",
+                "apply.ignoreWhitespace=no",
+                "apply",
+                "--cached",
+                "-R",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+            ],
+            &patch,
+        )?;
         Ok(())
     }
 
@@ -1255,14 +1353,16 @@ impl GitEngine {
             head_args.push("HEAD");
             self.run_git_bytes_limited(&head_args, MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?
         } else {
-            let unstaged = self.run_git_bytes_limited(&base_args, MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?;
-            if !unstaged.iter().all(u8::is_ascii_whitespace) {
-                unstaged
-            } else {
-                let mut cached_args = base_args.to_vec();
-                cached_args.push("--cached");
-                self.run_git_bytes_limited(&cached_args, MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?
-            }
+            // Before the first commit (unborn HEAD), diff the working tree of all indexed files
+            // against the repository's empty tree (works for both SHA-1 and SHA-256 repos) so
+            // staging multiple files and re-editing one never drops the other staged files.
+            let empty_tree = self
+                .run_git_with_stdin_bytes(&["hash-object", "-t", "tree", "--stdin"], b"")?
+                .trim()
+                .to_string();
+            let mut root_args = base_args.to_vec();
+            root_args.push(&empty_tree);
+            self.run_git_bytes_limited(&root_args, MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?
         };
         if raw.iter().all(u8::is_ascii_whitespace) {
             return Ok(String::new());
@@ -1276,11 +1376,18 @@ impl GitEngine {
     }
 
     pub fn apply_patch(&self, patch_content: &str) -> Result<()> {
+        let apply_args = [
+            "-c",
+            "apply.ignoreWhitespace=no",
+            "apply",
+            "--3way",
+            "--whitespace=nowarn",
+        ];
         if let Some(encoded) = patch_content.strip_prefix(RAW_PATCH_BASE64_HEADER) {
             let raw = decode_base64(encoded)?;
-            self.run_git_with_stdin_bytes(&["apply", "--3way"], &raw)?;
+            self.run_git_with_stdin_bytes(&apply_args, &raw)?;
         } else {
-            self.run_git_with_stdin_bytes(&["apply", "--3way"], patch_content.as_bytes())?;
+            self.run_git_with_stdin_bytes(&apply_args, patch_content.as_bytes())?;
         }
         Ok(())
     }
@@ -1448,9 +1555,13 @@ impl GitEngine {
     /// Publish only the explicitly chosen branch. A new tracking relationship
     /// is opt-in and must not replace one configured while the dialog was open.
     pub fn push_branch(&self, remote: &str, source: &str, target: &str, track: bool) -> Result<String> {
-        self.push_branch_with_options(remote, source, target, track, false)
+        self.push_branch_with_options(remote, source, target, track, false, None)
     }
 
+    /// Publishes `source` to `remote:refs/heads/<target>`.
+    /// When `force_with_lease` is enabled, pins an explicit `--force-with-lease=refs/heads/<target>:<oid>`
+    /// (or empty expect `refs/heads/<target>:` if `expected_remote_oid` is `None`) captured when the
+    /// Push dialog opened so background fetches or concurrent pushes cannot be overwritten.
     pub fn push_branch_with_options(
         &self,
         remote: &str,
@@ -1458,6 +1569,7 @@ impl GitEngine {
         target: &str,
         track: bool,
         force_with_lease: bool,
+        expected_remote_oid: Option<&str>,
     ) -> Result<String> {
         let head = self.run_git(&["symbolic-ref", "HEAD"])?;
         if head.trim() != format!("refs/heads/{source}")
@@ -1471,9 +1583,23 @@ impl GitEngine {
         let destination = format!("refs/heads/{target}");
         self.run_git(&["check-ref-format", &destination])?;
         let spec = format!("refs/heads/{source}:{destination}");
+        let lease_arg;
         let mut args = vec!["push", "--no-follow-tags"];
         if force_with_lease {
-            args.push("--force-with-lease");
+            let expect = match expected_remote_oid {
+                Some(oid) => {
+                    let trimmed = oid.trim();
+                    if !(7..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(HedgehogError::InvalidOperation(
+                            "Invalid expected remote commit OID for force-with-lease.".into(),
+                        ));
+                    }
+                    trimmed
+                }
+                None => "",
+            };
+            lease_arg = format!("--force-with-lease={destination}:{expect}");
+            args.push(&lease_arg);
         }
         if track {
             if self
@@ -1525,19 +1651,62 @@ impl GitEngine {
 
     /// Explicitly push a single local tag to a chosen remote. Normal branch pushes always pass
     /// `--no-follow-tags`, so publishing a release tag requires an intentional tag push.
-    pub fn push_tag(&self, remote: &str, tag_name: &str) -> Result<String> {
+    pub fn push_tag(&self, remote: &str, tag_ref_or_name: &str) -> Result<String> {
+        let full_ref = normalize_tag_full_ref(tag_ref_or_name)?;
+        let expected_ref_oid = self
+            .run_git(&["rev-parse", "--verify", "--quiet", &full_ref])
+            .map_err(|_| {
+                HedgehogError::InvalidOperation(format!(
+                    "Tag '{}' not found.",
+                    full_ref.trim_start_matches("refs/tags/")
+                ))
+            })?
+            .trim()
+            .to_string();
+        self.push_tag_checked(remote, &full_ref, &expected_ref_oid)
+    }
+
+    /// Explicitly push a single local tag only if its direct ref OID still equals `expected_ref_oid`,
+    /// pushing `<expected_ref_oid>:refs/tags/<name>` atomically so a re-tagged target can never
+    /// be pushed by mistake even when a branch shares the same name.
+    pub fn push_tag_checked(
+        &self,
+        remote: &str,
+        tag_ref_or_name: &str,
+        expected_ref_oid: &str,
+    ) -> Result<String> {
         validate_non_flag(remote, "remote name")?;
-        validate_non_flag(tag_name, "tag name")?;
+        let full_ref = normalize_tag_full_ref(tag_ref_or_name)?;
+        let expected = expected_ref_oid.trim();
+        if !(7..=64).contains(&expected.len()) || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(HedgehogError::InvalidOperation(
+                "Invalid expected tag OID.".into(),
+            ));
+        }
         if !self.run_git(&["remote"])?.lines().any(|name| name == remote) {
             return Err(HedgehogError::InvalidOperation(
                 "Remote not found. Refresh and try again.".into(),
             ));
         }
-        let full_ref = format!("refs/tags/{tag_name}");
         self.run_git(&["check-ref-format", &full_ref])?;
-        self.run_git(&["rev-parse", "--verify", "--quiet", &full_ref])
-            .map_err(|_| HedgehogError::InvalidOperation(format!("Tag '{tag_name}' not found.")))?;
-        let spec = format!("{full_ref}:{full_ref}");
+        let actual = self
+            .run_git(&["rev-parse", "--verify", "--quiet", &full_ref])
+            .map_err(|_| {
+                HedgehogError::InvalidOperation(format!(
+                    "Tag '{}' not found.",
+                    full_ref.trim_start_matches("refs/tags/")
+                ))
+            })?
+            .trim()
+            .to_string();
+        if actual != expected {
+            return Err(HedgehogError::InvalidOperation(
+                "Tag target changed since opening Push Tag. Refresh and try again.".into(),
+            ));
+        }
+        // Push the verified object OID directly to `refs/tags/<name>` so concurrent local tag
+        // updates between check and push can never substitute another commit/tag object.
+        let spec = format!("{expected}:{full_ref}");
         let use_github_auth = self.remote_uses_github_https(remote, true);
         self.run_git_network_for(
             &["push", "--no-follow-tags", "--", remote, &spec],
@@ -1992,6 +2161,75 @@ const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PREVIEW_LINES: usize = 250_000;
 const MAX_CLOUD_PATCH_BYTES: u64 = 4 * 1024 * 1024;
 const RAW_PATCH_BASE64_HEADER: &str = "HEDGEHOG-RAW-PATCH-BASE64-V1\n";
+
+/// Lightweight O(1) metadata for rendering Cloud Patch cards without decoding Base64 payloads
+/// or scanning lines on every paint frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudPatchSummary {
+    pub approx_bytes: usize,
+    pub was_raw_encoded: bool,
+}
+
+/// Decoded on-demand preview for a single expanded Cloud Patch card.
+#[derive(Debug, Clone, Default)]
+pub struct CloudPatchPreview {
+    pub lines: std::sync::Arc<[String]>,
+    pub total_lines: usize,
+    pub was_raw_encoded: bool,
+    pub truncated: bool,
+}
+
+/// Computes O(1) Cloud Patch card metadata without decoding Base64 or counting lines.
+pub fn summarize_cloud_patch(patch: &str) -> CloudPatchSummary {
+    if let Some(encoded) = patch.strip_prefix(RAW_PATCH_BASE64_HEADER) {
+        let b64_len = encoded.trim_end().len();
+        CloudPatchSummary {
+            approx_bytes: (b64_len / 4) * 3,
+            was_raw_encoded: true,
+        }
+    } else {
+        CloudPatchSummary {
+            approx_bytes: patch.len(),
+            was_raw_encoded: false,
+        }
+    }
+}
+
+/// Decodes a single Cloud Patch lazily (intended for a background worker thread when expanded).
+pub fn build_cloud_patch_preview(patch: &str, max_lines: usize) -> CloudPatchPreview {
+    let (decoded, was_raw_encoded) = decode_patch_for_preview(patch);
+    let mut lines = Vec::with_capacity(max_lines.min(256));
+    let mut total_lines = 0usize;
+    for line in decoded.lines() {
+        total_lines += 1;
+        if lines.len() < max_lines {
+            lines.push(line.to_string());
+        }
+    }
+    CloudPatchPreview {
+        truncated: total_lines > max_lines,
+        lines: lines.into(),
+        total_lines,
+        was_raw_encoded,
+    }
+}
+
+fn normalize_tag_full_ref(tag_ref_or_name: &str) -> Result<String> {
+    validate_non_flag(tag_ref_or_name, "tag name")?;
+    let trimmed = tag_ref_or_name.trim();
+    if let Some(rest) = trimmed.strip_prefix("refs/tags/") {
+        if rest.is_empty() {
+            return Err(HedgehogError::InvalidOperation("Invalid tag reference".into()));
+        }
+        Ok(trimmed.to_string())
+    } else if trimmed.starts_with("refs/") {
+        Err(HedgehogError::InvalidOperation(
+            "Expected a tag reference under refs/tags/".into(),
+        ))
+    } else {
+        Ok(format!("refs/tags/{trimmed}"))
+    }
+}
 
 /// Decodes a stored patch for human-readable UI preview (returns `(preview_text, was_raw_encoded)`).
 pub fn decode_patch_for_preview(patch: &str) -> (std::borrow::Cow<'_, str>, bool) {

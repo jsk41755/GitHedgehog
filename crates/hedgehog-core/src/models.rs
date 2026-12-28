@@ -58,7 +58,12 @@ pub struct GitRef {
     pub name: String,
     pub full_name: String,
     pub kind: RefKind,
+    /// Target commit OID (peeled for annotated tags so commit graph highlighting matches).
     pub oid: String,
+    /// Direct object OID stored in the ref itself (tag object OID for annotated tags,
+    /// or commit OID for lightweight tags and branches).
+    #[serde(default)]
+    pub ref_oid: String,
     pub is_current: bool,
     pub upstream: Option<String>,
     #[serde(default)]
@@ -67,6 +72,29 @@ pub struct GitRef {
     pub push_branch: Option<String>,
     pub ahead: usize,
     pub behind: usize,
+}
+
+impl GitRef {
+    /// Returns the canonical namespace-local name (never prefixed with Git's
+    /// disambiguation prefixes like `heads/` or `tags/`).
+    pub fn canonical_name(&self) -> &str {
+        match self.kind {
+            RefKind::LocalBranch => self.full_name.strip_prefix("refs/heads/").unwrap_or(&self.name),
+            RefKind::RemoteBranch => self.full_name.strip_prefix("refs/remotes/").unwrap_or(&self.name),
+            RefKind::Tag => self.full_name.strip_prefix("refs/tags/").unwrap_or(&self.name),
+            _ => &self.name,
+        }
+    }
+
+    /// Returns the exact unpeeled object OID stored by this ref (falls back to `oid`
+    /// if deserialized from an older snapshot lacking `ref_oid`).
+    pub fn target_ref_oid(&self) -> &str {
+        if self.ref_oid.is_empty() {
+            &self.oid
+        } else {
+            &self.ref_oid
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

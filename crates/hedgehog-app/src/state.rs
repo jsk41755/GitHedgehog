@@ -92,6 +92,10 @@ pub enum DestructiveAction {
         path: PathBuf,
         force: bool,
     },
+    CloseTabWithUnsavedEdits {
+        name: String,
+        count: usize,
+    },
     InitGitFlow,
 }
 
@@ -138,10 +142,17 @@ pub enum ModalKind {
         remote: Option<String>,
         track: bool,
         force_with_lease: bool,
+        /// Snapshot of remote branch tips `(remote, branch) -> oid` captured when opening Push
+        /// so `--force-with-lease=refs/heads/<target>:<oid>` never accepts commits fetched later.
+        remote_oids: std::collections::BTreeMap<(String, String), String>,
     },
     PushTag {
         root: PathBuf,
-        tag: Option<String>,
+        tag_full_ref: Option<String>,
+        tag_name: Option<String>,
+        tag_oid: Option<String>,
+        /// Snapshot of `(full_ref, canonical_name, target_ref_oid)` captured when opening Push Tag.
+        tags: Vec<(String, String, String)>,
         remote: Option<String>,
     },
     CreateBranch {
@@ -305,7 +316,8 @@ pub struct OpenRepoTab {
     pub summary: RepoSummary,
     pub refs: Vec<GitRef>,
     pub remotes: Vec<RemoteInfo>,
-    pub commits: Vec<CommitNode>,
+    pub commits: hedgehog_core::PagedCommitHistory,
+    pub verified_signed_oids: std::collections::HashSet<String>,
     pub cached_max_lanes: usize,
     pub commit_limit: usize,
     pub history_query: String,
@@ -415,7 +427,7 @@ pub struct LoadedRepoData {
     summary: RepoSummary,
     refs: Vec<GitRef>,
     remotes: Vec<RemoteInfo>,
-    commits: Vec<CommitNode>,
+    commits: hedgehog_core::PagedCommitHistory,
     status: WorkingTreeStatus,
     stashes: Vec<StashEntry>,
     submodules: Vec<SubmoduleInfo>,
@@ -436,7 +448,7 @@ pub struct RefreshSnapshot {
     summary: Option<RepoSummary>,
     refs: Option<Vec<GitRef>>,
     remotes: Option<Vec<RemoteInfo>>,
-    commits: Option<Vec<CommitNode>>,
+    commits: Option<hedgehog_core::PagedCommitHistory>,
     status: WorkingTreeStatus,
     stashes: Option<Vec<StashEntry>>,
     submodules: Option<Vec<SubmoduleInfo>>,
@@ -464,9 +476,10 @@ impl OpenRepoTab {
                 let t_hooks = s.spawn(|| eng.list_hooks().unwrap_or_default());
 
                 let refs = eng.list_refs().unwrap_or_default();
-                let commits = eng
-                    .load_commit_graph_with_refs(COMMIT_PAGE_SIZE, 0, None, Some(&refs))
+                let commits_raw = eng
+                    .load_commit_page_with_refs(COMMIT_PAGE_SIZE, 0, None, Some(&refs))
                     .unwrap_or_default();
+                let commits = hedgehog_core::PagedCommitHistory::from_page(commits_raw);
 
                 (
                     t_summary.join().unwrap(),
@@ -495,10 +508,8 @@ impl OpenRepoTab {
         // (saves ~400ms startup latency and ~25MB RAM per tab).
         let terminals = Vec::new();
 
-        let mut commits = commits;
-        let (selected_commit_idx, commit_preview) = if let Some(first) = commits.first_mut() {
+        let (selected_commit_idx, commit_preview) = if let Some(first) = commits.first() {
             let diffs = CommitPreview::load(&engine, &first.oid);
-            first.is_signed = diffs.is_signed;
             (Some(0), diffs)
         } else {
             (None, CommitPreview::default())
@@ -532,19 +543,21 @@ impl OpenRepoTab {
     }
 
     pub fn from_loaded(data: LoadedRepoData) -> Self {
-        let cached_max_lanes = data
-            .commits
-            .iter()
-            .map(|c| c.max_lanes)
-            .max()
-            .unwrap_or(2)
-            .clamp(2, 10);
+        let cached_max_lanes = data.commits.max_lanes().clamp(2, 10);
+        let mut verified_signed_oids = std::collections::HashSet::new();
+        if data.commit_preview.is_signed
+            && let Some(idx) = data.selected_commit_idx
+            && let Some(commit) = data.commits.get_commit(idx)
+        {
+            verified_signed_oids.insert(commit.oid.clone());
+        }
         Self {
             engine: data.engine,
             summary: data.summary,
             refs: data.refs,
             remotes: data.remotes,
             commits: data.commits,
+            verified_signed_oids,
             cached_max_lanes,
             commit_limit: COMMIT_PAGE_SIZE,
             history_query: String::new(),
@@ -626,8 +639,9 @@ impl OpenRepoTab {
 
                 let refs = eng.list_refs().ok();
                 let commits = eng
-                    .load_commit_graph_with_refs(commit_limit, 0, q, refs.as_deref())
-                    .ok();
+                    .load_commit_page_with_refs(commit_limit, 0, q, refs.as_deref())
+                    .ok()
+                    .map(hedgehog_core::PagedCommitHistory::from_page);
 
                 (
                     t_summary.join().ok().flatten(),
@@ -645,7 +659,7 @@ impl OpenRepoTab {
 
         let selected_idx = commits.as_ref().and_then(|list| {
             if let Some(ref oid) = target_oid
-                && let Some(pos) = list.iter().position(|c| c.oid == *oid)
+                && let Some(pos) = list.position_by_oid(oid)
             {
                 return Some(pos);
             }
@@ -654,7 +668,7 @@ impl OpenRepoTab {
 
         let commit_preview = commits
             .as_ref()
-            .and_then(|list| selected_idx.and_then(|i| list.get(i)))
+            .and_then(|list| selected_idx.and_then(|i| list.get_commit(i)))
             .map(|c| match cached {
                 Some((oid, preview)) if oid == c.oid => preview,
                 _ => CommitPreview::load(&engine, &c.oid),
@@ -678,13 +692,32 @@ impl OpenRepoTab {
     }
 
     pub fn recompute_max_lanes(&mut self) {
-        self.cached_max_lanes = self
-            .commits
-            .iter()
-            .map(|c| c.max_lanes)
-            .max()
-            .unwrap_or(2)
-            .clamp(2, 10);
+        self.cached_max_lanes = self.commits.max_lanes().clamp(2, 10);
+    }
+
+    pub fn is_commit_signed(&self, commit: &CommitNode) -> bool {
+        commit.is_signed || self.verified_signed_oids.contains(&commit.oid)
+    }
+
+    pub fn unsaved_editor_count(&self, cx: &App) -> usize {
+        let dirty_drafts = self
+            .drafts
+            .values()
+            .filter(|draft| {
+                let text = draft.input.read(cx).value();
+                editor_content(&draft.original, &draft.original, &text).as_ref() != Some(&draft.original)
+            })
+            .count();
+        let dirty_conflict = usize::from(self.active_conflict.as_ref().is_some_and(|c| {
+            c.segments.iter().any(|seg| {
+                matches!(
+                    seg,
+                    hedgehog_core::ConflictSegment::Conflict(h)
+                        if h.choice != hedgehog_core::ConflictChoice::Unresolved
+                )
+            })
+        }));
+        dirty_drafts + dirty_conflict
     }
 
     pub fn set_active_file_diff(&mut self, diff: Option<FileDiff>) {
@@ -883,11 +916,11 @@ impl OpenRepoTab {
                 self.commits = c;
                 self.recompute_max_lanes();
                 if let Some(ref oid) = selected_oid
-                    && let Some(pos) = self.commits.iter().position(|row| row.oid == *oid)
+                    && let Some(pos) = self.commits.position_by_oid(oid)
                 {
                     self.selected_commit_idx = Some(pos);
                     if !self.is_loading_diff && self.commit_preview.is_signed {
-                        self.commits[pos].is_signed = true;
+                        self.verified_signed_oids.insert(oid.clone());
                     }
                 } else {
                     self.selected_commit_idx = (!self.commits.is_empty()).then_some(0);
@@ -901,9 +934,10 @@ impl OpenRepoTab {
                 self.selected_commit_idx = snap.selected_idx;
                 self.commit_preview = snap.commit_preview.unwrap_or_default();
                 if let Some(idx) = self.selected_commit_idx
-                    && let Some(commit) = self.commits.get_mut(idx)
+                    && let Some(commit) = self.commits.get_commit(idx)
+                    && self.commit_preview.is_signed
                 {
-                    commit.is_signed = self.commit_preview.is_signed;
+                    self.verified_signed_oids.insert(commit.oid.clone());
                 }
                 if self.selected_commit_file_idx >= self.commit_preview.files.len() {
                     self.selected_commit_file_idx = 0;
@@ -938,9 +972,19 @@ impl OpenRepoTab {
             .find_map(|r| parse_github_owner_repo(&r.fetch_url))
     }
 
-    pub fn selected_commit(&self) -> Option<&CommitNode> {
-        self.selected_commit_idx.and_then(|idx| self.commits.get(idx))
+    pub fn selected_commit(&self) -> Option<&Arc<CommitNode>> {
+        self.selected_commit_idx
+            .and_then(|idx| self.commits.get_commit(idx))
     }
+}
+
+#[derive(Clone, Default)]
+pub struct CloudPatchPreviewState {
+    pub patch_id: String,
+    pub loading: bool,
+    pub lines: Arc<[String]>,
+    pub total_lines: usize,
+    pub truncated: bool,
 }
 
 pub struct GitHedgehogApp {
@@ -954,6 +998,8 @@ pub struct GitHedgehogApp {
     pub workspaces: Vec<WorkspaceRecord>,
     pub cloud_patches: Vec<CloudPatchRecord>,
     pub expanded_patch_id: Option<String>,
+    pub expanded_patch_preview: Option<CloudPatchPreviewState>,
+    patch_preview_request: uuid::Uuid,
     pub launchpad_items: Vec<LaunchpadItem>,
     pub launchpad_filter: Option<ProviderKind>,
 
@@ -1361,6 +1407,8 @@ impl GitHedgehogApp {
             workspaces: Vec::new(),
             cloud_patches: Vec::new(),
             expanded_patch_id: None,
+            expanded_patch_preview: None,
+            patch_preview_request: uuid::Uuid::nil(),
             launchpad_items: Vec::new(),
             launchpad_filter: None,
             palette: if initial_dark {
@@ -1433,7 +1481,7 @@ impl GitHedgehogApp {
         let Some(repo) = self.active_repo_mut() else {
             return;
         };
-        let Some(oid) = repo.commits.get(idx).map(|c| c.oid.clone()) else {
+        let Some(oid) = repo.commits.get_commit(idx).map(|c| c.oid.clone()) else {
             return;
         };
         let repo_path = repo.engine.repo_path.clone();
@@ -1461,9 +1509,10 @@ impl GitHedgehogApp {
                     .find(|r| r.engine.repo_path == repo_path && r.diff_request == req_id)
                 {
                     if let Some(sel) = repo.selected_commit_idx
-                        && let Some(c) = repo.commits.get_mut(sel)
+                        && let Some(c) = repo.commits.get_commit(sel)
+                        && diffs.is_signed
                     {
-                        c.is_signed = diffs.is_signed;
+                        repo.verified_signed_oids.insert(c.oid.clone());
                     }
                     repo.commit_preview = diffs;
                     repo.selected_commit_file_idx = 0;
@@ -1500,10 +1549,11 @@ impl GitHedgehogApp {
                 return;
             };
             repo.workspace_view = WorkspaceView::History;
-            let idx = repo
-                .commits
-                .iter()
-                .position(|c| c.oid == target_oid || c.oid.starts_with(&target_oid));
+            let idx = repo.commits.position_by_oid(&target_oid).or_else(|| {
+                repo.commits
+                    .iter_commits()
+                    .position(|c| c.oid.starts_with(&target_oid))
+            });
             let req = if idx.is_none() {
                 let r = uuid::Uuid::new_v4();
                 repo.history_request = r;
@@ -1546,19 +1596,18 @@ impl GitHedgehogApp {
         cx.spawn_in(window, async move |this, cx| {
             let loaded = rt
                 .spawn_blocking(move || {
-                    let mut commits = engine
-                        .load_commit_graph(expanded_limit, 0, None)
+                    let raw = engine
+                        .load_commit_page_with_refs(expanded_limit, 0, None, None)
                         .unwrap_or_default();
-                    let found = commits
-                        .iter()
-                        .position(|c| c.oid == oid_search || c.oid.starts_with(&oid_search));
+                    let commits = hedgehog_core::PagedCommitHistory::from_page(raw);
+                    let found = commits.position_by_oid(&oid_search).or_else(|| {
+                        commits
+                            .iter_commits()
+                            .position(|c| c.oid.starts_with(&oid_search))
+                    });
                     let diffs = found
-                        .and_then(|i| commits.get_mut(i))
-                        .map(|c| {
-                            let preview = CommitPreview::load(&engine, &c.oid);
-                            c.is_signed = preview.is_signed;
-                            preview
-                        })
+                        .and_then(|i| commits.get_commit(i))
+                        .map(|c| CommitPreview::load(&engine, &c.oid))
                         .unwrap_or_default();
                     (commits, found, diffs)
                 })
@@ -1583,6 +1632,11 @@ impl GitHedgehogApp {
                         repo.loading_history = false;
                         repo.diff_request = uuid::Uuid::new_v4();
                         repo.commit_limit = expanded_limit;
+                        if diffs.is_signed
+                            && let Some(c) = commits.get_commit(idx)
+                        {
+                            repo.verified_signed_oids.insert(c.oid.clone());
+                        }
                         repo.commits = commits;
                         repo.recompute_max_lanes();
                         repo.selected_commit_idx = Some(idx);
@@ -1698,7 +1752,35 @@ impl GitHedgehogApp {
         cx.notify();
     }
 
+    pub fn open_new_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.show_new_tab {
+            self.sync_active_tab_drafts(cx);
+        }
+        self.show_new_tab = true;
+        self.active_main_tab = MainTab::Repository;
+        cx.notify();
+    }
+
     pub fn close_repo_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.open_repos.get(idx) else {
+            return;
+        };
+        let unsaved = repo.unsaved_editor_count(cx);
+        if unsaved > 0 {
+            self.modal = ModalKind::Confirm {
+                root: repo.engine.repo_path.clone(),
+                action: DestructiveAction::CloseTabWithUnsavedEdits {
+                    name: repo.summary.name.clone(),
+                    count: unsaved,
+                },
+            };
+            cx.notify();
+            return;
+        }
+        self.force_close_repo_tab(idx, window, cx);
+    }
+
+    fn force_close_repo_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.open_repos.len() {
             return;
         }
@@ -2917,6 +2999,7 @@ impl GitHedgehogApp {
         repo.refresh_request = request;
         repo.history_request = request;
         repo.loading_history = false;
+        let watched_seq = repo.watcher.as_ref().map(|w| w.current_seq());
         let diff_request = repo.diff_request;
         let engine = repo.engine.clone();
         let commit_limit = repo.commit_limit;
@@ -2954,8 +3037,10 @@ impl GitHedgehogApp {
                         let preserve_diff = repo.diff_request != diff_request;
                         repo.apply_refresh_snapshot(snap, preserve_diff);
                         repo.rebuild_sidebar_rows(&sec);
-                        if let Some(ref w) = repo.watcher {
-                            w.clear();
+                        if let Some(ref w) = repo.watcher
+                            && let Some(seq) = watched_seq
+                        {
+                            w.clear_up_to(seq);
                         }
                         app.reconcile_open_working_diff_for(&repo_path, cx);
                         cx.notify();
@@ -2980,6 +3065,7 @@ impl GitHedgehogApp {
         repo.refresh_request = request;
         repo.history_request = request;
         repo.loading_history = false;
+        let watched_seq = repo.watcher.as_ref().map(|w| w.current_seq());
         let diff_request = repo.diff_request;
         let engine = repo.engine.clone();
         let commit_limit = repo.commit_limit;
@@ -3053,8 +3139,10 @@ impl GitHedgehogApp {
                         let preserve_diff = repo.diff_request != diff_request;
                         repo.apply_refresh_snapshot(snap, preserve_diff);
                         repo.rebuild_sidebar_rows(&sec);
-                        if let Some(ref w) = repo.watcher {
-                            w.clear();
+                        if let Some(ref w) = repo.watcher
+                            && let Some(seq) = watched_seq
+                        {
+                            w.clear_up_to(seq);
                         }
                         if let Some(idx) = scroll_to {
                             repo.scroll_handle
@@ -3151,7 +3239,12 @@ impl GitHedgehogApp {
         repo.loading_history = true;
         let engine = repo.engine.clone();
         let skip = if append { repo.commits.len() } else { 0 };
-        let mut previous = if append { repo.commits.clone() } else { Vec::new() };
+        // Clones only O(num_pages) Arc pointers on the UI thread (zero CommitNode copying).
+        let mut previous = if append {
+            repo.commits.clone()
+        } else {
+            hedgehog_core::PagedCommitHistory::default()
+        };
         let rt = Arc::clone(&self.runtime);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -3168,19 +3261,18 @@ impl GitHedgehogApp {
             }
             let result = rt
                 .spawn_blocking(move || {
-                    let page = engine.load_commit_graph(COMMIT_PAGE_SIZE, skip, Some(&query))?;
+                    let page =
+                        engine.load_commit_page_with_refs(COMMIT_PAGE_SIZE, skip, Some(&query), None)?;
                     if append {
-                        let known: std::collections::HashSet<_> =
-                            previous.iter().map(|c| c.oid.clone()).collect();
-                        previous.extend(page.into_iter().filter(|c| !known.contains(&c.oid)));
-                        hedgehog_core::graph::compute_commit_graph_layout(&mut previous);
+                        previous.append_page(page);
                         return anyhow::Ok((previous, CommitPreview::default()));
                     }
-                    let diffs = page
+                    let history = hedgehog_core::PagedCommitHistory::from_page(page);
+                    let diffs = history
                         .first()
                         .map(|c| CommitPreview::load(&engine, &c.oid))
                         .unwrap_or_default();
-                    Ok((page, diffs))
+                    Ok((history, diffs))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -3195,8 +3287,10 @@ impl GitHedgehogApp {
                         repo.recompute_max_lanes();
                         if !append {
                             repo.diff_request = uuid::Uuid::new_v4();
-                            if let Some(first) = repo.commits.first_mut() {
-                                first.is_signed = diffs.is_signed;
+                            if diffs.is_signed
+                                && let Some(first) = repo.commits.first()
+                            {
+                                repo.verified_signed_oids.insert(first.oid.clone());
                             }
                             repo.commit_preview = diffs;
                             repo.is_loading_diff = false;
@@ -3635,15 +3729,22 @@ impl GitHedgehogApp {
         }
     }
 
-    pub fn confirm_action(&mut self, cx: &mut Context<Self>) {
+    pub fn confirm_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ModalKind::Confirm { root, action } = std::mem::replace(&mut self.modal, ModalKind::None) else {
             return;
         };
         cx.notify();
+        if let DestructiveAction::CloseTabWithUnsavedEdits { .. } = action {
+            if let Some(idx) = self.open_repos.iter().position(|r| r.engine.repo_path == root) {
+                self.force_close_repo_tab(idx, window, cx);
+            }
+            return;
+        }
         let Some(repo) = self.active_repo().filter(|r| r.engine.repo_path == root) else {
             return;
         };
         match action {
+            DestructiveAction::CloseTabWithUnsavedEdits { .. } => unreachable!(),
             DestructiveAction::RemoveRemote(remote) => self.update_repo_config(
                 &root,
                 self.language
@@ -3913,19 +4014,36 @@ impl GitHedgehogApp {
 
     pub fn toggle_amend_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut head_msg: Option<(String, String)> = None;
+        let mut fetch_head: Option<(PathBuf, GitEngine)> = None;
+        let mut unborn = false;
         if let Some(repo) = self.active_repo_mut() {
-            repo.amend_commit = !repo.amend_commit;
-            if repo.amend_commit {
-                let head = repo
-                    .summary
-                    .head_oid
-                    .as_deref()
-                    .and_then(|oid| repo.commits.iter().find(|c| c.oid == oid))
-                    .or_else(|| repo.commits.first());
-                if let Some(c) = head {
-                    head_msg = Some((c.subject.clone(), c.body.clone()));
+            if !repo.amend_commit && repo.summary.head_oid.is_none() {
+                unborn = true;
+            } else {
+                repo.amend_commit = !repo.amend_commit;
+                if repo.amend_commit {
+                    // Never fall back to `commits.first()` (which may be a filtered search hit).
+                    if let Some(c) = repo
+                        .summary
+                        .head_oid
+                        .as_deref()
+                        .and_then(|oid| repo.commits.find_by_oid(oid))
+                    {
+                        head_msg = Some((c.subject.clone(), c.body.clone()));
+                    } else {
+                        fetch_head = Some((repo.engine.repo_path.clone(), repo.engine.clone()));
+                    }
                 }
             }
+        }
+        if unborn {
+            self.notify_toast(
+                ToastKind::Info,
+                self.language
+                    .t("No commits yet to amend", "수정할 이전 커밋이 없습니다"),
+                cx,
+            );
+            return;
         }
         if let Some((subject, body)) = head_msg {
             let cur_summary = self.commit_summary_input.read(cx).value().trim().to_string();
@@ -3937,6 +4055,28 @@ impl GitHedgehogApp {
                         .update(cx, |s, cx| s.set_value(body, window, cx));
                 }
             }
+        } else if let Some((root, engine)) = fetch_head {
+            let rt = Arc::clone(&self.runtime);
+            cx.spawn_in(window, async move |this, cx| {
+                let res = rt.spawn_blocking(move || engine.head_commit_message()).await;
+                if let Ok(Ok(Some((subject, body)))) = res {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        let still_active_amend = app
+                            .active_repo()
+                            .is_some_and(|r| r.engine.repo_path == root && r.amend_commit);
+                        if still_active_amend && app.commit_summary_input.read(cx).value().trim().is_empty() {
+                            app.commit_summary_input
+                                .update(cx, |s, cx| s.set_value(subject, window, cx));
+                            if !body.trim().is_empty() {
+                                app.commit_body_input
+                                    .update(cx, |s, cx| s.set_value(body, window, cx));
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -5110,17 +5250,38 @@ impl GitHedgehogApp {
             .clone()
             .filter(|name| repo.remotes.iter().any(|r| r.name == *name))
             .or_else(|| (repo.remotes.len() == 1).then(|| repo.remotes[0].name.clone()));
+        let mut remote_oids = std::collections::BTreeMap::new();
+        for r in &repo.refs {
+            if r.kind == hedgehog_core::RefKind::RemoteBranch {
+                for rem in &repo.remotes {
+                    let prefix = format!("refs/remotes/{}/", rem.name);
+                    if let Some(br_name) = r.full_name.strip_prefix(&prefix) {
+                        remote_oids.insert(
+                            (rem.name.clone(), br_name.to_string()),
+                            r.target_ref_oid().to_string(),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
         let modal = ModalKind::Push {
             root: repo.engine.repo_path.clone(),
             branch,
             remote,
             track: head.upstream.is_none(),
             force_with_lease: false,
+            remote_oids,
         };
         self.open_input_modal(modal, &target, "", window, cx);
     }
 
-    pub fn open_push_tag(&mut self, tag: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_push_tag(
+        &mut self,
+        tag_full_ref: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(repo) = self.active_repo() else { return };
         if repo.remotes.is_empty() {
             self.open_add_remote(window, cx);
@@ -5139,14 +5300,36 @@ impl GitHedgehogApp {
                     .map(|r| r.name.clone())
             })
             .or_else(|| (repo.remotes.len() == 1).then(|| repo.remotes[0].name.clone()));
-        let selected_tag = tag.or_else(|| {
-            let mut tags = repo.refs.iter().filter(|r| r.kind == hedgehog_core::RefKind::Tag);
-            let first = tags.next()?;
-            tags.next().is_none().then(|| first.name.clone())
-        });
+        let tags: Vec<(String, String, String)> = repo
+            .refs
+            .iter()
+            .filter(|r| r.kind == hedgehog_core::RefKind::Tag)
+            .map(|r| {
+                (
+                    r.full_name.clone(),
+                    r.canonical_name().to_string(),
+                    r.target_ref_oid().to_string(),
+                )
+            })
+            .collect();
+        let selected = tag_full_ref
+            .as_deref()
+            .and_then(|req| {
+                tags.iter()
+                    .find(|(full, name, _)| full == req || name == req)
+                    .cloned()
+            })
+            .or_else(|| (tags.len() == 1).then(|| tags[0].clone()));
+        let (sel_full, sel_name, sel_oid) = match selected {
+            Some((f, n, o)) => (Some(f), Some(n), Some(o)),
+            None => (None, None, None),
+        };
         self.modal = ModalKind::PushTag {
             root: repo.engine.repo_path.clone(),
-            tag: selected_tag,
+            tag_full_ref: sel_full,
+            tag_name: sel_name,
+            tag_oid: sel_oid,
+            tags,
             remote,
         };
         cx.notify();
@@ -5155,8 +5338,11 @@ impl GitHedgehogApp {
     pub fn push_tag_confirm(&mut self, cx: &mut Context<Self>) {
         let ModalKind::PushTag {
             root,
-            tag: Some(tag),
+            tag_full_ref: Some(tag_full_ref),
+            tag_name,
+            tag_oid: Some(tag_oid),
             remote: Some(remote),
+            ..
         } = self.modal.clone()
         else {
             return;
@@ -5164,21 +5350,30 @@ impl GitHedgehogApp {
         let Some(repo) = self.active_repo().filter(|r| r.engine.repo_path == root) else {
             return;
         };
+        let display_name = tag_name.unwrap_or_else(|| {
+            tag_full_ref
+                .strip_prefix("refs/tags/")
+                .unwrap_or(&tag_full_ref)
+                .to_string()
+        });
         let engine = repo.engine.clone();
         self.modal = ModalKind::None;
         self.begin_busy(
             match self.language {
-                crate::i18n::AppLanguage::En => format!("Pushing tag {tag} to {remote}..."),
-                crate::i18n::AppLanguage::Ko => format!("태그 {tag}을(를) {remote}(으)로 Push 중..."),
+                crate::i18n::AppLanguage::En => format!("Pushing tag {display_name} to {remote}..."),
+                crate::i18n::AppLanguage::Ko => {
+                    format!("태그 {display_name}을(를) {remote}(으)로 Push 중...")
+                }
             },
             cx,
         );
-        let tag_run = tag.clone();
+        let full_run = tag_full_ref;
+        let oid_run = tag_oid;
         let remote_run = remote.clone();
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn_blocking(move || engine.push_tag(&remote_run, &tag_run))
+                .spawn_blocking(move || engine.push_tag_checked(&remote_run, &full_run, &oid_run))
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
@@ -5188,10 +5383,10 @@ impl GitHedgehogApp {
                         ToastKind::Success,
                         match app.language {
                             crate::i18n::AppLanguage::En => {
-                                format!("Pushed tag {tag} to {remote}")
+                                format!("Pushed tag {display_name} to {remote}")
                             }
                             crate::i18n::AppLanguage::Ko => {
-                                format!("태그 {tag}을(를) {remote}(으)로 푸시했습니다")
+                                format!("태그 {display_name}을(를) {remote}(으)로 푸시했습니다")
                             }
                         },
                         cx,
@@ -5222,6 +5417,7 @@ impl GitHedgehogApp {
             remote: Some(remote),
             track,
             force_with_lease,
+            remote_oids,
         } = self.modal.clone()
         else {
             return;
@@ -5242,6 +5438,7 @@ impl GitHedgehogApp {
             );
             return;
         }
+        let expected_remote_oid = remote_oids.get(&(remote.clone(), target.clone())).cloned();
         self.modal = ModalKind::None;
         self.begin_busy(
             match self.language {
@@ -5255,7 +5452,14 @@ impl GitHedgehogApp {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || {
-                    engine.push_branch_with_options(&remote, &branch, &target, track, force_with_lease)
+                    engine.push_branch_with_options(
+                        &remote,
+                        &branch,
+                        &target,
+                        track,
+                        force_with_lease,
+                        expected_remote_oid.as_deref(),
+                    )
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -6636,6 +6840,9 @@ impl GitHedgehogApp {
     fn clear_account(&mut self) {
         self.workspaces.clear();
         self.cloud_patches.clear();
+        self.expanded_patch_id = None;
+        self.expanded_patch_preview = None;
+        self.patch_preview_request = uuid::Uuid::new_v4();
         self.auth_session = None;
         self.github_token = None;
         self.github_username = None;
@@ -7306,6 +7513,122 @@ impl GitHedgehogApp {
         }
     }
 
+    pub fn find_open_repo_for_github(&self, repo_full_name: &str) -> Option<usize> {
+        let expected = repo_full_name.trim();
+        if expected.is_empty() {
+            return None;
+        }
+        self.open_repos.iter().position(|r| {
+            r.github_owner_repo()
+                .is_some_and(|(o, n)| format!("{o}/{n}").eq_ignore_ascii_case(expected))
+        })
+    }
+
+    pub fn launchpad_checkout_pr_branch(
+        &mut self,
+        repo_full_name: &str,
+        branch: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.find_open_repo_for_github(repo_full_name) else {
+            self.notify_toast(
+                ToastKind::Error,
+                match self.language {
+                    crate::i18n::AppLanguage::En => {
+                        format!("Repository '{repo_full_name}' is not open. Open it in a tab first.")
+                    }
+                    crate::i18n::AppLanguage::Ko => {
+                        format!("'{repo_full_name}' 저장소가 열려 있지 않습니다. 먼저 해당 저장소 탭을 열어 주세요.")
+                    }
+                },
+                cx,
+            );
+            return;
+        };
+        self.select_repo_tab(idx, window, cx);
+        self.checkout_ref(branch, cx);
+    }
+
+    pub fn launchpad_create_issue_branch(
+        &mut self,
+        repo_full_name: &str,
+        branch: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.find_open_repo_for_github(repo_full_name) else {
+            self.notify_toast(
+                ToastKind::Error,
+                match self.language {
+                    crate::i18n::AppLanguage::En => {
+                        format!("Repository '{repo_full_name}' is not open. Open it in a tab first.")
+                    }
+                    crate::i18n::AppLanguage::Ko => {
+                        format!("'{repo_full_name}' 저장소가 열려 있지 않습니다. 먼저 해당 저장소 탭을 열어 주세요.")
+                    }
+                },
+                cx,
+            );
+            return;
+        };
+        self.select_repo_tab(idx, window, cx);
+        self.create_branch(branch, None, cx);
+    }
+
+    pub fn toggle_cloud_patch_preview(&mut self, patch_id: String, cx: &mut Context<Self>) {
+        if self.expanded_patch_id.as_deref() == Some(patch_id.as_str()) {
+            self.expanded_patch_id = None;
+            self.expanded_patch_preview = None;
+            self.patch_preview_request = uuid::Uuid::new_v4();
+            cx.notify();
+            return;
+        }
+        let Some(patch_content) = self
+            .cloud_patches
+            .iter()
+            .find(|p| p.id == patch_id)
+            .map(|p| p.patch_content.clone())
+        else {
+            return;
+        };
+        let req = uuid::Uuid::new_v4();
+        self.patch_preview_request = req;
+        self.expanded_patch_id = Some(patch_id.clone());
+        self.expanded_patch_preview = Some(CloudPatchPreviewState {
+            patch_id: patch_id.clone(),
+            loading: true,
+            ..Default::default()
+        });
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let preview = rt
+                .spawn_blocking(move || {
+                    hedgehog_core::git_exec::build_cloud_patch_preview(&patch_content, 200)
+                })
+                .await;
+            if let Ok(p) = preview {
+                let _ = this.update(cx, |app, cx| {
+                    if app.patch_preview_request == req
+                        && app.expanded_patch_id.as_deref() == Some(patch_id.as_str())
+                    {
+                        app.expanded_patch_preview = Some(CloudPatchPreviewState {
+                            patch_id,
+                            loading: false,
+                            lines: p.lines,
+                            total_lines: p.total_lines,
+                            truncated: p.truncated,
+                        });
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn confirm_delete_cloud_patch(&mut self, idx: usize, cx: &mut Context<Self>) {
         if let Some(cp) = self.cloud_patches.get(idx) {
             self.modal = ModalKind::ConfirmCloudDelete {
@@ -7363,6 +7686,8 @@ impl GitHedgehogApp {
                             app.cloud_patches.retain(|p| p.id != id);
                             if app.expanded_patch_id.as_deref() == Some(id.as_str()) {
                                 app.expanded_patch_id = None;
+                                app.expanded_patch_preview = None;
+                                app.patch_preview_request = uuid::Uuid::new_v4();
                             }
                             app.notify_toast(
                                 ToastKind::Info,

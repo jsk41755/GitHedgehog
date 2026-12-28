@@ -238,9 +238,7 @@ impl GitHedgehogApp {
                                         .border_color(if is_new_active { p.accent_blue } else { p.border })
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.active_main_tab = MainTab::Repository;
-                                            this.show_new_tab = true;
-                                            cx.notify();
+                                            this.open_new_tab(cx);
                                         }))
                                         .child(
                                             div()
@@ -276,9 +274,7 @@ impl GitHedgehogApp {
                                         "새 탭 — 프로젝트 드래그 앤 드롭, 열기, 클론 또는 생성",
                                     ))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_new_tab = true;
-                                        this.active_main_tab = MainTab::Repository;
-                                        cx.notify();
+                                        this.open_new_tab(cx);
                                     })),
                             ),
                         )
