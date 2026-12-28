@@ -176,6 +176,8 @@ jobs:
           if ($installProc.ExitCode -ne 0) {
             throw "Silent installer verification failed (exit=$($installProc.ExitCode))"
           }
+          $verifyFailed = $false
+          $uninstallErr = $null
           try {
             foreach ($expected in @("git-hedgehog.exe", "LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt", "README.md")) {
               if (-not (Test-Path (Join-Path $dest $expected))) {
@@ -187,23 +189,45 @@ jobs:
             Remove-Item -Force $out -ErrorAction SilentlyContinue
             $proc = Start-Process -FilePath $exe -ArgumentList "--version" -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $out
             $raw = if (Test-Path $out) { [string](Get-Content -Raw $out) } else { "" }
-            if ($proc.ExitCode -ne 0 -or $raw.Trim() -ne "git-hedgehog ${{ needs.prepare.outputs.clean_version }}") {
+            if ($proc.ExitCode -ne 0 -or $raw.Trim() -ne "git-hedgehog $cleanVer") {
               throw "Installed executable failed the version check (exit=$($proc.ExitCode), out='$($raw.Trim())')"
             }
+            $selfOut = Join-Path $env:RUNNER_TEMP "verify-windows-selfcheck.txt"
+            $selfErr = Join-Path $env:RUNNER_TEMP "verify-windows-selfcheck.err"
+            Remove-Item -Force $selfOut, $selfErr -ErrorAction SilentlyContinue
+            $selfProc = Start-Process -FilePath $exe -ArgumentList "--self-check" -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $selfOut -RedirectStandardError $selfErr
+            $selfStdout = if (Test-Path $selfOut) { [string](Get-Content -Raw $selfOut) } else { "" }
+            $selfStderr = if (Test-Path $selfErr) { [string](Get-Content -Raw $selfErr) } else { "" }
+            if ($selfProc.ExitCode -ne 0 -or $selfStdout.Trim() -ne "git-hedgehog $cleanVer self-check ok") {
+              throw "Installed executable failed --self-check (exit=$($selfProc.ExitCode), stdout='$($selfStdout.Trim())', stderr='$($selfStderr.Trim())')"
+            }
+          } catch {
+            $verifyFailed = $true
+            throw
           } finally {
             $unins = Join-Path $dest "unins000.exe"
-            if (Test-Path $unins) {
+            if (-not (Test-Path $unins)) {
+              $uninstallErr = "Expected Inno Setup uninstaller missing at $unins"
+            } else {
               $uninsProc = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -PassThru
-              if ($uninsProc.ExitCode -ne 0) {
-                Write-Warning "Silent uninstaller exited with code $($uninsProc.ExitCode)"
-              }
               # Inno Setup unins000.exe spawns a temp copy to remove itself; wait until cleanup completes.
-              $deadline = (Get-Date).AddSeconds(20)
+              $deadline = (Get-Date).AddSeconds(30)
               while ((Test-Path $dest) -and (Get-Date) -lt $deadline) {
                 Start-Sleep -Milliseconds 250
               }
+              if ($uninsProc.ExitCode -ne 0) {
+                $uninstallErr = "Silent uninstaller failed with exit code $($uninsProc.ExitCode)"
+              } elseif (Test-Path (Join-Path $dest "git-hedgehog.exe")) {
+                $uninstallErr = "Silent uninstaller left git-hedgehog.exe behind in $dest"
+              } elseif (Test-Path $dest) {
+                $leftover = (Get-ChildItem -Force $dest -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ", "
+                $uninstallErr = "Silent uninstaller did not remove install directory $dest (remaining: $leftover)"
+              }
             }
             Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
+            if (-not $verifyFailed -and $uninstallErr) {
+              throw $uninstallErr
+            }
           }
       - name: Attest Windows build provenance
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -287,7 +311,7 @@ jobs:
           Section: devel
           Priority: optional
           Architecture: amd64
-          Depends: git, libdbus-1-3, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, libwayland-client0, libstdc++6
+          Depends: ca-certificates, git, libdbus-1-3, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, libwayland-client0, libstdc++6
           Recommends: gnome-keyring | kwalletmanager, dbus-user-session
           Maintainer: GitHedgehog Contributors
           Description: Ultra-lightweight native Rust & GPUI Git GUI client
@@ -331,14 +355,25 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
           VERSION: ${{ needs.prepare.outputs.clean_version }}
         run: |
+          set -euo pipefail
           apt-get update
           apt-get install -y --no-install-recommends ./git-hedgehog_*_amd64.deb
+          dpkg -s ca-certificates >/dev/null
           git --version
+          if ldd /usr/bin/git-hedgehog | grep -q "not found"; then
+            ldd /usr/bin/git-hedgehog
+            echo "::error::Missing shared library dependency in packaged Linux binary"
+            exit 1
+          fi
           test "$(git-hedgehog --version)" = "git-hedgehog $VERSION"
+          test "$(git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
+          # Verify startup resilience even if CA certificates are absent on minimal hosts.
+          test "$(SSL_CERT_FILE=/nonexistent/ca.crt SSL_CERT_DIR=/nonexistent git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
           test -s /usr/share/doc/git-hedgehog/THIRD-PARTY-LICENSES.txt
           tar -xzf GitHedgehog-*-x86_64.tar.gz
           test -s ./git-hedgehog-*/THIRD-PARTY-LICENSES.txt
           test "$(./git-hedgehog-*/bin/git-hedgehog --version)" = "git-hedgehog $VERSION"
+          test "$(./git-hedgehog-*/bin/git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
 
   build-macos:
     needs: prepare
@@ -491,6 +526,7 @@ jobs:
             lipo "$BIN" -verify_arch "$ARCH"
             if [[ "$ARCH" == "$(uname -m)" ]]; then
               test "$("$BIN" --version)" = "git-hedgehog $CLEAN_VER"
+              test "$("$BIN" --self-check)" = "git-hedgehog $CLEAN_VER self-check ok"
             fi
           done
       - name: Attest macOS build provenance
@@ -507,8 +543,38 @@ jobs:
             dist/GitHedgehog-*-macos-arm64.zip
             dist/GitHedgehog-*-macos-x86_64.zip
 
+  verify-macos-arm64:
+    needs: [prepare, build-macos]
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-macos
+      - name: Verify Apple Silicon (arm64) app bundle and execute binary natively
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.clean_version }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          ZIP="$(ls GitHedgehog-*-macos-arm64.zip)"
+          VERIFY_DIR="$RUNNER_TEMP/verify-arm64"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          ditto -x -k "$ZIP" "$VERIFY_DIR"
+          UNPACKED="$VERIFY_DIR/GitHedgehog.app"
+          plutil -lint "$UNPACKED/Contents/Info.plist"
+          test -s "$UNPACKED/Contents/Resources/THIRD-PARTY-LICENSES.txt"
+          codesign --verify --deep --strict "$UNPACKED"
+          BIN="$UNPACKED/Contents/MacOS/git-hedgehog"
+          lipo "$BIN" -verify_arch arm64
+          test "$("$BIN" --version)" = "git-hedgehog $VERSION"
+          test "$("$BIN" --self-check)" = "git-hedgehog $VERSION self-check ok"
+
   publish-release:
-    needs: [prepare, build-windows, verify-linux, build-macos]
+    needs: [prepare, build-windows, verify-linux, build-macos, verify-macos-arm64]
     permissions:
       contents: write
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
