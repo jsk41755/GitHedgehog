@@ -477,13 +477,13 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                 DestructiveAction::RemoveWorktree {path, force: false} => (
                     l.t("Remove this worktree?", "이 작업 트리를 삭제할까요?"),
                     path.display().to_string(),
-                    l.t("Safely removes the worktree only if it has no uncommitted or untracked changes.",
-                        "커밋되지 않은 변경 사항이나 추적되지 않는 파일이 없을 때만 안전하게 삭제합니다.")),
+                    l.t("Safely removes the worktree only if it has no uncommitted, untracked, or ignored local files.",
+                        "커밋되지 않은 변경 사항, 추적되지 않는 파일, 또는 무시된(.gitignore) 로컬 파일이 없을 때만 안전하게 삭제합니다.")),
                 DestructiveAction::RemoveWorktree {path, force: true} => (
-                    l.t("Force remove dirty worktree?", "변경 사항이 있는 작업 트리를 강제 삭제할까요?"),
+                    l.t("Force remove dirty worktree?", "로컬 파일이 있는 작업 트리를 강제 삭제할까요?"),
                     path.display().to_string(),
-                    l.t("WARNING: This worktree contains uncommitted or untracked files. Force removing (--force) will permanently delete them and cannot be undone.",
-                        "경고: 이 작업 트리에 커밋되지 않은 변경 또는 추적되지 않는 파일이 있습니다. 강제 삭제(--force) 시 모든 파일이 영구 삭제되며 복구할 수 없습니다.")),
+                    l.t("WARNING: This worktree contains uncommitted, untracked, or ignored local files. Force removing (--force) will permanently delete them and cannot be undone.",
+                        "경고: 이 작업 트리에 커밋되지 않은 변경, 추적되지 않는 파일, 또는 무시된(.gitignore) 로컬 파일이 있습니다. 강제 삭제(--force) 시 모든 파일이 영구 삭제되며 복구할 수 없습니다.")),
                 DestructiveAction::CloseTabWithUnsavedEdits { name, count } => (
                     l.t("Close tab with unsaved edits?", "저장되지 않은 편집 내용이 있는 탭을 닫을까요?"),
                     match l {

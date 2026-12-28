@@ -5,6 +5,16 @@ use crate::models::{GitFlowConfig, RepoState};
 /// Native GitFlow implementation (does not require external `git-flow` plugin).
 pub struct GitFlow;
 
+/// Result of finishing a GitFlow branch, distinguishing merge/tag success from optional
+/// branch-deletion cleanup errors (e.g. when the branch is checked out in a linked worktree).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFlowFinishOutcome {
+    pub branch: String,
+    pub tag: Option<String>,
+    pub branch_deleted: bool,
+    pub cleanup_warning: Option<String>,
+}
+
 fn branch_exists(engine: &GitEngine, name: &str) -> bool {
     engine
         .run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")])
@@ -124,7 +134,11 @@ impl GitFlow {
         Ok(branch)
     }
 
-    pub fn finish_feature(engine: &GitEngine, name: &str, delete_branch: bool) -> Result<()> {
+    pub fn finish_feature(
+        engine: &GitEngine,
+        name: &str,
+        delete_branch: bool,
+    ) -> Result<GitFlowFinishOutcome> {
         ensure_clean_worktree(engine)?;
         let cfg = Self::read_config(engine);
         let clean = strip_prefix_trimmed(name, &cfg.feature_prefix);
@@ -147,10 +161,27 @@ impl GitFlow {
         }
         engine.checkout(&cfg.develop_branch)?;
         engine.merge(&branch, true)?;
-        if delete_branch {
-            engine.delete_branch(&branch, false)?;
-        }
-        Ok(())
+        let _ = verify_completed_gitflow_merge(engine, &branch, &cfg.develop_branch)?;
+        let (branch_deleted, cleanup_warning) = if delete_branch {
+            match engine.delete_branch(&branch, false) {
+                Ok(()) => (true, None),
+                Err(e) => (
+                    false,
+                    Some(format!(
+                        "Merged '{branch}' into '{}', but could not delete branch '{branch}': {e}",
+                        cfg.develop_branch
+                    )),
+                ),
+            }
+        } else {
+            (false, None)
+        };
+        Ok(GitFlowFinishOutcome {
+            branch,
+            tag: None,
+            branch_deleted,
+            cleanup_warning,
+        })
     }
 
     pub fn start_release(engine: &GitEngine, version: &str) -> Result<String> {
@@ -172,7 +203,7 @@ impl GitFlow {
         Ok(branch)
     }
 
-    pub fn finish_release(engine: &GitEngine, version: &str) -> Result<()> {
+    pub fn finish_release(engine: &GitEngine, version: &str) -> Result<GitFlowFinishOutcome> {
         ensure_clean_worktree(engine)?;
         let cfg = Self::read_config(engine);
         let clean = strip_prefix_trimmed(version, &cfg.release_prefix);
@@ -211,8 +242,21 @@ impl GitFlow {
         let _ = verify_completed_gitflow_merge(engine, &branch, &cfg.develop_branch)?;
 
         engine.create_tag(&tag, &master_merged_oid, Some(&format!("Release {tag}")))?;
-        engine.delete_branch(&branch, false)?;
-        Ok(())
+        let (branch_deleted, cleanup_warning) = match engine.delete_branch(&branch, false) {
+            Ok(()) => (true, None),
+            Err(e) => (
+                false,
+                Some(format!(
+                    "Merged and tagged '{tag}', but could not delete release branch '{branch}': {e}"
+                )),
+            ),
+        };
+        Ok(GitFlowFinishOutcome {
+            branch,
+            tag: Some(tag),
+            branch_deleted,
+            cleanup_warning,
+        })
     }
 
     pub fn start_hotfix(engine: &GitEngine, version: &str) -> Result<String> {
@@ -234,7 +278,7 @@ impl GitFlow {
         Ok(branch)
     }
 
-    pub fn finish_hotfix(engine: &GitEngine, version: &str) -> Result<()> {
+    pub fn finish_hotfix(engine: &GitEngine, version: &str) -> Result<GitFlowFinishOutcome> {
         ensure_clean_worktree(engine)?;
         let cfg = Self::read_config(engine);
         let clean = strip_prefix_trimmed(version, &cfg.hotfix_prefix);
@@ -273,8 +317,21 @@ impl GitFlow {
         let _ = verify_completed_gitflow_merge(engine, &branch, &cfg.develop_branch)?;
 
         engine.create_tag(&tag, &master_merged_oid, Some(&format!("Hotfix {tag}")))?;
-        engine.delete_branch(&branch, false)?;
-        Ok(())
+        let (branch_deleted, cleanup_warning) = match engine.delete_branch(&branch, false) {
+            Ok(()) => (true, None),
+            Err(e) => (
+                false,
+                Some(format!(
+                    "Merged and tagged '{tag}', but could not delete hotfix branch '{branch}': {e}"
+                )),
+            ),
+        };
+        Ok(GitFlowFinishOutcome {
+            branch,
+            tag: Some(tag),
+            branch_deleted,
+            cleanup_warning,
+        })
     }
 }
 

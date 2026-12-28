@@ -601,9 +601,11 @@ fn render_sidebar_row(
             let Some(b) = repo.refs.get(ref_idx) else {
                 return div().h(px(SIDEBAR_ROW_H)).into_any_element();
             };
-            let name = b.name.clone();
+            // Always pass the canonical `refs/remotes/<remote>/<branch>` ref so a local branch
+            // with the same short name (e.g. `origin/feature`) can never hijack remote checkout.
+            let checkout_target = b.full_name.clone();
+            let checkout_target_btn = b.full_name.clone();
             let name_focus = b.name.clone();
-            let name_co = b.name.clone();
             let oid_focus = b.oid.clone();
             let short_branch = b
                 .name
@@ -633,7 +635,7 @@ fn render_sidebar_row(
                 .on_click(move |ev: &ClickEvent, window, cx| {
                     v_row.update(cx, |this, cx| {
                         if ev.click_count() >= 2 {
-                            this.checkout_ref(&name, cx);
+                            this.checkout_ref(&checkout_target, cx);
                         } else {
                             this.focus_commit_by_oid(&oid_focus, &name_focus, window, cx);
                         }
@@ -679,7 +681,7 @@ fn render_sidebar_row(
                         .tooltip(l.t("Checkout remote branch", "원격 브랜치 체크아웃"))
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
-                            v_co.update(cx, |this, cx| this.checkout_ref(&name_co, cx));
+                            v_co.update(cx, |this, cx| this.checkout_ref(&checkout_target_btn, cx));
                         }),
                 )
                 .into_any_element()

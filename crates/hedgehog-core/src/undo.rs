@@ -27,6 +27,8 @@ pub enum UndoActionKind {
         branch_oid: String,
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        config_entries: Vec<(String, String)>,
     },
     Reset {
         prev_oid: String,
@@ -328,6 +330,7 @@ impl UndoActionKind {
                 branch_name,
                 branch_oid,
                 force,
+                config_entries,
             } => {
                 if redo {
                     let tip = engine.run_git(&[
@@ -345,6 +348,7 @@ impl UndoActionKind {
                     engine.run_git(&["branch", flag, "--", branch_name])?;
                 } else {
                     engine.run_git(&["branch", "--", branch_name, branch_oid])?;
+                    engine.restore_branch_config(config_entries)?;
                 }
             }
             Self::Reset {
@@ -600,6 +604,7 @@ mod tests {
                 branch_name: "restored".into(),
                 branch_oid,
                 force: false,
+                config_entries: Vec::new(),
             },
         );
         history.undo(&engine).unwrap();
@@ -647,6 +652,70 @@ mod tests {
         assert!(history.undo(&engine).is_err());
         assert_eq!(engine.read_working_file("file").unwrap(), "conflict\n");
         assert!(history.can_undo());
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn delete_branch_undo_restores_upstream_and_branch_config() {
+        let engine = repo();
+        engine.create_branch("feat/upstream", None, false).unwrap();
+        engine
+            .run_git(&["config", "--local", "branch.feat/upstream.remote", "origin"])
+            .unwrap();
+        engine
+            .run_git(&[
+                "config",
+                "--local",
+                "branch.feat/upstream.merge",
+                "refs/heads/feat/upstream",
+            ])
+            .unwrap();
+        engine
+            .run_git(&["config", "--local", "branch.feat/upstream.rebase", "true"])
+            .unwrap();
+
+        let deleted = engine
+            .delete_branch_with_metadata("feat/upstream", false)
+            .unwrap();
+        assert!(deleted.config_entries.len() >= 3);
+        assert!(
+            engine
+                .run_git(&["config", "--local", "--get", "branch.feat/upstream.remote"])
+                .is_err()
+        );
+
+        let mut history = UndoManager::new();
+        history.push(
+            "delete feat/upstream",
+            UndoActionKind::DeleteBranch {
+                branch_name: "feat/upstream".into(),
+                branch_oid: deleted.oid,
+                force: false,
+                config_entries: deleted.config_entries,
+            },
+        );
+        history.undo(&engine).unwrap();
+        assert_eq!(
+            engine
+                .run_git(&["config", "--local", "--get", "branch.feat/upstream.remote"])
+                .unwrap()
+                .trim(),
+            "origin"
+        );
+        assert_eq!(
+            engine
+                .run_git(&["config", "--local", "--get", "branch.feat/upstream.merge"])
+                .unwrap()
+                .trim(),
+            "refs/heads/feat/upstream"
+        );
+        assert_eq!(
+            engine
+                .run_git(&["config", "--local", "--get", "branch.feat/upstream.rebase"])
+                .unwrap()
+                .trim(),
+            "true"
+        );
         std::fs::remove_dir_all(engine.repo_path).unwrap();
     }
 }

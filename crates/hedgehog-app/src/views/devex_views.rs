@@ -2,7 +2,7 @@ use crate::state::{GitHedgehogApp, ModalKind};
 use crate::theme::format_relative_time_localized;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::theme::Theme;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -749,7 +749,25 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                     .child(preview_body),
                             )
                         })
-                })),
+                }))
+                .when(app.cloud_patches_has_more, |el| {
+                    el.child(
+                        h_flex().w_full().justify_center().pt_2().child(
+                            Button::new("cp-load-more")
+                                .secondary()
+                                .small()
+                                .disabled(app.loading_more_patches)
+                                .label(if app.loading_more_patches {
+                                    l.t("Loading more patches...", "패치 더 불러오는 중...")
+                                } else {
+                                    l.t("Load More Patches", "패치 더 불러오기")
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.load_more_cloud_patches(cx);
+                                })),
+                        ),
+                    )
+                }),
         )
 }
 

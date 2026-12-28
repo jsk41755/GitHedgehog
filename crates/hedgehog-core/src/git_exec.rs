@@ -20,6 +20,37 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Combined working-tree status + live HEAD snapshot returned by a single
+/// `git status --porcelain=v2 --branch -z -uall` invocation (avoids spawning
+/// separate `symbolic-ref` and `rev-parse` processes after every Stage/Unstage).
+#[derive(Debug, Clone, Default)]
+pub struct WorkingTreeAndHead {
+    pub status: WorkingTreeStatus,
+    pub head_branch: Option<String>,
+    pub head_oid: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+}
+
+/// Snapshot of repository Git config values read in a single `git config --list` call.
+#[derive(Debug, Clone, Default)]
+pub struct RepoConfigSnapshot {
+    pub gitflow_initialized: bool,
+    pub gitflow_config: GitFlowConfig,
+    pub user_name: String,
+    pub user_email: String,
+    pub signing_enabled: bool,
+    pub signing_format: String,
+}
+
+/// Captured live tip and per-branch local config (`branch.<name>.*`) saved
+/// right before deleting a branch so Undo can restore upstream tracking cleanly.
+#[derive(Debug, Clone)]
+pub struct DeletedBranchInfo {
+    pub oid: String,
+    pub config_entries: Vec<(String, String)>,
+}
+
 /// Core Git executable engine.
 /// Runs native `git` commands with zero console flash on Windows,
 /// machine-readable plumbing/porcelain flags, and optional ephemeral OAuth credentials.
@@ -306,6 +337,83 @@ impl GitEngine {
         (branch, oid)
     }
 
+    /// Reads repository config values (`user.*`, `gitflow.*`, `commit.gpgsign`, `gpg.format`)
+    /// in a single `git config --list` invocation so callers can run it in parallel with
+    /// [`Self::working_tree_status_with_head`] instead of spawning 4 sequential Git processes.
+    pub fn read_repo_config(&self) -> RepoConfigSnapshot {
+        let mut cfg = RepoConfigSnapshot {
+            signing_format: "openpgp".to_string(),
+            ..RepoConfigSnapshot::default()
+        };
+        if let Ok(cfg_out) = self.run_git(&["config", "--list"]) {
+            for line in cfg_out.lines() {
+                if let Some((key, val)) = line.split_once('=') {
+                    let v = val.trim();
+                    match key {
+                        "gitflow.branch.master" if !v.is_empty() => {
+                            cfg.gitflow_initialized = true;
+                            cfg.gitflow_config.master_branch = v.to_string();
+                        }
+                        "gitflow.branch.develop" if !v.is_empty() => {
+                            cfg.gitflow_config.develop_branch = v.to_string();
+                        }
+                        "gitflow.prefix.feature" => cfg.gitflow_config.feature_prefix = v.to_string(),
+                        "gitflow.prefix.release" => cfg.gitflow_config.release_prefix = v.to_string(),
+                        "gitflow.prefix.hotfix" => cfg.gitflow_config.hotfix_prefix = v.to_string(),
+                        "gitflow.prefix.versiontag" => cfg.gitflow_config.version_tag_prefix = v.to_string(),
+                        "user.name" => cfg.user_name = v.to_string(),
+                        "user.email" => cfg.user_email = v.to_string(),
+                        "commit.gpgsign" => {
+                            cfg.signing_enabled =
+                                matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
+                        }
+                        "gpg.format" if !v.is_empty() => {
+                            cfg.signing_format = v.to_string();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        cfg
+    }
+
+    /// Assembles a [`RepoSummary`] from a [`WorkingTreeAndHead`] status snapshot and
+    /// [`RepoConfigSnapshot`] without spawning additional `rev-parse` / `symbolic-ref` / `rev-list` commands.
+    pub fn build_summary(&self, head: &WorkingTreeAndHead, cfg: RepoConfigSnapshot) -> RepoSummary {
+        let name = self
+            .repo_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("repository")
+            .to_string();
+        let is_detached = head.head_branch.is_none() && head.head_oid.is_some();
+        let state = self.detect_repo_state();
+        let lfs_installed = is_git_lfs_installed(&self.git_binary);
+
+        RepoSummary {
+            path: self.repo_path.clone(),
+            name,
+            head_branch: head.head_branch.clone(),
+            head_oid: head.head_oid.clone(),
+            is_detached,
+            state,
+            ahead: if head.head_branch.is_some() { head.ahead } else { 0 },
+            behind: if head.head_branch.is_some() {
+                head.behind
+            } else {
+                0
+            },
+            gitflow_initialized: cfg.gitflow_initialized,
+            gitflow_config: cfg.gitflow_config,
+            lfs_installed,
+            user_name: cfg.user_name,
+            user_email: cfg.user_email,
+            signing_enabled: cfg.signing_enabled,
+            signing_format: cfg.signing_format,
+        }
+    }
+
     /// Reads repository summary (HEAD, branch, ahead/behind, state, GitFlow/LFS/signing config).
     pub fn summary(&self) -> Result<RepoSummary> {
         let name = self
@@ -331,44 +439,7 @@ impl GitEngine {
             (0, 0)
         };
         let state = self.detect_repo_state();
-
-        // Batch all repo config reads into a single `git config --list` spawn
-        let mut gitflow_initialized = false;
-        let mut gitflow_config = GitFlowConfig::default();
-        let mut user_name = String::new();
-        let mut user_email = String::new();
-        let mut signing_enabled = false;
-        let mut signing_format = "openpgp".to_string();
-        if let Ok(cfg_out) = self.run_git(&["config", "--list"]) {
-            for line in cfg_out.lines() {
-                if let Some((key, val)) = line.split_once('=') {
-                    let v = val.trim();
-                    match key {
-                        "gitflow.branch.master" if !v.is_empty() => {
-                            gitflow_initialized = true;
-                            gitflow_config.master_branch = v.to_string();
-                        }
-                        "gitflow.branch.develop" if !v.is_empty() => {
-                            gitflow_config.develop_branch = v.to_string();
-                        }
-                        "gitflow.prefix.feature" => gitflow_config.feature_prefix = v.to_string(),
-                        "gitflow.prefix.release" => gitflow_config.release_prefix = v.to_string(),
-                        "gitflow.prefix.hotfix" => gitflow_config.hotfix_prefix = v.to_string(),
-                        "gitflow.prefix.versiontag" => gitflow_config.version_tag_prefix = v.to_string(),
-                        "user.name" => user_name = v.to_string(),
-                        "user.email" => user_email = v.to_string(),
-                        "commit.gpgsign" => {
-                            signing_enabled =
-                                matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
-                        }
-                        "gpg.format" if !v.is_empty() => {
-                            signing_format = v.to_string();
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        let cfg = self.read_repo_config();
         let lfs_installed = is_git_lfs_installed(&self.git_binary);
 
         Ok(RepoSummary {
@@ -380,13 +451,13 @@ impl GitEngine {
             state,
             ahead,
             behind,
-            gitflow_initialized,
-            gitflow_config,
+            gitflow_initialized: cfg.gitflow_initialized,
+            gitflow_config: cfg.gitflow_config,
             lfs_installed,
-            user_name,
-            user_email,
-            signing_enabled,
-            signing_format,
+            user_name: cfg.user_name,
+            user_email: cfg.user_email,
+            signing_enabled: cfg.signing_enabled,
+            signing_format: cfg.signing_format,
         })
     }
 
@@ -692,6 +763,77 @@ impl GitEngine {
         Ok(commits)
     }
 
+    /// Loads up to `limit` commits starting from a specific revision (e.g. a branch/tag OID
+    /// older than the first 5,000 commits in `--all` history) with ref decorations attached.
+    pub fn load_commit_page_from_rev(
+        &self,
+        rev: &str,
+        limit: usize,
+        skip: usize,
+        preloaded_refs: Option<&[GitRef]>,
+    ) -> Result<Vec<CommitNode>> {
+        validate_non_flag(rev, "revision")?;
+        let owned_refs;
+        let all_refs: &[GitRef] = match preloaded_refs {
+            Some(r) => r,
+            None => {
+                owned_refs = self.list_refs().unwrap_or_default();
+                &owned_refs
+            }
+        };
+        let mut refs_by_oid: HashMap<&str, Vec<GitRef>> = HashMap::new();
+        for r in all_refs {
+            refs_by_oid.entry(r.oid.as_str()).or_default().push(r.clone());
+        }
+        let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s%x1f%b%x1e";
+        let limit_str = limit.to_string();
+        let skip_arg = format!("--skip={skip}");
+        let mut args = vec!["log", "--topo-order", "--no-show-signature", "-n", &limit_str];
+        if skip > 0 {
+            args.push(&skip_arg);
+        }
+        args.extend([format_arg, "--end-of-options", rev, "--"]);
+        let raw = self.run_git(&args)?;
+        let mut commits = Vec::new();
+        for record in raw.split('\x1e') {
+            let trimmed = record.trim_start_matches(['\n', '\r']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split('\x1f').collect();
+            if fields.len() < 8 {
+                continue;
+            }
+            let oid = fields[0].trim().to_string();
+            let short_oid = fields[1].trim().to_string();
+            let parents: Vec<String> = fields[2].split_whitespace().map(|s| s.to_string()).collect();
+            let author_name = fields[3].to_string();
+            let author_email = fields[4].to_string();
+            let timestamp = fields[5].trim().parse::<i64>().unwrap_or(0);
+            let subject = fields[6].to_string();
+            let body = fields[7].trim().to_string();
+            let refs = refs_by_oid.remove(oid.as_str()).unwrap_or_default();
+            commits.push(CommitNode {
+                oid,
+                short_oid,
+                parents,
+                author_name,
+                author_email,
+                timestamp,
+                subject,
+                body,
+                refs,
+                is_signed: false,
+                lane: 0,
+                color_idx: 0,
+                incoming_edges: Vec::new(),
+                outgoing_edges: Vec::new(),
+                max_lanes: 1,
+            });
+        }
+        Ok(commits)
+    }
+
     /// Reads the exact `(subject, body)` of `HEAD` directly from Git so Amend never reads
     /// a filtered search result when `HEAD` is absent from the current graph page.
     pub fn head_commit_message(&self) -> Result<Option<(String, String)>> {
@@ -829,75 +971,159 @@ impl GitEngine {
     /// NUL-separated paths are unquoted and preserve whitespace. Git emits
     /// the destination first and the source in a second field for renames.
     pub fn working_tree_status(&self) -> Result<WorkingTreeStatus> {
-        self.status_with_untracked("-uall")
+        self.working_tree_status_with_head().map(|res| res.status)
+    }
+
+    /// Reads working-tree file status AND live `HEAD` branch/OID/ahead/behind in ONE single
+    /// `git status --porcelain=v2 --branch -z -uall` invocation (cutting Stage refresh latency
+    /// nearly in half compared to running status + symbolic-ref + rev-parse separately).
+    pub fn working_tree_status_with_head(&self) -> Result<WorkingTreeAndHead> {
+        self.status_v2_with_untracked("-uall")
     }
 
     fn status_with_untracked(&self, untracked: &str) -> Result<WorkingTreeStatus> {
-        let bytes =
-            self.file_command(&["--no-optional-locks", "status", "--porcelain=v1", "-z", untracked])?;
+        self.status_v2_with_untracked(untracked).map(|res| res.status)
+    }
+
+    fn status_v2_with_untracked(&self, untracked: &str) -> Result<WorkingTreeAndHead> {
+        let bytes = self.file_command(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            untracked,
+        ])?;
         let out = std::str::from_utf8(&bytes)
             .map_err(|_| HedgehogError::Parse("Git status contains a non-UTF-8 path".into()))?;
-        let mut status = WorkingTreeStatus::default();
+        let mut res = WorkingTreeAndHead::default();
         let mut fields = out.split_terminator('\0');
         while let Some(line) = fields.next() {
-            let [x, y, b' ', ..] = line.as_bytes() else {
-                return Err(HedgehogError::Parse("Invalid Git status entry".into()));
-            };
-            let (x, y) = (*x as char, *y as char);
-            let path = line[3..].to_owned();
-            let old_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-                let source = fields
-                    .next()
-                    .ok_or_else(|| HedgehogError::Parse("Missing rename source".into()))?;
-                Some(source.to_owned())
-            } else {
-                None
-            };
-
-            // Conflict combinations: DD, AU, UD, UA, DU, AA, UU
-            if matches!(
-                (x, y),
-                ('D', 'D') | ('A', 'U') | ('U', 'D') | ('U', 'A') | ('D', 'U') | ('A', 'A') | ('U', 'U')
-            ) {
-                status.conflicted.push(FileChange {
-                    path,
-                    old_path,
-                    kind: FileChangeKind::Unmerged,
-                    staged: false,
-                });
+            if let Some(oid) = line.strip_prefix("# branch.oid ") {
+                let trimmed = oid.trim();
+                if !trimmed.is_empty() && trimmed != "(initial)" {
+                    res.head_oid = Some(trimmed.to_owned());
+                }
                 continue;
             }
-
-            if x == '?' && y == '?' {
-                status.unstaged.push(FileChange {
-                    path,
+            if let Some(head) = line.strip_prefix("# branch.head ") {
+                let trimmed = head.trim();
+                if !trimmed.is_empty() && trimmed != "(detached)" {
+                    res.head_branch = Some(trimmed.to_owned());
+                }
+                continue;
+            }
+            if let Some(ab) = line.strip_prefix("# branch.ab ") {
+                let mut parts = ab.split_whitespace();
+                if let Some(a) = parts.next().and_then(|s| s.strip_prefix('+')) {
+                    res.ahead = a.parse().unwrap_or(0);
+                }
+                if let Some(b) = parts.next().and_then(|s| s.strip_prefix('-')) {
+                    res.behind = b.parse().unwrap_or(0);
+                }
+                continue;
+            }
+            if line.starts_with("# ") || line.starts_with("! ") {
+                continue;
+            }
+            if let Some(path) = line.strip_prefix("? ") {
+                res.status.unstaged.push(FileChange {
+                    path: path.to_owned(),
                     old_path: None,
                     kind: FileChangeKind::Untracked,
                     staged: false,
                 });
                 continue;
             }
-
-            if x != ' ' && x != '?' {
-                status.staged.push(FileChange {
-                    path: path.clone(),
-                    old_path: old_path.clone(),
-                    kind: char_to_change_kind(x),
-                    staged: true,
-                });
-            }
-
-            if y != ' ' && y != '?' {
-                status.unstaged.push(FileChange {
-                    path,
-                    old_path,
-                    kind: char_to_change_kind(y),
+            if line.starts_with("u ") {
+                let mut parts = line.splitn(11, ' ');
+                let Some(path) = parts.nth(10) else {
+                    return Err(HedgehogError::Parse("Invalid Git unmerged status entry".into()));
+                };
+                res.status.conflicted.push(FileChange {
+                    path: path.to_owned(),
+                    old_path: None,
+                    kind: FileChangeKind::Unmerged,
                     staged: false,
                 });
+                continue;
             }
+            if line.starts_with("1 ") {
+                let mut parts = line.splitn(9, ' ');
+                let _ = parts.next();
+                let Some(xy) = parts.next() else {
+                    return Err(HedgehogError::Parse("Invalid Git ordinary status entry".into()));
+                };
+                let Some(path) = parts.nth(6) else {
+                    return Err(HedgehogError::Parse("Invalid Git ordinary status path".into()));
+                };
+                let xy_bytes = xy.as_bytes();
+                if xy_bytes.len() != 2 {
+                    return Err(HedgehogError::Parse("Invalid Git status XY code".into()));
+                }
+                let (x, y) = (xy_bytes[0] as char, xy_bytes[1] as char);
+                if x != '.' {
+                    res.status.staged.push(FileChange {
+                        path: path.to_owned(),
+                        old_path: None,
+                        kind: char_to_change_kind(x),
+                        staged: true,
+                    });
+                }
+                if y != '.' {
+                    res.status.unstaged.push(FileChange {
+                        path: path.to_owned(),
+                        old_path: None,
+                        kind: char_to_change_kind(y),
+                        staged: false,
+                    });
+                }
+                continue;
+            }
+            if line.starts_with("2 ") {
+                let mut parts = line.splitn(10, ' ');
+                let _ = parts.next();
+                let Some(xy) = parts.next() else {
+                    return Err(HedgehogError::Parse("Invalid Git rename status entry".into()));
+                };
+                let Some(path) = parts.nth(7) else {
+                    return Err(HedgehogError::Parse("Invalid Git rename status path".into()));
+                };
+                let orig_path = fields
+                    .next()
+                    .ok_or_else(|| HedgehogError::Parse("Missing rename source".into()))?
+                    .to_owned();
+                let xy_bytes = xy.as_bytes();
+                if xy_bytes.len() != 2 {
+                    return Err(HedgehogError::Parse("Invalid Git rename XY code".into()));
+                }
+                let (x, y) = (xy_bytes[0] as char, xy_bytes[1] as char);
+                if x != '.' {
+                    res.status.staged.push(FileChange {
+                        path: path.to_owned(),
+                        old_path: Some(orig_path.clone()),
+                        kind: char_to_change_kind(x),
+                        staged: true,
+                    });
+                }
+                if y != '.' {
+                    res.status.unstaged.push(FileChange {
+                        path: path.to_owned(),
+                        old_path: if matches!(y, 'R' | 'C') {
+                            Some(orig_path)
+                        } else {
+                            None
+                        },
+                        kind: char_to_change_kind(y),
+                        staged: false,
+                    });
+                }
+                continue;
+            }
+            return Err(HedgehogError::Parse("Invalid Git status entry".into()));
         }
 
-        Ok(status)
+        Ok(res)
     }
 
     // --- Staging & Diff ---
@@ -1523,6 +1749,7 @@ impl GitEngine {
 
     pub fn checkout(&self, target: &str) -> Result<()> {
         validate_non_flag(target, "checkout target")?;
+        self.check_ignored_file_conflicts(target)?;
         // Without the final separator Git may restore a same-named working
         // file if a branch disappeared after the sidebar was populated.
         self.run_git(&["checkout", target, "--"])?;
@@ -1536,6 +1763,7 @@ impl GitEngine {
         }
         if checkout {
             if let Some(sp) = start_point {
+                self.check_ignored_file_conflicts(sp)?;
                 self.run_git(&["checkout", "-b", name, sp, "--"])?;
             } else {
                 self.run_git(&["checkout", "-b", name])?;
@@ -1549,20 +1777,67 @@ impl GitEngine {
     }
 
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<()> {
-        self.delete_branch_returning_oid(name, force).map(|_| ())
+        self.delete_branch_with_metadata(name, force).map(|_| ())
     }
 
     /// Resolves the live branch tip OID immediately before deletion so Undo always restores
     /// the exact commit that was deleted (even if the branch advanced after the UI snapshot).
     pub fn delete_branch_returning_oid(&self, name: &str, force: bool) -> Result<String> {
+        self.delete_branch_with_metadata(name, force).map(|info| info.oid)
+    }
+
+    /// Deletes a local branch and returns both its live tip OID and all local `branch.<name>.*`
+    /// configuration entries (upstream remote, merge target, pushRemote, rebase, description)
+    /// so Undo can restore the branch completely.
+    pub fn delete_branch_with_metadata(&self, name: &str, force: bool) -> Result<DeletedBranchInfo> {
         validate_non_flag(name, "branch name")?;
         let live_oid = self
             .run_git(&["show-ref", "--verify", "--hash", &format!("refs/heads/{name}")])?
             .trim()
             .to_string();
+        let config_entries = self.read_local_branch_config(name);
         let flag = if force { "-D" } else { "-d" };
         self.run_git(&["branch", flag, "--", name])?;
-        Ok(live_oid)
+        Ok(DeletedBranchInfo {
+            oid: live_oid,
+            config_entries,
+        })
+    }
+
+    fn read_local_branch_config(&self, branch_name: &str) -> Vec<(String, String)> {
+        let escaped = escape_git_config_regex(branch_name);
+        let pattern = format!("^branch\\.{escaped}\\.");
+        let mut cmd = base_command(&self.git_binary);
+        cmd.current_dir(&self.repo_path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["config", "--local", "--null", "--get-regexp", &pattern]);
+        let Ok(output) = cmd.output() else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let Ok(raw) = std::str::from_utf8(&output.stdout) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for record in raw.split('\0').filter(|s| !s.is_empty()) {
+            if let Some((key, val)) = record.split_once('\n') {
+                entries.push((key.to_owned(), val.to_owned()));
+            }
+        }
+        entries
+    }
+
+    /// Restores previously captured local `branch.<name>.*` configuration entries (used by Undo).
+    pub fn restore_branch_config(&self, entries: &[(String, String)]) -> Result<()> {
+        for (key, value) in entries {
+            if !key.starts_with("branch.") || key.contains(['\0', '\r', '\n']) {
+                continue;
+            }
+            self.run_git(&["config", "--local", "--add", "--", key, value])?;
+        }
+        Ok(())
     }
 
     pub fn rename_branch(&self, old_name: &str, new_name: &str) -> Result<()> {
@@ -1612,6 +1887,7 @@ impl GitEngine {
                 branch.to_string()
             }
         };
+        self.check_ignored_file_conflicts(&resolved)?;
         let mut args = vec!["merge", "--no-edit", "--commit", "--no-squash"];
         if no_ff {
             args.push("--no-ff");
@@ -1681,12 +1957,17 @@ impl GitEngine {
             .unwrap_or_else(|| "origin".to_string());
         let use_github_auth = self.remote_uses_github_https(&tracking_remote, false);
         match mode {
-            // Explicitly pass `--no-rebase` so `pull.rebase=true` in user config never overrides Merge/FF-only.
-            PullMode::Merge => self.run_git_network_for(&["pull", "--no-rebase"], use_github_auth),
+            // Explicitly pass `--no-rebase --no-squash --commit` so `pull.rebase=true` or
+            // `branch.<name>.mergeoptions=--squash/--no-commit` never override Merge/FF-only.
+            PullMode::Merge => self.run_git_network_for(
+                &["pull", "--no-rebase", "--no-squash", "--commit"],
+                use_github_auth,
+            ),
             PullMode::Rebase => self.run_git_network_for(&["pull", "--rebase"], use_github_auth),
-            PullMode::FastForwardOnly => {
-                self.run_git_network_for(&["pull", "--no-rebase", "--ff-only"], use_github_auth)
-            }
+            PullMode::FastForwardOnly => self.run_git_network_for(
+                &["pull", "--no-rebase", "--ff-only", "--no-squash", "--commit"],
+                use_github_auth,
+            ),
         }
     }
 
@@ -1695,6 +1976,35 @@ impl GitEngine {
     /// file in `target_rev`). Git protects untracked non-ignored files during checkout/merge,
     /// but overwrites ignored files unless explicitly guarded beforehand.
     fn check_ignored_file_conflicts(&self, target_rev: &str) -> Result<()> {
+        // Resolve `target_rev` to an unambiguous commit OID first, matching `git checkout`'s
+        // branch-over-tag precedence for unqualified names; if it is not a valid commit ref
+        // (e.g. a deleted branch), let Git itself return the standard ref-not-found error.
+        let resolved_oid = if !target_rev.starts_with("refs/") {
+            self.run_git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("refs/heads/{target_rev}^{{commit}}"),
+            ])
+            .ok()
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.run_git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{target_rev}^{{commit}}"),
+            ])
+            .ok()
+        });
+        let Some(target_oid_raw) = resolved_oid else {
+            return Ok(());
+        };
+        let target_oid = target_oid_raw.trim();
         let has_head = self
             .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
             .is_ok();
@@ -1705,10 +2015,11 @@ impl GitEngine {
                 "--diff-filter=ACMRT",
                 "-z",
                 "HEAD",
-                target_rev,
+                target_oid,
+                "--",
             ])?
         } else {
-            self.run_git(&["ls-tree", "-r", "--name-only", "-z", target_rev])?
+            self.run_git(&["ls-tree", "-r", "--name-only", "-z", target_oid, "--"])?
         };
 
         let mut seen = std::collections::HashSet::new();
@@ -1819,7 +2130,7 @@ impl GitEngine {
                 String::new()
             };
             return Err(HedgehogError::InvalidOperation(format!(
-                "Cannot check out PR because ignored local file(s) would be overwritten: {}{suffix}. Move or back them up first.",
+                "Cannot switch because ignored local file(s) would be overwritten: {}{suffix}. Move or back them up first.",
                 shown.join(", ")
             )));
         }
@@ -1885,7 +2196,18 @@ impl GitEngine {
                     if current_head.as_deref() != Some(local_full_ref.as_str()) {
                         self.run_git(&["checkout", &local_branch, "--"])?;
                     }
-                    self.run_git(&["merge", "--ff-only", &fetched_oid])?;
+                    // Explicitly override `branch.<name>.mergeoptions` (`--squash` / `--no-commit`)
+                    // and verify HEAD actually advanced to `fetched_oid`.
+                    self.run_git(&["merge", "--ff-only", "--no-squash", "--commit", &fetched_oid])?;
+                    let live_head = self
+                        .run_git(&["rev-parse", "--verify", "HEAD"])?
+                        .trim()
+                        .to_string();
+                    if live_head != fetched_oid || self.detect_repo_state() != RepoState::Clean {
+                        return Err(HedgehogError::InvalidOperation(format!(
+                            "Failed to advance '{local_branch}' to PR #{pr_number} ({fetched_oid}). Check branch merge options and working tree state."
+                        )));
+                    }
                 } else {
                     return Err(HedgehogError::InvalidOperation(format!(
                         "Local branch '{local_branch}' has diverged from PR #{pr_number} (may contain local commits or the PR was force-pushed). Rename or delete '{local_branch}' before checking out the updated PR."
@@ -2273,6 +2595,36 @@ impl GitEngine {
         if force {
             self.run_git(&["worktree", "remove", "--force", "--", &p])
         } else {
+            // `git worktree remove` without `--force` treats a worktree with ONLY `.gitignore`d
+            // untracked files as clean and permanently deletes those local files. Guard them!
+            if path.is_dir() {
+                let mut cmd = base_command(&self.git_binary);
+                cmd.current_dir(path).env("GIT_TERMINAL_PROMPT", "0").args([
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                ]);
+                if let Ok(output) = cmd.output()
+                    && output.status.success()
+                {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let ignored: Vec<&str> = stdout.split('\0').filter(|s| !s.is_empty()).collect();
+                    if !ignored.is_empty() {
+                        let shown: Vec<&str> = ignored.iter().copied().take(5).collect();
+                        let suffix = if ignored.len() > 5 {
+                            format!(" (+{} more)", ignored.len() - 5)
+                        } else {
+                            String::new()
+                        };
+                        return Err(HedgehogError::InvalidOperation(format!(
+                            "Worktree contains ignored local file(s) that would be permanently deleted: {}{suffix}. Back them up or use --force to remove anyway.",
+                            shown.join(", ")
+                        )));
+                    }
+                }
+            }
             self.run_git(&["worktree", "remove", "--", &p])
         }
     }
@@ -2302,6 +2654,18 @@ impl GitEngine {
                 .is_ok_and(|s| s.contains("git-lfs"))
             {
                 return true;
+            }
+        }
+        // Check tracked subdirectory `.gitattributes` via index-only `ls-files --cached` (~5ms,
+        // never walks the worktree). Use `run_git` (not `file_command`) so `:(glob)` is honored.
+        if let Ok(out) = self.run_git(&["ls-files", "--cached", "-z", "--", ":(glob)**/.gitattributes"]) {
+            for rel in out
+                .split('\0')
+                .filter(|s| !s.is_empty() && *s != ".gitattributes")
+            {
+                if std::fs::read_to_string(self.repo_path.join(rel)).is_ok_and(|s| s.contains("filter=lfs")) {
+                    return true;
+                }
             }
         }
         false
@@ -2782,6 +3146,20 @@ fn validate_remote_inputs(name: &str, url: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn escape_git_config_regex(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn validate_non_flag(value: &str, label: &str) -> Result<()> {

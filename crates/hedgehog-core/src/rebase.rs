@@ -97,16 +97,18 @@ fn validate_plan(engine: &GitEngine, onto: &str, items: &[RebaseTodoItem]) -> Re
 
 // Git invokes these fixed shell commands using its own shell on all platforms,
 // including Git for Windows. User text is never interpolated into a command.
-// Keep the messages in Git's per-worktree rebase directory, which survives
-// edit/conflict stops and is cleaned by Git on completion or abort.
+// Store compact filenames (`hm/i`, `hm/<n>`, `hc`) inside Git's per-worktree rebase
+// directory — shorter than Git's own `git-rebase-todo` — so long Windows repository
+// paths never trip MAX_PATH (260-char) limits while still surviving edit/conflict stops.
 const SEQUENCE_EDITOR: &str = r#"sh -c '
 set -eu
 dir=$(dirname "$1")
-cp -R "$HEDGEHOG_PLAN/messages" "$dir/hedgehog-messages"
-if [ -f "$HEDGEHOG_PLAN/comment_char" ]; then
-    cp "$HEDGEHOG_PLAN/comment_char" "$dir/hedgehog-comment-char"
+rm -rf "$dir/hm"
+cp -R "$HEDGEHOG_PLAN/hm" "$dir/hm"
+if [ -f "$HEDGEHOG_PLAN/hc" ]; then
+    cp "$HEDGEHOG_PLAN/hc" "$dir/hc"
 fi
-cp "$HEDGEHOG_PLAN/todo" "$1"
+cp "$HEDGEHOG_PLAN/t" "$1"
 ' --"#;
 
 // Only reword actions get a replacement message. Squash and conflict commits
@@ -114,12 +116,21 @@ cp "$HEDGEHOG_PLAN/todo" "$1"
 const MESSAGE_EDITOR: &str = r#"sh -c '
 set -eu
 dir=$(git rev-parse --git-path rebase-merge)
-test -d "$dir/hedgehog-messages" || exit 0
+test -f "$dir/hm/i" || exit 0
 tail -n 1 "$dir/done" | while read -r action oid rest
 do
     test "$action" = reword || exit 0
     case "$oid" in ""|*[!0-9a-f]*) exit 1 ;; esac
-    cp "$dir/hedgehog-messages/$oid" "$1"
+    idx=""
+    while read -r moid midx
+    do
+        if [ "$moid" = "$oid" ]; then
+            idx="$midx"
+            break
+        fi
+    done < "$dir/hm/i"
+    test -n "$idx" || exit 1
+    cp "$dir/hm/$idx" "$1"
 done
 ' --"#;
 
@@ -163,7 +174,8 @@ pub fn execute_interactive_rebase_for_head(
     ])?;
     let onto = base.trim();
     validate_plan(engine, onto, items)?;
-    let path = std::env::temp_dir().join(format!("hedgehog_rebase_{}", uuid::Uuid::new_v4()));
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let path = std::env::temp_dir().join(format!("hhr_{short_id}"));
     let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     let builder = {
@@ -174,9 +186,10 @@ pub fn execute_interactive_rebase_for_head(
     };
     builder.create(&path)?;
     let plan = PlanDir(path);
-    let messages = plan.0.join("messages");
+    let messages = plan.0.join("hm");
     std::fs::create_dir(&messages)?;
     let mut todo = String::new();
+    let mut msg_index = String::new();
     let mut reword_contents: Vec<(String, String)> = Vec::new();
     for item in items {
         // A validated OID and a fixed keyword suffice. Commit text does not
@@ -197,23 +210,25 @@ pub fn execute_interactive_rebase_for_head(
             } else {
                 format!("{subject}\n\n{body}")
             };
-            std::fs::write(messages.join(&item.oid), &content)?;
+            let idx = reword_contents.len();
+            std::fs::write(messages.join(idx.to_string()), &content)?;
+            msg_index.push_str(&format!("{} {idx}\n", item.oid));
             reword_contents.push((item.oid.clone(), content));
         }
     }
-    // Keep Git's default comment stripping (so squash/conflict `#` templates are cleaned up),
-    // and pick an alternate `core.commentChar` only when a reword message starts with `#`.
-    let custom_comment_char = pick_safe_comment_char(&reword_contents);
-    if let Some(ch) = custom_comment_char {
-        std::fs::write(plan.0.join("comment_char"), ch.to_string())?;
-    }
-    std::fs::write(plan.0.join("todo"), todo)?;
+    std::fs::write(messages.join("i"), &msg_index)?;
+    // Always override `core.commentChar` explicitly with a character guaranteed NOT to start any
+    // reword line, so a user's custom `core.commentChar` (e.g. `;` or `auto`) can never strip a
+    // reword subject while squash/conflict template comments are still cleaned up normally.
+    let safe_comment_char = pick_safe_comment_char(&reword_contents);
+    std::fs::write(plan.0.join("hc"), safe_comment_char.to_string())?;
+    std::fs::write(plan.0.join("t"), todo)?;
     let mut cmd = base_command(engine.git_binary());
     cmd.env("HEDGEHOG_PLAN", &plan.0)
-        .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR);
-    if let Some(ch) = custom_comment_char {
-        cmd.args(["-c", &format!("core.commentChar={ch}")]);
-    }
+        .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
+        .args(["-c", &format!("core.commentChar={safe_comment_char}")]);
+    #[cfg(target_os = "windows")]
+    cmd.args(["-c", "core.longpaths=true"]);
     cmd.args([
         "-c",
         "rebase.abbreviateCommands=false",
@@ -229,35 +244,59 @@ pub fn execute_interactive_rebase_for_head(
     run_rebase(engine, cmd)
 }
 
-fn pick_safe_comment_char(messages: &[(String, String)]) -> Option<char> {
-    let needs_override = messages
-        .iter()
-        .any(|(_, msg)| msg.lines().any(|line| line.starts_with('#')));
-    if !needs_override {
-        return None;
-    }
-    [';', '@', '!', '$', '%', '^', '&', '|', ':']
-        .into_iter()
-        .find(|&candidate| {
-            !messages
-                .iter()
-                .any(|(_, msg)| msg.lines().any(|line| line.starts_with(candidate)))
-        })
+fn pick_safe_comment_char(messages: &[(String, String)]) -> char {
+    [
+        '#', ';', '@', '!', '$', '%', '^', '&', '|', ':', '~', '+', '=', '?', '*', '`', ',', '.',
+    ]
+    .into_iter()
+    .find(|&candidate| {
+        !messages
+            .iter()
+            .any(|(_, msg)| msg.lines().any(|line| line.starts_with(candidate)))
+    })
+    .unwrap_or('#')
 }
 
 fn saved_comment_char(engine: &GitEngine) -> Option<char> {
-    let raw = std::fs::read_to_string(
-        engine
-            .git_dir()
-            .join("rebase-merge")
-            .join("hedgehog-comment-char"),
-    )
-    .ok()?;
+    let raw = engine
+        .run_git(&["rev-parse", "--git-path", "rebase-merge/hc"])
+        .ok()
+        .and_then(|rel| {
+            let p = engine.repo_path.join(rel.trim());
+            read_text_long_path(&p).ok()
+        })
+        .or_else(|| read_text_long_path(&engine.git_dir().join("rebase-merge").join("hc")).ok())
+        .or_else(|| {
+            read_text_long_path(
+                &engine
+                    .git_dir()
+                    .join("rebase-merge")
+                    .join("hedgehog-comment-char"),
+            )
+            .ok()
+        })?;
     let ch = raw.trim().chars().next()?;
     if raw.trim().chars().count() == 1 && !ch.is_control() && !ch.is_whitespace() {
         Some(ch)
     } else {
         None
+    }
+}
+
+fn read_text_long_path(path: &std::path::Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        #[cfg(target_os = "windows")]
+        Err(_) => {
+            let s = path.to_string_lossy();
+            if !s.starts_with(r"\\?\") && path.is_absolute() {
+                std::fs::read_to_string(format!(r"\\?\{s}"))
+            } else {
+                std::fs::read_to_string(path)
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        Err(e) => Err(e),
     }
 }
 
@@ -281,6 +320,8 @@ pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
     if let Some(ch) = saved_comment_char(engine) {
         cmd.args(["-c", &format!("core.commentChar={ch}")]);
     }
+    #[cfg(target_os = "windows")]
+    cmd.args(["-c", "core.longpaths=true"]);
     cmd.args(["rebase", "--continue"]);
     run_rebase(engine, cmd)
 }
@@ -290,11 +331,16 @@ pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
     if let Some(ch) = saved_comment_char(engine) {
         cmd.args(["-c", &format!("core.commentChar={ch}")]);
     }
+    #[cfg(target_os = "windows")]
+    cmd.args(["-c", "core.longpaths=true"]);
     cmd.args(["rebase", "--skip"]);
     run_rebase(engine, cmd)
 }
 
 pub fn rebase_abort(engine: &GitEngine) -> Result<String> {
+    #[cfg(target_os = "windows")]
+    return engine.run_git(&["-c", "core.longpaths=true", "rebase", "--abort"]);
+    #[cfg(not(target_os = "windows"))]
     engine.run_git(&["rebase", "--abort"])
 }
 
@@ -418,5 +464,49 @@ mod tests {
             "Git template comments leaked into squashed commit: {msg:?}"
         );
         std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn reword_preserves_custom_comment_char_and_succeeds_in_long_repo_path() {
+        // Build a nested repository path (~210+ chars) so `<repo>/.git/rebase-merge/hedgehog-messages/<40-sha>`
+        // would have exceeded Windows MAX_PATH (260 chars), verifying compact rebase files work cleanly.
+        let base = std::env::temp_dir().join(format!(
+            "hhr_lp_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let mut deep = base.clone();
+        while deep.to_string_lossy().len() < 195 {
+            deep.push("nested_segment_for_long_path");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let engine = GitEngine::init_repo(&deep, "main").unwrap();
+        for (key, value) in [
+            ("user.name", "Hedgehog CI"),
+            ("user.email", "ci@git-hedgehog.app"),
+            ("commit.gpgSign", "false"),
+            ("core.commentChar", ";"),
+        ] {
+            engine.run_git(&["config", key, value]).unwrap();
+        }
+        for i in 1..=3 {
+            std::fs::write(engine.repo_path.join(format!("f{i}.txt")), format!("v{i}\n")).unwrap();
+            engine.stage_all().unwrap();
+            engine.commit(&format!("commit {i}"), false, false).unwrap();
+        }
+
+        let mut items = plan_interactive_rebase(&engine, "HEAD~2").unwrap();
+        items[0].action = RebaseAction::Reword;
+        // Subject starts with the user's custom `core.commentChar` (`;`)!
+        items[0].new_message = Some("; keep semicolon subject".into());
+        execute_interactive_rebase(&engine, "HEAD~2", &items).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+        let subj = engine
+            .run_git(&["log", "-1", "--format=%s", "HEAD~1"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(subj, "; keep semicolon subject");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

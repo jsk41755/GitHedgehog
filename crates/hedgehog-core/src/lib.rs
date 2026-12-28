@@ -11,8 +11,8 @@ pub mod undo;
 pub mod watcher;
 
 pub use error::{HedgehogError, Result};
-pub use git_exec::GitEngine;
-pub use gitflow::GitFlow;
+pub use git_exec::{DeletedBranchInfo, GitEngine, RepoConfigSnapshot, WorkingTreeAndHead};
+pub use gitflow::{GitFlow, GitFlowFinishOutcome};
 pub use graph::{CommitGraphRow, PagedCommitHistory};
 pub use models::*;
 pub use undo::{UndoActionKind, UndoManager};
@@ -1219,6 +1219,207 @@ mod integration_tests {
 
         std::fs::remove_dir_all(&peer_dir).unwrap();
         std::fs::remove_dir_all(&origin_path).unwrap();
+        std::fs::remove_dir_all(&engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn worktree_ignored_guard_pr_squash_override_status_v2_and_subdir_lfs() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(engine.repo_path.join("base.txt"), "v1\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("initial", false, false).unwrap();
+
+        // 1. Safe worktree removal must NOT delete `.gitignore`d local files
+        let wt_dir = std::env::temp_dir().join(format!("hedgehog_wt_ign_{}", uuid::Uuid::new_v4()));
+        engine.add_worktree(&wt_dir, "wt-branch", true).unwrap();
+        std::fs::write(wt_dir.join(".env"), "WT_SECRET=1\n").unwrap();
+        let wt_err = engine.remove_worktree(&wt_dir, false).unwrap_err();
+        assert!(wt_err.to_string().contains(".env"), "got: {wt_err}");
+        assert_eq!(
+            std::fs::read_to_string(wt_dir.join(".env")).unwrap(),
+            "WT_SECRET=1\n",
+            "ignored file inside worktree must remain intact after rejected safe removal"
+        );
+        // Explicit force removal succeeds
+        engine.remove_worktree(&wt_dir, true).unwrap();
+        assert!(!wt_dir.exists());
+
+        // 2. Normal checkout also protects `.gitignore`d local files
+        engine.create_branch("tracks-env", None, true).unwrap();
+        std::fs::write(engine.repo_path.join(".env"), "FROM_BRANCH=1\n").unwrap();
+        engine.run_git(&["add", "-f", ".env"]).unwrap();
+        engine.commit("track .env", false, false).unwrap();
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join(".env"), "MY_LOCAL=keep\n").unwrap();
+        let co_err = engine.checkout("tracks-env").unwrap_err();
+        assert!(co_err.to_string().contains(".env"), "got: {co_err}");
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join(".env")).unwrap(),
+            "MY_LOCAL=keep\n"
+        );
+        std::fs::remove_file(engine.repo_path.join(".env")).unwrap();
+
+        // 3. PR fast-forward update must advance HEAD even if branch mergeoptions has --squash
+        let origin_path = std::env::temp_dir().join(format!("hedgehog_sq_origin_{}", uuid::Uuid::new_v4()));
+        let peer_dir = std::env::temp_dir().join(format!("hedgehog_sq_peer_{}", uuid::Uuid::new_v4()));
+        engine
+            .run_git(&["init", "--bare", "-b", "main", origin_path.to_str().unwrap()])
+            .unwrap();
+        engine
+            .add_remote("origin", origin_path.to_str().unwrap())
+            .unwrap();
+        engine.push_branch("origin", "main", "main", true).unwrap();
+        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir, None).unwrap();
+        let peer = GitEngine::open(&peer_dir).unwrap();
+        peer.run_git(&["config", "user.name", "Peer"]).unwrap();
+        peer.run_git(&["config", "user.email", "peer@git-hedgehog.app"])
+            .unwrap();
+        peer.run_git(&["config", "commit.gpgSign", "false"]).unwrap();
+        peer.create_branch("pr-sq", None, true).unwrap();
+        std::fs::write(peer_dir.join("pr.txt"), "v1\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("pr commit 1", false, false).unwrap();
+        peer.run_git(&["push", "origin", "HEAD:refs/pull/88/head"])
+            .unwrap();
+        engine.checkout_pull_request("origin", 88).unwrap();
+        engine
+            .run_git(&["config", "--local", "branch.pr/88.mergeoptions", "--squash"])
+            .unwrap();
+        std::fs::write(peer_dir.join("pr.txt"), "v2\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("pr commit 2", false, false).unwrap();
+        let pr_v2_oid = peer.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        peer.run_git(&["push", "origin", "HEAD:refs/pull/88/head"])
+            .unwrap();
+        engine.checkout_pull_request("origin", 88).unwrap();
+        assert_eq!(
+            engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim(),
+            pr_v2_oid,
+            "PR update must advance HEAD despite --squash mergeoptions"
+        );
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+
+        // 4. working_tree_status_with_head parses branch, OID, staged, unstaged, rename, untracked in 1 spawn
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("base.txt"), "modified\n").unwrap();
+        engine.stage_file("base.txt").unwrap();
+        std::fs::write(engine.repo_path.join("untracked file.txt"), "hi\n").unwrap();
+        let v2 = engine.working_tree_status_with_head().unwrap();
+        assert_eq!(v2.head_branch.as_deref(), Some("main"));
+        assert_eq!(
+            v2.head_oid.as_deref(),
+            Some(engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim())
+        );
+        assert!(v2.status.staged.iter().any(|f| f.path == "base.txt"));
+        assert!(
+            v2.status
+                .unstaged
+                .iter()
+                .any(|f| f.path == "untracked file.txt" && f.kind == FileChangeKind::Untracked)
+        );
+        engine.unstage_all().unwrap();
+        engine.discard_file("base.txt", false).unwrap();
+        std::fs::remove_file(engine.repo_path.join("untracked file.txt")).unwrap();
+
+        // 5. Subdirectory `.gitattributes` with `filter=lfs` is detected by has_lfs_markers
+        assert!(!engine.has_lfs_markers());
+        std::fs::create_dir_all(engine.repo_path.join("assets/textures")).unwrap();
+        std::fs::write(
+            engine.repo_path.join("assets/textures/.gitattributes"),
+            "*.psd filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        engine.stage_all().unwrap();
+        assert!(
+            engine.has_lfs_markers(),
+            "tracked subdirectory .gitattributes with filter=lfs must be detected"
+        );
+
+        std::fs::remove_dir_all(&peer_dir).unwrap();
+        std::fs::remove_dir_all(&origin_path).unwrap();
+        std::fs::remove_dir_all(&engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn checkout_merge_ignored_guard_remote_ref_disambiguation_and_anchored_history() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "secret.env\n").unwrap();
+        std::fs::write(engine.repo_path.join("a.txt"), "c1\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("c1", false, false).unwrap();
+        let c1_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // Branch `topic` force-adds `secret.env` (which is ignored on `main`).
+        engine.create_branch("topic", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("secret.env"), "TOPIC_VALUE\n").unwrap();
+        engine.run_git(&["add", "-f", "secret.env"]).unwrap();
+        engine.commit("topic adds secret.env", false, false).unwrap();
+        let topic_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("secret.env"), "MY_LOCAL_SECRET\n").unwrap();
+
+        // 1. Both normal checkout AND merge must refuse to overwrite the ignored local file.
+        let co_err = engine
+            .checkout("topic")
+            .expect_err("checkout must refuse to overwrite ignored local file");
+        assert!(
+            co_err.to_string().contains("secret.env"),
+            "unexpected error: {co_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+            "MY_LOCAL_SECRET\n"
+        );
+
+        let merge_err = engine
+            .merge("refs/heads/topic", false)
+            .expect_err("merge must refuse to overwrite ignored local file");
+        assert!(
+            merge_err.to_string().contains("secret.env"),
+            "unexpected error: {merge_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+            "MY_LOCAL_SECRET\n"
+        );
+        std::fs::remove_file(engine.repo_path.join("secret.env")).unwrap();
+
+        // 2. Checkout via canonical `refs/remotes/origin/feat` targets remote commit even when
+        // a local branch literally named `origin/feat` exists at a different commit.
+        engine
+            .run_git(&["update-ref", "refs/remotes/origin/feat", &topic_oid])
+            .unwrap();
+        engine.run_git(&["branch", "origin/feat", &c1_oid]).unwrap();
+        engine.checkout("refs/remotes/origin/feat").unwrap();
+        assert_eq!(
+            engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim(),
+            topic_oid,
+            "canonical remote ref checkout must not be hijacked by same-named local branch"
+        );
+        assert!(
+            engine.current_branch_name().unwrap().is_none(),
+            "checking out refs/remotes/... must detach at the remote commit rather than attaching to local origin/feat"
+        );
+
+        // 3. Anchored commit history loads a target OID and paginates older ancestors via skip.
+        engine.checkout("main").unwrap();
+        for i in 2..=5 {
+            std::fs::write(engine.repo_path.join("a.txt"), format!("c{i}\n")).unwrap();
+            engine.stage_all().unwrap();
+            engine.commit(&format!("c{i}"), false, false).unwrap();
+        }
+        let anchored_page1 = engine.load_commit_page_from_rev(&c1_oid, 10, 0, None).unwrap();
+        assert_eq!(anchored_page1.len(), 1);
+        assert_eq!(anchored_page1[0].oid, c1_oid);
+
+        let head_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let skip_page = engine.load_commit_page_from_rev(&head_oid, 2, 2, None).unwrap();
+        assert_eq!(skip_page.len(), 2);
+        assert_eq!(skip_page[0].subject, "c3");
+        assert_eq!(skip_page[1].subject, "c2");
+
         std::fs::remove_dir_all(&engine.repo_path).unwrap();
     }
 }
