@@ -179,7 +179,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                     l.t("Mixed reset to this commit?", "이 커밋으로 Mixed 리셋할까요?"), oid,
                     l.t("All currently staged hunks will be unstaged. Working directory files remain untouched.",
                         "현재 스테이징된 모든 변경 구간이 언스테이징됩니다. 작업 디렉터리 파일 내용은 유지됩니다.")),
-                DestructiveAction::DeleteBranch { name, force: true, .. } => (
+                DestructiveAction::DeleteBranch { name, force: true } => (
                     l.t("Force delete unmerged branch?", "병합되지 않은 브랜치를 강제 삭제할까요?"),
                     name,
                     l.t(
@@ -187,7 +187,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         "경고: 이 브랜치에는 아직 HEAD에 병합되지 않은 커밋이 있습니다. 강제 삭제(-D)를 진행해도 현재 세션 내에서는 실행 취소로 복원할 수 있습니다.",
                     ),
                 ),
-                DestructiveAction::DeleteBranch { name, force: false, .. } => (
+                DestructiveAction::DeleteBranch { name, force: false } => (
                     l.t("Delete this branch?", "이 브랜치를 삭제할까요?"),
                     name,
                     l.t(
@@ -199,7 +199,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                     l.t("Delete this tag?", "이 태그를 삭제할까요?"), name,
                     l.t("This permanently deletes the local tag (including tag annotations) and cannot be undone.",
                         "로컬 태그와 주석 메시지가 영구적으로 삭제되며 실행 취소할 수 없습니다.")),
-                DestructiveAction::DropStash {index, message} => (
+                DestructiveAction::DropStash {index, message, ..} => (
                     l.t("Drop this stash?", "이 스태시를 삭제할까요?"),
                     format!("stash@{{{index}}}: {message}"),
                     l.t("Stashed changes will be permanently discarded and cannot be undone.",
@@ -1860,6 +1860,8 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
         return div().into_any_element();
     };
     let stash_idx = preview.index;
+    let stash_oid_apply = preview.oid.clone();
+    let stash_oid_pop = preview.oid.clone();
     let selected_file = preview.selected_file_idx;
     let active_diff = preview.files.get(selected_file).cloned();
     let active_index = preview
@@ -1904,7 +1906,7 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .label(l.t("Apply", "적용"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.modal = ModalKind::None;
-                                    this.stash_action(stash_idx, "apply", cx);
+                                    this.stash_action(stash_idx, &stash_oid_apply, "apply", cx);
                                 })),
                         )
                         .child(
@@ -1914,7 +1916,7 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .label("Pop")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.modal = ModalKind::None;
-                                    this.stash_action(stash_idx, "pop", cx);
+                                    this.stash_action(stash_idx, &stash_oid_pop, "pop", cx);
                                 })),
                         )
                         .child(

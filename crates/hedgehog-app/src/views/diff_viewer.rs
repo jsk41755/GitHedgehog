@@ -14,7 +14,10 @@ pub struct DiffRowIndex {
     pub starts: Arc<[usize]>,
     pub count: usize,
     pub widest: usize,
-    pub width_cols: usize,
+    pub widest_line: Option<usize>,
+    pub max_header_cols: usize,
+    pub max_left_cols: usize,
+    pub max_right_cols: usize,
 }
 
 fn display_width_cols(text: &str) -> usize {
@@ -34,18 +37,53 @@ fn display_width_cols(text: &str) -> usize {
         .sum()
 }
 
-/// Precomputes hunk start offsets and widest display row once per loaded diff
+/// Precomputes hunk start offsets and per-column display widths once per loaded diff
 /// (never per paint frame) using display-column width rather than UTF-8 byte length.
 pub fn index_diff_hunks(hunks: &[DiffHunk]) -> DiffRowIndex {
     let mut starts = Vec::with_capacity(hunks.len());
-    let (mut count, mut widest, mut width_cols) = (0usize, 0usize, 0usize);
+    let mut count = 0usize;
+    let mut widest = 0usize;
+    let mut width_cols = 0usize;
+    let mut widest_line: Option<usize> = None;
+    let mut widest_line_cols = 0usize;
+    let mut max_header_cols = 0usize;
+    let mut max_left_cols = 0usize;
+    let mut max_right_cols = 0usize;
+
     for hunk in hunks {
         starts.push(count);
-        for text in std::iter::once(&hunk.header).chain(hunk.lines.iter().map(|l| &l.content)) {
-            let cols = display_width_cols(text);
+        let h_cols = display_width_cols(&hunk.header);
+        if h_cols > max_header_cols {
+            max_header_cols = h_cols;
+        }
+        if h_cols > width_cols {
+            width_cols = h_cols;
+            widest = count;
+        }
+        count += 1;
+
+        for line in &hunk.lines {
+            let extra = if line.no_newline { 18 } else { 0 };
+            let cols = display_width_cols(&line.content) + extra;
+            match line.kind {
+                DiffLineKind::Context => {
+                    max_left_cols = max_left_cols.max(cols);
+                    max_right_cols = max_right_cols.max(cols);
+                }
+                DiffLineKind::Removed => {
+                    max_left_cols = max_left_cols.max(cols);
+                }
+                DiffLineKind::Added => {
+                    max_right_cols = max_right_cols.max(cols);
+                }
+            }
             if cols > width_cols {
                 width_cols = cols;
                 widest = count;
+            }
+            if widest_line.is_none() || cols > widest_line_cols {
+                widest_line_cols = cols;
+                widest_line = Some(count);
             }
             count += 1;
         }
@@ -54,7 +92,10 @@ pub fn index_diff_hunks(hunks: &[DiffHunk]) -> DiffRowIndex {
         starts: starts.into(),
         count,
         widest,
-        width_cols,
+        widest_line,
+        max_header_cols,
+        max_left_cols,
+        max_right_cols,
     }
 }
 
@@ -212,6 +253,7 @@ pub fn render_working_diff_pane(app: &GitHedgehogApp, cx: &mut Context<GitHedgeh
                         true,
                         mode == DiffViewMode::Split,
                         p,
+                        l,
                         &mono_font,
                         cx,
                     ),
@@ -263,11 +305,11 @@ pub fn render_diff_rows(
     working: bool,
     split: bool,
     p: crate::theme::HedgehogPalette,
+    l: crate::i18n::AppLanguage,
     mono_font: &SharedString,
     cx: &mut Context<GitHedgehogApp>,
 ) -> AnyElement {
     if diff.is_binary {
-        let l = cx.entity().read(cx).language;
         return div()
             .p_3()
             .text_xs()
@@ -277,8 +319,17 @@ pub fn render_diff_rows(
     }
     let starts = Arc::clone(&index.starts);
     let count = index.count;
-    let widest = index.widest;
-    let side_min_w = (index.width_cols as f32 * 8.0 + 68.).max(460.);
+    let measure_item = (count > 0).then_some(if split {
+        index.widest_line.unwrap_or(index.widest)
+    } else {
+        index.widest
+    });
+    // Unify minimum row width across headers and split rows so the measured item always spans
+    // both panes and horizontal scroll reaches the end of the longest right-side line.
+    let left_min_w = (index.max_left_cols as f32 * 8.8 + 88.).max(460.);
+    let right_min_w = (index.max_right_cols as f32 * 8.8 + 88.).max(460.);
+    let split_total_min_w = (left_min_w + right_min_w).max(index.max_header_cols as f32 * 8.8 + 96.);
+    let header_min_w = split.then_some(split_total_min_w);
     let view = cx.entity().clone();
     let mono_font = mono_font.clone();
     let id = match (working, split) {
@@ -311,6 +362,7 @@ pub fn render_diff_rows(
                         hunk,
                         repo.active_diff_staged,
                         readonly,
+                        header_min_w,
                         p,
                         l,
                         &mono_font,
@@ -321,7 +373,15 @@ pub fn render_diff_rows(
                 let row_index = row;
                 let line = hunk.lines.get(line_idx)?;
                 if split {
-                    return Some(render_split_line(line, p, &mono_font, side_min_w));
+                    return Some(render_split_line(
+                        line,
+                        p,
+                        l,
+                        &mono_font,
+                        left_min_w,
+                        right_min_w,
+                        split_total_min_w,
+                    ));
                 }
                 let untracked = readonly;
                 let staged = repo.active_diff_staged;
@@ -420,7 +480,7 @@ pub fn render_diff_rows(
             .collect()
     })
     .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-    .with_width_from_item(Some(widest))
+    .with_width_from_item(measure_item)
     .track_scroll(scroll_handle)
     .size_full()
     .into_any_element()
@@ -431,6 +491,7 @@ fn render_header(
     hunk: &DiffHunk,
     staged: bool,
     untracked: bool,
+    split_min_w: Option<f32>,
     p: crate::theme::HedgehogPalette,
     l: crate::i18n::AppLanguage,
     mono_font: &SharedString,
@@ -439,6 +500,7 @@ fn render_header(
     let hunk_idx = hunk.index;
     h_flex()
         .flex_shrink_0()
+        .when_some(split_min_w, |el, w| el.min_w(px(w)))
         .h(px(24.))
         .px_3()
         .gap_3()
@@ -493,11 +555,15 @@ fn render_header(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_split_line(
     line: &DiffLine,
     p: crate::theme::HedgehogPalette,
+    l: crate::i18n::AppLanguage,
     mono_font: &SharedString,
-    side_min_w: f32,
+    left_min_w: f32,
+    right_min_w: f32,
+    split_total_min_w: f32,
 ) -> AnyElement {
     let (left_num, left_txt, left_bg, right_num, right_txt, right_bg) = match line.kind {
         DiffLineKind::Context => (
@@ -525,16 +591,20 @@ fn render_split_line(
             p.diff_add_bg,
         ),
     };
+    let show_left_no_nl = line.no_newline && line.kind != DiffLineKind::Added;
+    let show_right_no_nl = line.no_newline && line.kind != DiffLineKind::Removed;
 
     h_flex()
         .flex_shrink_0()
+        .min_w(px(split_total_min_w))
         .h(px(24.))
         .font_family(mono_font.clone())
         .text_xs()
         .child(
             h_flex()
-                .flex_1()
-                .min_w(px(side_min_w))
+                .w(px(left_min_w))
+                .min_w(px(left_min_w))
+                .flex_shrink_0()
                 .h_full()
                 .px_2()
                 .items_center()
@@ -556,12 +626,25 @@ fn render_split_line(
                         .pr_4()
                         .text_color(p.text_primary)
                         .child(left_txt),
-                ),
+                )
+                .when(show_left_no_nl, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded(px(3.))
+                            .bg(p.bg_elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_color(p.accent_amber)
+                            .child(l.t("↵ No EOF newline", "↵ 끝 개행 없음")),
+                    )
+                }),
         )
         .child(
             h_flex()
                 .flex_1()
-                .min_w(px(side_min_w))
+                .min_w(px(right_min_w))
                 .h_full()
                 .px_2()
                 .items_center()
@@ -581,7 +664,20 @@ fn render_split_line(
                         .pr_4()
                         .text_color(p.text_primary)
                         .child(right_txt),
-                ),
+                )
+                .when(show_right_no_nl, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded(px(3.))
+                            .bg(p.bg_elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_color(p.accent_amber)
+                            .child(l.t("↵ No EOF newline", "↵ 끝 개행 없음")),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -751,7 +847,21 @@ mod tests {
         );
         let idx = index_diff_hunks(&files[0].hunks);
         assert_eq!(&*idx.starts, &[0, 3]);
-        assert_eq!((idx.count, idx.widest), (6, 5));
+        assert_eq!((idx.count, idx.widest, idx.widest_line), (6, 5, Some(5)));
+        assert!(idx.max_right_cols > idx.max_left_cols);
         assert!(preview_text(&"한".repeat(4000)).ends_with('…'));
+
+        // Verify split diff tracks right-side width independently even when hunk header is widest
+        let long_header = format!(
+            "diff --git a/b b/b\n@@ -1 +1 @@ {}\n-short\n+{}\n",
+            "h".repeat(120),
+            "r".repeat(60)
+        );
+        let f2 = parse_unified_diff(&long_header);
+        let idx2 = index_diff_hunks(&f2[0].hunks);
+        assert_eq!(idx2.widest, 0);
+        assert_eq!(idx2.widest_line, Some(2));
+        assert!(idx2.max_right_cols >= 60 && idx2.max_left_cols < 10);
+        assert!(idx2.max_header_cols > 120);
     }
 }

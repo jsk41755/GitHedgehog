@@ -1375,6 +1375,7 @@ fn render_bottom_commit_split(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                         false,
                                         is_split,
                                         p,
+                                        l,
                                         &mono_font,
                                         cx,
                                     )

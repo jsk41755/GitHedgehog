@@ -8,6 +8,23 @@ use std::process::Command;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
+/// Returns the currently checked-out symbolic branch (or `None` if detached) and HEAD OID.
+pub fn current_head_ref_and_oid(engine: &GitEngine) -> Result<(Option<String>, String)> {
+    let branch = match engine.run_git(&["symbolic-ref", "--short", "HEAD"]) {
+        Ok(name) => {
+            let trimmed = name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Err(HedgehogError::GitCommandFailed { .. }) => None,
+        Err(e) => return Err(e),
+    };
+    let head_oid = engine
+        .run_git(&["rev-parse", "--verify", "HEAD"])?
+        .trim()
+        .to_string();
+    Ok((branch, head_oid))
+}
+
 /// The GUI represents a linear todo, not Git's merge/label/reset instructions.
 pub fn plan_interactive_rebase(engine: &GitEngine, onto_ref: &str) -> Result<Vec<RebaseTodoItem>> {
     let range = format!("{onto_ref}..HEAD");
@@ -129,6 +146,25 @@ pub fn execute_interactive_rebase(
     onto_ref: &str,
     items: &[RebaseTodoItem],
 ) -> Result<String> {
+    let (branch, head_oid) = current_head_ref_and_oid(engine)?;
+    execute_interactive_rebase_for_head(engine, onto_ref, &branch, &head_oid, items)
+}
+
+/// Executes an interactive rebase only if the currently checked-out branch AND HEAD OID still
+/// match the branch and tip that were open when the rebase plan was created.
+pub fn execute_interactive_rebase_for_head(
+    engine: &GitEngine,
+    onto_ref: &str,
+    expected_branch: &Option<String>,
+    expected_head_oid: &str,
+    items: &[RebaseTodoItem],
+) -> Result<String> {
+    let (cur_branch, cur_head_oid) = current_head_ref_and_oid(engine)?;
+    if &cur_branch != expected_branch || cur_head_oid != expected_head_oid.trim() {
+        return Err(HedgehogError::InvalidOperation(
+            "Current branch or HEAD changed since the rebase plan was opened. Reopen the rebase plan.".into(),
+        ));
+    }
     let base = engine.run_git(&[
         "rev-parse",
         "--verify",
@@ -351,6 +387,33 @@ mod tests {
             .run_git(&["merge", "--no-ff", "--no-edit", "side"])
             .unwrap();
         assert!(plan_interactive_rebase(&engine, "HEAD~2").is_err());
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn rejects_rebase_if_checked_out_branch_changed_at_same_commit() {
+        let engine = repo();
+        let (planned_branch, planned_head) = current_head_ref_and_oid(&engine).unwrap();
+        assert_eq!(planned_branch.as_deref(), Some("main"));
+        let mut items = plan_interactive_rebase(&engine, "HEAD~2").unwrap();
+        items[0].action = RebaseAction::Reword;
+        items[0].new_message = Some("rewritten".into());
+
+        // Switch to a sibling branch pointing at the exact same commit!
+        engine.create_branch("other-branch", None, true).unwrap();
+        let err =
+            execute_interactive_rebase_for_head(&engine, "HEAD~2", &planned_branch, &planned_head, &items)
+                .unwrap_err();
+        assert!(err.to_string().contains("branch or HEAD changed"), "got: {err}");
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+        assert_eq!(
+            engine.run_git(&["rev-parse", "other-branch"]).unwrap().trim(),
+            planned_head
+        );
+        assert_eq!(
+            engine.run_git(&["rev-parse", "main"]).unwrap().trim(),
+            planned_head
+        );
         std::fs::remove_dir_all(engine.repo_path).unwrap();
     }
 

@@ -33,6 +33,9 @@ pub enum UndoActionKind {
         target_oid: String,
         branch: Option<String>,
         mode: ResetMode,
+        /// Captured via `git write-tree` before a `Mixed` reset so Undo restores staged changes verbatim.
+        #[serde(default)]
+        prev_index_tree: Option<String>,
     },
     DiscardUntracked {
         file_path: String,
@@ -254,15 +257,23 @@ fn checkout(
 
 impl GitEngine {
     /// Check the exact branch and tip the user saw before applying a reset.
+    /// For `ResetMode::Mixed`, snapshots the pre-reset index tree via `git write-tree`
+    /// so Undo can restore previously staged changes losslessly.
     pub fn reset_from(
         &self,
         expected_oid: &str,
         branch: &Option<String>,
         target: &str,
         mode: ResetMode,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         verify_head(self, expected_oid, branch)?;
-        self.reset(target, mode)
+        let prev_index_tree = if mode == ResetMode::Mixed {
+            Some(self.run_git(&["write-tree"])?.trim().to_string())
+        } else {
+            None
+        };
+        self.reset(target, mode)?;
+        Ok(prev_index_tree)
     }
 }
 
@@ -348,6 +359,7 @@ impl UndoActionKind {
                 target_oid,
                 branch,
                 mode,
+                prev_index_tree,
             } => {
                 let (expected, target) = if redo {
                     (prev_oid, target_oid)
@@ -361,10 +373,33 @@ impl UndoActionKind {
                             "Cannot replay a hard reset".into(),
                         ));
                     }
-                    ResetMode::Mixed => verify_index(engine, expected)?,
-                    ResetMode::Soft => {}
+                    ResetMode::Mixed => {
+                        if redo {
+                            if let Some(tree) = prev_index_tree {
+                                let cur_tree = engine.run_git(&["write-tree"])?;
+                                if cur_tree.trim() != tree.trim() {
+                                    return Err(HedgehogError::InvalidOperation(
+                                        "Staged files no longer match the recorded state".into(),
+                                    ));
+                                }
+                            } else {
+                                verify_index(engine, prev_oid)?;
+                            }
+                            engine.reset(target_oid, ResetMode::Mixed)?;
+                        } else {
+                            verify_index(engine, target_oid)?;
+                            if let Some(tree) = prev_index_tree {
+                                engine.reset(prev_oid, ResetMode::Soft)?;
+                                engine.run_git(&["read-tree", tree.trim()])?;
+                            } else {
+                                engine.reset(prev_oid, ResetMode::Mixed)?;
+                            }
+                        }
+                    }
+                    ResetMode::Soft => {
+                        engine.reset(target, ResetMode::Soft)?;
+                    }
                 }
-                engine.reset(target, *mode)?;
             }
             Self::DiscardUntracked {
                 file_path,
@@ -498,6 +533,7 @@ mod tests {
                 target_oid: target_oid.clone(),
                 branch: Some("main".into()),
                 mode,
+                prev_index_tree: None,
             },
         );
         engine.stage_all().unwrap();
@@ -509,6 +545,53 @@ mod tests {
         assert_eq!(oid(&engine, "HEAD"), prev_oid);
         history.redo(&engine).unwrap();
         assert_eq!(oid(&engine, "HEAD"), target_oid);
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn mixed_reset_undo_restores_previous_staged_index_and_redoes() {
+        let engine = repo();
+        let target_oid = oid(&engine, "HEAD");
+        let prev_oid = commit(&engine);
+
+        // Stage a brand-new edit on top of `prev_oid` BEFORE running Mixed Reset.
+        engine
+            .write_working_file("file", "staged-before-reset\n")
+            .unwrap();
+        engine.stage_file("file").unwrap();
+        let staged_blob_before = oid(&engine, ":file");
+        assert_ne!(staged_blob_before, oid(&engine, &format!("{prev_oid}:file")));
+
+        let branch = Some("main".to_string());
+        let prev_index_tree = engine
+            .reset_from(&prev_oid, &branch, &target_oid, ResetMode::Mixed)
+            .unwrap();
+        assert!(prev_index_tree.is_some());
+        assert_eq!(oid(&engine, "HEAD"), target_oid);
+        assert_eq!(oid(&engine, ":file"), oid(&engine, &format!("{target_oid}:file")));
+
+        let mut history = UndoManager::new();
+        history.push(
+            "mixed reset",
+            UndoActionKind::Reset {
+                prev_oid: prev_oid.clone(),
+                target_oid: target_oid.clone(),
+                branch,
+                mode: ResetMode::Mixed,
+                prev_index_tree,
+            },
+        );
+
+        // Undo must restore BOTH HEAD=prev_oid AND the exact staged blob from before the reset.
+        history.undo(&engine).unwrap();
+        assert_eq!(oid(&engine, "HEAD"), prev_oid);
+        assert_eq!(oid(&engine, ":file"), staged_blob_before);
+        assert_eq!(engine.read_working_file("file").unwrap(), "staged-before-reset\n");
+
+        // Redo must verify that restored index matches and return to target_oid.
+        history.redo(&engine).unwrap();
+        assert_eq!(oid(&engine, "HEAD"), target_oid);
+        assert_eq!(oid(&engine, ":file"), oid(&engine, &format!("{target_oid}:file")));
         std::fs::remove_dir_all(engine.repo_path).unwrap();
     }
 

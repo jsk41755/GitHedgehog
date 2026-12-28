@@ -14,6 +14,10 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
         return div().into_any_element();
     };
     let onto = repo.rebase_onto.clone();
+    let planned_branch = repo.rebase_branch.clone();
+    let head_changed = !repo.rebase_head_oid.is_empty()
+        && (repo.summary.head_branch != repo.rebase_branch
+            || repo.summary.head_oid.as_deref() != Some(repo.rebase_head_oid.as_str()));
     let items = repo.rebase_items.clone();
     let len = items.len();
     let l = app.language;
@@ -21,6 +25,7 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
     let missing_subject = items
         .iter()
         .any(|i| i.action == RebaseAction::Reword && i.new_message.is_none());
+    let branch_display = planned_branch.as_deref().unwrap_or("HEAD");
 
     v_flex()
         .size_full()
@@ -57,11 +62,27 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text_primary)
                                 .child(format!(
-                                    "{} {}",
-                                    l.t("Interactive Rebase onto", "인터랙티브 리베이스 대상:"),
+                                    "{} ({branch_display}) {}",
+                                    l.t("Interactive Rebase", "인터랙티브 리베이스"),
                                     &onto[..7.min(onto.len())]
                                 )),
-                        ),
+                        )
+                        .when(!paused && head_changed, |row| {
+                            row.child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_sm()
+                                    .bg(p.accent_red)
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(l.t(
+                                        "Branch changed — reopen plan",
+                                        "브랜치 변경됨 — 다시 여세요",
+                                    )),
+                            )
+                        }),
                 )
                 .child(
                     h_flex()
@@ -88,7 +109,8 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                 .on_click(cx.listener(|this, _, _, cx| this.rebase_control("abort", cx))),
                         )
                         .child(
-                            Button::new("rb-start").disabled(paused || missing_subject || items.is_empty())
+                            Button::new("rb-start")
+                                .disabled(paused || head_changed || missing_subject || items.is_empty())
                                 .primary()
                                 .xsmall()
                                 .label(l.t("Start Rebase", "리베이스 시작"))

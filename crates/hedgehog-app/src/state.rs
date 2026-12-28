@@ -8,7 +8,8 @@ use hedgehog_auth::{
 };
 use hedgehog_core::merge::load_conflict_file;
 use hedgehog_core::rebase::{
-    execute_interactive_rebase, plan_interactive_rebase, rebase_abort, rebase_continue, rebase_skip,
+    current_head_ref_and_oid, execute_interactive_rebase_for_head, plan_interactive_rebase, rebase_abort,
+    rebase_continue, rebase_skip,
 };
 use hedgehog_core::{
     BlameLine, CommitNode, ConflictChoice, ConflictFile, FileDiff, GitEngine, GitFlow, GitFlowConfig, GitRef,
@@ -77,7 +78,6 @@ pub enum DestructiveAction {
     },
     DeleteBranch {
         name: String,
-        oid: String,
         force: bool,
     },
     DeleteTag {
@@ -85,6 +85,7 @@ pub enum DestructiveAction {
     },
     DropStash {
         index: usize,
+        oid: String,
         message: String,
     },
     RemoveWorktree {
@@ -180,6 +181,7 @@ pub struct ToastMessage {
 #[derive(Clone)]
 pub struct StashPreviewState {
     pub index: usize,
+    pub oid: String,
     pub message: String,
     pub loading: bool,
     pub files: Arc<[FileDiff]>,
@@ -196,6 +198,57 @@ pub struct CommitContextMenu {
     pub subject: String,
     pub body: String,
     pub position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSectionKind {
+    Branches,
+    Tags,
+    Remotes,
+    Stashes,
+    Worktrees,
+    Submodules,
+    PullRequests,
+    LfsHooks,
+}
+
+/// Lightweight index-only virtualized row for the left repository sidebar.
+/// Holding only indices into `OpenRepoTab`'s slices avoids cloning branch/tag/remote vectors per frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarRow {
+    SectionHeader(SidebarSectionKind),
+    LocalBranch(usize),
+    Tag(usize),
+    AddRemoteButton,
+    RemoteHeader {
+        remote_idx: Option<usize>,
+        fallback_branch_ref_idx: usize,
+    },
+    RemoteBranch(usize),
+    Stash(usize),
+    AddWorktreeButton,
+    Worktree(usize),
+    SubmoduleUpdateButton,
+    Submodule(usize),
+    PrActionsRow,
+    PullRequest(usize),
+    LfsStatusRow,
+    LfsFile(usize),
+    HooksHeaderRow,
+    Hook(usize),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SidebarCounts {
+    pub local_branches: usize,
+    pub remote_branches: usize,
+    pub tags: usize,
+    pub stashes: usize,
+    pub worktrees: usize,
+    pub submodules: usize,
+    pub pull_requests: usize,
+    pub lfs_hooks: usize,
+    pub enabled_hooks: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -284,12 +337,20 @@ pub struct OpenRepoTab {
     pub loading_blame: bool,
     pub loading_file: bool,
     file_request: uuid::Uuid,
+    blame_request: uuid::Uuid,
     diff_request: uuid::Uuid,
 
     pub active_conflict: Option<ConflictFile>,
     pub conflict_output_lines: Arc<Vec<String>>,
     pub rebase_onto: String,
+    pub rebase_branch: Option<String>,
+    pub rebase_head_oid: String,
     pub rebase_items: Vec<RebaseTodoItem>,
+
+    // Virtualized reference-based sidebar cache (rebuilt only on repo/section mutation, never per frame)
+    pub sidebar_scroll_handle: UniformListScrollHandle,
+    pub sidebar_rows: Arc<[SidebarRow]>,
+    pub sidebar_counts: SidebarCounts,
 
     // Worktree-aware embedded terminals
     pub terminals: Vec<Arc<TerminalSession>>,
@@ -512,11 +573,17 @@ impl OpenRepoTab {
             loading_blame: false,
             loading_file: false,
             file_request: uuid::Uuid::nil(),
+            blame_request: uuid::Uuid::nil(),
             diff_request: uuid::Uuid::nil(),
             active_conflict: None,
             conflict_output_lines: Arc::new(Vec::new()),
             rebase_onto: String::new(),
+            rebase_branch: None,
+            rebase_head_oid: String::new(),
             rebase_items: Vec::new(),
+            sidebar_scroll_handle: UniformListScrollHandle::new(),
+            sidebar_rows: Arc::from([]),
+            sidebar_counts: SidebarCounts::default(),
             terminals: data.terminals,
             active_terminal_idx: 0,
             terminal_scroll_handle: UniformListScrollHandle::new(),
@@ -634,6 +701,133 @@ impl OpenRepoTab {
         self.active_blame = lines;
     }
 
+    pub fn invalidate_blame(&mut self) {
+        self.blame_request = uuid::Uuid::new_v4();
+        self.loading_blame = false;
+        self.active_blame.clear();
+        self.active_blame_widest = None;
+    }
+
+    /// Rebuilds the flat index-only sidebar row model without cloning any `GitRef`/`String` data.
+    pub fn rebuild_sidebar_rows(&mut self, sec: &SidebarSections) {
+        use hedgehog_core::RefKind;
+        let mut counts = SidebarCounts::default();
+        let mut local_indices = Vec::new();
+        let mut tag_indices = Vec::new();
+        let mut remote_branch_indices = Vec::new();
+        for (i, r) in self.refs.iter().enumerate() {
+            match r.kind {
+                RefKind::LocalBranch => {
+                    counts.local_branches += 1;
+                    if sec.branches {
+                        local_indices.push(i);
+                    }
+                }
+                RefKind::Tag => {
+                    counts.tags += 1;
+                    if sec.tags {
+                        tag_indices.push(i);
+                    }
+                }
+                RefKind::RemoteBranch => {
+                    counts.remote_branches += 1;
+                    if sec.remotes {
+                        remote_branch_indices.push(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        counts.stashes = self.stashes.len();
+        counts.worktrees = self.worktrees.len();
+        counts.submodules = self.submodules.len();
+        counts.pull_requests = self.repo_prs.len();
+        counts.enabled_hooks = self.hooks.iter().filter(|h| h.enabled).count();
+        counts.lfs_hooks = self.lfs_files.len() + counts.enabled_hooks;
+
+        let mut rows = Vec::with_capacity(
+            16 + local_indices.len()
+                + tag_indices.len()
+                + remote_branch_indices.len()
+                + self.remotes.len()
+                + self.stashes.len(),
+        );
+
+        rows.push(SidebarRow::SectionHeader(SidebarSectionKind::Branches));
+        if sec.branches {
+            rows.extend(local_indices.into_iter().map(SidebarRow::LocalBranch));
+        }
+
+        rows.push(SidebarRow::SectionHeader(SidebarSectionKind::Tags));
+        if sec.tags {
+            rows.extend(tag_indices.into_iter().map(SidebarRow::Tag));
+        }
+
+        rows.push(SidebarRow::SectionHeader(SidebarSectionKind::Remotes));
+        if sec.remotes {
+            rows.push(SidebarRow::AddRemoteButton);
+            let mut groups: Vec<(Option<usize>, &str, usize, Vec<usize>)> = self
+                .remotes
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| (Some(idx), r.name.as_str(), 0, Vec::new()))
+                .collect();
+            for br_idx in remote_branch_indices {
+                let remote_name = self.refs[br_idx]
+                    .name
+                    .split_once('/')
+                    .map(|(r, _)| r)
+                    .unwrap_or("origin");
+                if let Some(g) = groups.iter_mut().find(|g| g.1 == remote_name) {
+                    g.3.push(br_idx);
+                } else {
+                    groups.push((None, remote_name, br_idx, vec![br_idx]));
+                }
+            }
+            for (remote_idx, _, fallback_branch_ref_idx, branches) in groups {
+                rows.push(SidebarRow::RemoteHeader {
+                    remote_idx,
+                    fallback_branch_ref_idx,
+                });
+                rows.extend(branches.into_iter().map(SidebarRow::RemoteBranch));
+            }
+        }
+
+        rows.push(SidebarRow::SectionHeader(SidebarSectionKind::Stashes));
+        if sec.stashes {
+            rows.extend((0..self.stashes.len()).map(SidebarRow::Stash));
+        }
+
+        rows.push(SidebarRow::SectionHeader(SidebarSectionKind::Worktrees));
+        if sec.worktrees {
+            rows.push(SidebarRow::AddWorktreeButton);
+            rows.extend((0..self.worktrees.len()).map(SidebarRow::Worktree));
+        }
+
+        rows.push(SidebarRow::SectionHeader(SidebarSectionKind::Submodules));
+        if sec.submodules {
+            rows.push(SidebarRow::SubmoduleUpdateButton);
+            rows.extend((0..self.submodules.len()).map(SidebarRow::Submodule));
+        }
+
+        rows.push(SidebarRow::SectionHeader(SidebarSectionKind::PullRequests));
+        if sec.pull_requests {
+            rows.push(SidebarRow::PrActionsRow);
+            rows.extend((0..self.repo_prs.len()).map(SidebarRow::PullRequest));
+        }
+
+        rows.push(SidebarRow::SectionHeader(SidebarSectionKind::LfsHooks));
+        if sec.lfs_hooks {
+            rows.push(SidebarRow::LfsStatusRow);
+            rows.extend((0..self.lfs_files.len()).map(SidebarRow::LfsFile));
+            rows.push(SidebarRow::HooksHeaderRow);
+            rows.extend((0..self.hooks.len()).map(SidebarRow::Hook));
+        }
+
+        self.sidebar_counts = counts;
+        self.sidebar_rows = rows.into();
+    }
+
     pub fn rebuild_conflict_preview(&mut self) {
         self.conflict_output_lines = Arc::new(
             self.active_conflict
@@ -717,9 +911,7 @@ impl OpenRepoTab {
     fn clear_file_selection(&mut self) {
         self.file_request = uuid::Uuid::new_v4();
         self.loading_file = false;
-        self.loading_blame = false;
-        self.active_blame.clear();
-        self.active_blame_widest = None;
+        self.invalidate_blame();
         self.set_active_file_diff(None);
     }
 
@@ -2292,7 +2484,35 @@ impl GitHedgehogApp {
     fn add_loaded_tab(&mut self, mut data: LoadedRepoData) {
         data.engine
             .set_github_token(self.github_username.clone(), self.github_token.clone());
-        self.open_repos.push(OpenRepoTab::from_loaded(data));
+        let mut tab = OpenRepoTab::from_loaded(data);
+        tab.rebuild_sidebar_rows(&self.sidebar_sections);
+        self.open_repos.push(tab);
+    }
+
+    pub fn toggle_sidebar_section(&mut self, kind: SidebarSectionKind, cx: &mut Context<Self>) {
+        match kind {
+            SidebarSectionKind::Branches => self.sidebar_sections.branches = !self.sidebar_sections.branches,
+            SidebarSectionKind::Tags => self.sidebar_sections.tags = !self.sidebar_sections.tags,
+            SidebarSectionKind::Remotes => self.sidebar_sections.remotes = !self.sidebar_sections.remotes,
+            SidebarSectionKind::Stashes => self.sidebar_sections.stashes = !self.sidebar_sections.stashes,
+            SidebarSectionKind::Worktrees => {
+                self.sidebar_sections.worktrees = !self.sidebar_sections.worktrees
+            }
+            SidebarSectionKind::Submodules => {
+                self.sidebar_sections.submodules = !self.sidebar_sections.submodules
+            }
+            SidebarSectionKind::PullRequests => {
+                self.sidebar_sections.pull_requests = !self.sidebar_sections.pull_requests
+            }
+            SidebarSectionKind::LfsHooks => {
+                self.sidebar_sections.lfs_hooks = !self.sidebar_sections.lfs_hooks
+            }
+        }
+        let sec = self.sidebar_sections.clone();
+        for repo in &mut self.open_repos {
+            repo.rebuild_sidebar_rows(&sec);
+        }
+        cx.notify();
     }
 
     pub fn open_repo_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -2709,6 +2929,7 @@ impl GitHedgehogApp {
             if let Ok(Ok(mut snap)) = snap {
                 let _ = this.update(cx, |app, cx| {
                     let repo_path = snap.repo_path.clone();
+                    let sec = app.sidebar_sections.clone();
                     if let Some(repo) = app
                         .open_repos
                         .iter_mut()
@@ -2719,6 +2940,7 @@ impl GitHedgehogApp {
                         }
                         let preserve_diff = repo.diff_request != diff_request;
                         repo.apply_refresh_snapshot(snap, preserve_diff);
+                        repo.rebuild_sidebar_rows(&sec);
                         if let Some(ref w) = repo.watcher {
                             w.clear();
                         }
@@ -2806,6 +3028,7 @@ impl GitHedgehogApp {
                         None
                     };
                     let mut applied = false;
+                    let sec = app.sidebar_sections.clone();
                     if let Some(repo) = app
                         .open_repos
                         .iter_mut()
@@ -2816,6 +3039,7 @@ impl GitHedgehogApp {
                         }
                         let preserve_diff = repo.diff_request != diff_request;
                         repo.apply_refresh_snapshot(snap, preserve_diff);
+                        repo.rebuild_sidebar_rows(&sec);
                         if let Some(ref w) = repo.watcher {
                             w.clear();
                         }
@@ -2860,10 +3084,14 @@ impl GitHedgehogApp {
             repo.clear_file_selection();
             return;
         };
+        // Invalidate cached/in-flight Blame whenever the file is refreshed (prevents stale Blame
+        // after external edits and prevents `loading_blame` from staying stuck when `file_request` rotates).
+        repo.invalidate_blame();
         if repo.diff_mode == DiffViewMode::Editor {
             return;
         }
         let engine = repo.engine.clone();
+        let root_owned = root.to_path_buf();
         let req = uuid::Uuid::new_v4();
         repo.file_request = req;
         let rt = Arc::clone(&self.runtime);
@@ -2873,13 +3101,20 @@ impl GitHedgehogApp {
                 .await;
             if let Ok(Ok(diff)) = res {
                 let _ = this.update(cx, |app, cx| {
+                    let mut should_reload_blame = false;
                     if let Some(r) = app.open_repos.iter_mut().find(|r| r.file_request == req) {
                         r.active_diff_staged = staged;
                         r.active_diff_untracked = is_untracked;
                         r.active_diff_index = crate::views::diff_viewer::index_diff_hunks(&diff.hunks);
                         r.active_file_diff = Some(diff);
-                        cx.notify();
+                        should_reload_blame = r.diff_mode == DiffViewMode::Blame
+                            && r.active_blame.is_empty()
+                            && !r.loading_blame;
                     }
+                    if should_reload_blame {
+                        app.load_blame_for_repo(&root_owned, cx);
+                    }
+                    cx.notify();
                 });
             }
         })
@@ -2986,10 +3221,8 @@ impl GitHedgehogApp {
             repo.diff_mode = DiffViewMode::Inline;
         }
         repo.set_active_file_diff(None);
-        repo.active_blame.clear();
-        repo.active_blame_widest = None;
+        repo.invalidate_blame();
         repo.loading_file = true;
-        repo.loading_blame = false;
         let request = uuid::Uuid::new_v4();
         repo.file_request = request;
         let engine = repo.engine.clone();
@@ -3020,7 +3253,14 @@ impl GitHedgehogApp {
     }
 
     fn load_blame(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo_mut() else {
+        let Some(root) = self.active_repo().map(|r| r.engine.repo_path.clone()) else {
+            return;
+        };
+        self.load_blame_for_repo(&root, cx);
+    }
+
+    fn load_blame_for_repo(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(repo) = self.open_repos.iter_mut().find(|r| r.engine.repo_path == root) else {
             return;
         };
         let Some(diff) = repo.active_file_diff.as_ref() else {
@@ -3030,7 +3270,9 @@ impl GitHedgehogApp {
         {
             return;
         }
-        let request = repo.file_request;
+        let file_req = repo.file_request;
+        let blame_req = uuid::Uuid::new_v4();
+        repo.blame_request = blame_req;
         let path = diff.path.clone();
         let engine = repo.engine.clone();
         repo.loading_blame = true;
@@ -3038,7 +3280,11 @@ impl GitHedgehogApp {
         cx.spawn(async move |this, cx| {
             let result = rt.spawn_blocking(move || engine.blame_file(&path)).await;
             let _ = this.update(cx, |app, cx| {
-                let Some(repo) = app.open_repos.iter_mut().find(|r| r.file_request == request) else {
+                let Some(repo) = app
+                    .open_repos
+                    .iter_mut()
+                    .find(|r| r.file_request == file_req && r.blame_request == blame_req)
+                else {
                     return;
                 };
                 repo.loading_blame = false;
@@ -3143,9 +3389,8 @@ impl GitHedgehogApp {
                                 draft.original = content;
                             }
                             repo.file_request = uuid::Uuid::new_v4();
-                            repo.loading_blame = false;
-                            repo.active_blame.clear();
-                            repo.active_blame_widest = None;
+                            repo.loading_file = false;
+                            repo.invalidate_blame();
                             if let Some(diff) = updated_diff
                                 && repo.active_file_diff.as_ref().is_some_and(|d| d.path == path)
                             {
@@ -3202,6 +3447,7 @@ impl GitHedgehogApp {
                         input,
                     },
                 );
+                repo.invalidate_blame();
                 self.notify_toast(
                     ToastKind::Info,
                     format!("{} {path}", l.t("Reloaded from disk:", "디스크에서 다시 불러옴:")),
@@ -3402,11 +3648,9 @@ impl GitHedgehogApp {
                 prev_oid,
                 branch,
             } => self.run_reset(&oid, ResetMode::Mixed, prev_oid, branch, cx),
-            DestructiveAction::DeleteBranch { name, oid, force } => {
-                self.delete_branch(&name, &oid, force, cx)
-            }
+            DestructiveAction::DeleteBranch { name, force } => self.delete_branch(&name, force, cx),
             DestructiveAction::DeleteTag { name } => self.delete_tag(&name, cx),
-            DestructiveAction::DropStash { index, .. } => self.stash_action(index, "drop", cx),
+            DestructiveAction::DropStash { index, oid, .. } => self.stash_action(index, &oid, "drop", cx),
             DestructiveAction::RemoveWorktree { path, force } => {
                 self.run_remove_worktree(root, path, force, cx)
             }
@@ -3583,9 +3827,7 @@ impl GitHedgehogApp {
                                 UndoActionKind::DiscardPatch { file_path, patch: p },
                             );
                         }
-                        repo.active_blame.clear();
-                        repo.active_blame_widest = None;
-                        repo.loading_blame = false;
+                        repo.invalidate_blame();
                         if repo.file_request == req
                             && let Some(u) = updated
                         {
@@ -3750,7 +3992,8 @@ impl GitHedgehogApp {
                             repo.amend_commit = false;
                             repo.draft_commit_summary.clear();
                             repo.draft_commit_body.clear();
-                            repo.drafts.clear();
+                            // Preserve unsaved editor drafts (committing reads the index, never overwriting worktree edits).
+                            repo.retain_unsaved_drafts(cx);
                             repo.clear_file_selection();
                         }
                         // Only clear the shared inputs if the user is still viewing the committed tab.
@@ -3822,7 +4065,7 @@ impl GitHedgehogApp {
                             .iter_mut()
                             .find(|r| r.engine.repo_path == root)
                             .and_then(|r| {
-                                r.drafts.clear();
+                                r.retain_unsaved_drafts(cx);
                                 r.undo.commit_replayed(redo, ts)
                             })
                             .unwrap_or_else(|| {
@@ -4089,14 +4332,13 @@ impl GitHedgehogApp {
         .detach();
     }
 
-    pub fn delete_branch(&mut self, name: &str, oid: &str, force: bool, cx: &mut Context<Self>) {
+    pub fn delete_branch(&mut self, name: &str, force: bool, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else {
             return;
         };
         let engine = repo.engine.clone();
         let repo_path = repo.engine.repo_path.clone();
         let name_owned = name.to_string();
-        let oid_owned = oid.to_string();
         self.begin_busy(
             match self.language {
                 crate::i18n::AppLanguage::En => format!("Deleting branch '{name_owned}'..."),
@@ -4109,12 +4351,12 @@ impl GitHedgehogApp {
         let n_run = name_owned.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn_blocking(move || engine.delete_branch(&n_run, force))
+                .spawn_blocking(move || engine.delete_branch_returning_oid(&n_run, force))
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
                 match res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(live_oid)) => {
                         if let Some(repo) = app
                             .open_repos
                             .iter_mut()
@@ -4124,7 +4366,7 @@ impl GitHedgehogApp {
                                 format!("Delete branch '{name_owned}'"),
                                 UndoActionKind::DeleteBranch {
                                     branch_name: name_owned.clone(),
-                                    branch_oid: oid_owned,
+                                    branch_oid: live_oid,
                                     force,
                                 },
                             );
@@ -4152,7 +4394,6 @@ impl GitHedgehogApp {
                                 root: repo_path.clone(),
                                 action: DestructiveAction::DeleteBranch {
                                     name: name_owned,
-                                    oid: oid_owned,
                                     force: true,
                                 },
                             };
@@ -4436,7 +4677,7 @@ impl GitHedgehogApp {
                 app.end_busy();
                 if let Some(r) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
                     r.active_conflict = None;
-                    r.drafts.clear();
+                    r.retain_unsaved_drafts(cx);
                     r.clear_file_selection();
                     if r.workspace_view == WorkspaceView::MergeConflict {
                         r.workspace_view = WorkspaceView::FileStatus;
@@ -4515,15 +4756,15 @@ impl GitHedgehogApp {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || {
-                    engine.reset_from(&prev_oid, &branch, &oid_run, mode)?;
-                    hedgehog_core::Result::Ok((prev_oid, branch))
+                    let prev_index_tree = engine.reset_from(&prev_oid, &branch, &oid_run, mode)?;
+                    hedgehog_core::Result::Ok((prev_oid, branch, prev_index_tree))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
                 app.pop_overlay_loading(overlay_tok);
                 match res {
-                    Ok(Ok((prev_oid, branch))) => {
+                    Ok(Ok((prev_oid, branch, prev_index_tree))) => {
                         if mode == ResetMode::Hard {
                             if let Some(repo) = app
                                 .open_repos
@@ -4545,6 +4786,7 @@ impl GitHedgehogApp {
                                     mode,
                                     prev_oid,
                                     target_oid: oid_owned,
+                                    prev_index_tree,
                                 },
                             );
                         }
@@ -5153,14 +5395,20 @@ impl GitHedgehogApp {
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn_blocking(move || plan_interactive_rebase(&engine, &onto_run))
+                .spawn_blocking(move || {
+                    let (branch, head_oid) = current_head_ref_and_oid(&engine)?;
+                    let items = plan_interactive_rebase(&engine, &onto_run)?;
+                    hedgehog_core::Result::Ok((branch, head_oid, items))
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
                 match res {
-                    Ok(Ok(items)) if !items.is_empty() => {
+                    Ok(Ok((branch, head_oid, items))) if !items.is_empty() => {
                         if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
                             repo.rebase_onto = onto_owned;
+                            repo.rebase_branch = branch;
+                            repo.rebase_head_oid = head_oid;
                             repo.rebase_items = items;
                             repo.workspace_view = WorkspaceView::InteractiveRebase;
                         }
@@ -5188,8 +5436,13 @@ impl GitHedgehogApp {
         };
         let engine = repo.engine.clone();
         let onto = repo.rebase_onto.clone();
+        let branch = repo.rebase_branch.clone();
+        let head_oid = repo.rebase_head_oid.clone();
         let items = repo.rebase_items.clone();
-        self.run_rebase(move || execute_interactive_rebase(&engine, &onto, &items), cx);
+        self.run_rebase(
+            move || execute_interactive_rebase_for_head(&engine, &onto, &branch, &head_oid, &items),
+            cx,
+        );
     }
 
     pub fn rebase_control(&mut self, action: &'static str, cx: &mut Context<Self>) {
@@ -5239,6 +5492,8 @@ impl GitHedgehogApp {
                         repo.workspace_view = WorkspaceView::History;
                         repo.rebase_items.clear();
                         repo.rebase_onto.clear();
+                        repo.rebase_branch = None;
+                        repo.rebase_head_oid.clear();
                     }
                 }
                 app.refresh_repo_by_path(&path, cx);
@@ -5288,7 +5543,7 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(_)) => {
                         if let Some(r) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
-                            r.drafts.clear();
+                            r.retain_unsaved_drafts(cx);
                             r.clear_file_selection();
                         }
                         app.refresh_repo_by_path(&root, cx);
@@ -5307,13 +5562,15 @@ impl GitHedgehogApp {
         .detach();
     }
 
-    pub fn open_stash_preview(&mut self, index: usize, message: String, cx: &mut Context<Self>) {
+    pub fn open_stash_preview(&mut self, index: usize, oid: String, message: String, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else {
             return;
         };
         let engine = repo.engine.clone();
+        let oid_check = oid.clone();
         self.stash_preview = Some(StashPreviewState {
             index,
+            oid: oid.clone(),
             message,
             loading: true,
             files: Arc::from([]),
@@ -5327,10 +5584,13 @@ impl GitHedgehogApp {
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
-            let res = rt.spawn_blocking(move || engine.stash_diff(index)).await;
+            let res = rt
+                .spawn_blocking(move || engine.stash_diff_checked(index, &oid_check))
+                .await;
             let _ = this.update(cx, |app, cx| {
                 if let Some(preview) = app.stash_preview.as_mut()
                     && preview.index == index
+                    && preview.oid == oid
                 {
                     preview.loading = false;
                     match res {
@@ -5354,13 +5614,14 @@ impl GitHedgehogApp {
         .detach();
     }
 
-    pub fn stash_action(&mut self, index: usize, action: &str, cx: &mut Context<Self>) {
+    pub fn stash_action(&mut self, index: usize, oid: &str, action: &str, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else {
             return;
         };
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
         let action_owned = action.to_string();
+        let oid_owned = oid.to_string();
         self.begin_busy(
             match self.language {
                 crate::i18n::AppLanguage::En => format!("Stash {action_owned}..."),
@@ -5373,9 +5634,9 @@ impl GitHedgehogApp {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || match act.as_str() {
-                    "pop" => engine.stash_pop(index),
-                    "apply" => engine.stash_apply(index),
-                    "drop" => engine.stash_drop(index),
+                    "pop" => engine.stash_pop_checked(index, &oid_owned),
+                    "apply" => engine.stash_apply_checked(index, &oid_owned),
+                    "drop" => engine.stash_drop_checked(index, &oid_owned),
                     other => Err(hedgehog_core::HedgehogError::InvalidOperation(format!(
                         "Unknown stash action: {other}"
                     ))),
@@ -5383,9 +5644,9 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
+                app.refresh_repo_by_path(&root, cx);
                 match res {
                     Ok(Ok(_)) => {
-                        app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(
                             ToastKind::Success,
                             match app.language {
@@ -5700,10 +5961,11 @@ impl GitHedgehogApp {
         );
     }
 
-    pub fn confirm_stash_drop(&mut self, index: usize, message: &str, cx: &mut Context<Self>) {
+    pub fn confirm_stash_drop(&mut self, index: usize, oid: &str, message: &str, cx: &mut Context<Self>) {
         self.ask_confirmation(
             DestructiveAction::DropStash {
                 index,
+                oid: oid.to_string(),
                 message: message.to_string(),
             },
             cx,
@@ -6271,9 +6533,11 @@ impl GitHedgehogApp {
         self.github_username = None;
         self.github_repos.clear();
         self.launchpad_items.clear();
+        let sec = self.sidebar_sections.clone();
         for r in &mut self.open_repos {
             r.engine.set_github_token(None, None);
             r.repo_prs.clear();
+            r.rebuild_sidebar_rows(&sec);
         }
     }
 
@@ -6440,12 +6704,14 @@ impl GitHedgehogApp {
                             updated_at: iss.updated_at,
                         });
                     }
+                    let sec = app.sidebar_sections.clone();
                     if let Some(r) = app
                         .open_repos
                         .iter_mut()
                         .find(|r| r.engine.repo_path == target_root)
                     {
                         r.repo_prs = repo_prs;
+                        r.rebuild_sidebar_rows(&sec);
                     }
                     if app
                         .active_repo()

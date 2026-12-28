@@ -493,4 +493,76 @@ mod integration_tests {
 
         std::fs::remove_dir_all(&engine.repo_path).unwrap();
     }
+
+    #[test]
+    fn stash_oid_guard_live_branch_delete_and_lossless_bounded_cloud_patch() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join("a.txt"), "base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        // 1. Stash OID guard prevents dropping the wrong stash after indices shift
+        std::fs::write(engine.repo_path.join("a.txt"), "first stash\n").unwrap();
+        engine.stash_push(Some("stash-one"), false).unwrap();
+        let stashes_v1 = engine.list_stashes().unwrap();
+        assert_eq!(stashes_v1.len(), 1);
+        let first_oid = stashes_v1[0].oid.clone();
+
+        std::fs::write(engine.repo_path.join("a.txt"), "second stash\n").unwrap();
+        engine.stash_push(Some("stash-two"), false).unwrap();
+        let stashes_v2 = engine.list_stashes().unwrap();
+        assert_eq!(stashes_v2.len(), 2);
+        // `stash@{0}` is now stash-two, so checked drop with stash-one's OID MUST fail!
+        assert!(engine.stash_drop_checked(0, &first_oid).is_err());
+        assert_eq!(engine.list_stashes().unwrap().len(), 2);
+        // Checked drop at the true index (1) succeeds.
+        engine.stash_drop_checked(1, &first_oid).unwrap();
+        assert_eq!(engine.list_stashes().unwrap().len(), 1);
+
+        // 2. Branch force-delete returns the live tip OID (not a stale UI snapshot)
+        engine.create_branch("feature-live", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("a.txt"), "commit 1\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("commit 1", false, false).unwrap();
+        std::fs::write(engine.repo_path.join("a.txt"), "commit 2\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("commit 2", false, false).unwrap();
+        let latest_tip = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        engine.checkout("main").unwrap();
+        let deleted_oid = engine.delete_branch_returning_oid("feature-live", true).unwrap();
+        assert_eq!(deleted_oid, latest_tip);
+
+        // 3. Non-UTF-8 (CP949/EUC-KR) file round-trips losslessly through export_wip_patch + apply_patch
+        let cp949_base: &[u8] = b"\xb0\xa1\xb3\xaa\xb4\xd9\n"; // "가나다\n" in CP949/EUC-KR
+        let cp949_edit: &[u8] = b"\xb0\xa1\xb3\xaa\xb4\xd9\n\xb6\xf3\xb8\xb6\xb9\xd9\n"; // + "라마바\n"
+        std::fs::write(engine.repo_path.join("cp949.txt"), cp949_base).unwrap();
+        engine.stage_file("cp949.txt").unwrap();
+        engine.commit("add cp949", false, false).unwrap();
+
+        std::fs::write(engine.repo_path.join("cp949.txt"), cp949_edit).unwrap();
+        let exported = engine.export_wip_patch().unwrap();
+        assert!(exported.starts_with("HEDGEHOG-RAW-PATCH-BASE64-V1\n"));
+        let (preview, was_raw) = crate::git_exec::decode_patch_for_preview(&exported);
+        assert!(was_raw && preview.contains("cp949.txt"));
+
+        engine.discard_file("cp949.txt", false).unwrap();
+        assert_eq!(
+            std::fs::read(engine.repo_path.join("cp949.txt")).unwrap(),
+            cp949_base
+        );
+        engine.apply_patch(&exported).unwrap();
+        assert_eq!(
+            std::fs::read(engine.repo_path.join("cp949.txt")).unwrap(),
+            cp949_edit
+        );
+        engine.discard_file("cp949.txt", false).unwrap();
+
+        // 4. Streaming 4 MiB ceiling rejects oversized Cloud Patches cleanly
+        let big = vec![b'x'; 5 * 1024 * 1024];
+        std::fs::write(engine.repo_path.join("a.txt"), &big).unwrap();
+        let err = engine.export_wip_patch().unwrap_err();
+        assert!(err.to_string().contains("4 MiB"), "got: {err}");
+
+        std::fs::remove_dir_all(&engine.repo_path).unwrap();
+    }
 }

@@ -234,6 +234,10 @@ impl GitEngine {
     }
 
     pub fn run_git_with_stdin(&self, args: &[&str], stdin_data: &str) -> Result<String> {
+        self.run_git_with_stdin_bytes(args, stdin_data.as_bytes())
+    }
+
+    pub fn run_git_with_stdin_bytes(&self, args: &[&str], stdin_data: &[u8]) -> Result<String> {
         let mut cmd = base_command(&self.git_binary);
         cmd.current_dir(&self.repo_path)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -244,7 +248,7 @@ impl GitEngine {
 
         let mut child = cmd.spawn()?;
         let stdin_pipe = child.stdin.take();
-        let data = stdin_data.as_bytes();
+        let data = stdin_data;
         // Write stdin concurrently while wait_with_output() drains stdout/stderr to prevent pipe deadlocks
         // and preserve Git's real stderr even when Git exits early (BrokenPipe).
         let (write_res, output_res) = std::thread::scope(|s| {
@@ -666,6 +670,51 @@ impl GitEngine {
             .arg("--literal-pathspecs")
             .args(args);
         exec_checked_bytes(cmd, &format!("git {}", args.join(" ")))
+    }
+
+    /// Streams Git stdout with a strict byte ceiling, killing the child immediately on overflow
+    /// so huge diffs or binary files never exhaust memory.
+    fn run_git_bytes_limited(&self, args: &[&str], max_bytes: u64, limit_msg: &str) -> Result<Vec<u8>> {
+        let mut cmd = base_command(&self.git_binary);
+        let mut child = cmd
+            .current_dir(&self.repo_path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("--literal-pathspecs")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        std::thread::scope(|scope| {
+            let errors = scope.spawn(move || {
+                let mut prefix = Vec::new();
+                let _ = stderr.by_ref().take(8192).read_to_end(&mut prefix);
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                prefix
+            });
+            let mut bytes = Vec::new();
+            let read_res = stdout.take(max_bytes + 1).read_to_end(&mut bytes);
+            let overflow = read_res.is_ok() && bytes.len() as u64 > max_bytes;
+            if read_res.is_err() || overflow {
+                let _ = child.kill();
+            }
+            let status = child.wait()?;
+            read_res?;
+            if overflow {
+                return Err(HedgehogError::InvalidOperation(limit_msg.to_string()));
+            }
+            if !status.success() {
+                return Err(HedgehogError::GitCommandFailed {
+                    command: format!("git {}", args.join(" ")),
+                    stderr: String::from_utf8_lossy(&errors.join().expect("stderr reader"))
+                        .trim()
+                        .to_owned(),
+                });
+            }
+            Ok(bytes)
+        })
     }
 
     /// Bound stdout before parsing. Returning a partial patch would make
@@ -1174,8 +1223,19 @@ impl GitEngine {
         Ok(parse_unified_diff(&String::from_utf8_lossy(&raw)))
     }
 
-    /// Creates a raw unified patch of all current working changes (for Cloud Patches / Undo).
+    /// Loads diff files for a stash entry only if `stash@{index}` still points to `expected_oid`.
+    pub fn stash_diff_checked(&self, index: usize, expected_oid: &str) -> Result<Vec<FileDiff>> {
+        self.verify_stash_oid(index, expected_oid)?;
+        self.stash_diff(index)
+    }
+
+    /// Creates a bounded, encoding-preserving patch of current working-tree changes for Cloud Patches.
+    /// - Streams Git output with a strict 4 MiB ceiling (kills Git immediately on overflow).
+    /// - Preserves pure UTF-8 diffs as readable text and encodes non-UTF-8/NUL diffs losslessly in
+    ///   `HEDGEHOG-RAW-PATCH-BASE64-V1` so CP949/EUC-KR/Shift-JIS/Latin-1 files never get corrupted.
     pub fn export_wip_patch(&self) -> Result<String> {
+        const LIMIT_MSG: &str =
+            "Patch exceeds the 4 MiB limit for Cloud Patches. Commit or split large changes first.";
         let base_args = [
             "-c",
             "diff.noprefix=false",
@@ -1187,23 +1247,41 @@ impl GitEngine {
             "--no-color",
             "--binary",
         ];
-        let mut head_args = base_args.to_vec();
-        head_args.push("HEAD");
-        let patch = self.run_git(&head_args).unwrap_or_default();
-        if !patch.trim().is_empty() {
-            return Ok(patch);
+        let has_head = self
+            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_ok();
+        let raw = if has_head {
+            let mut head_args = base_args.to_vec();
+            head_args.push("HEAD");
+            self.run_git_bytes_limited(&head_args, MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?
+        } else {
+            let unstaged = self.run_git_bytes_limited(&base_args, MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?;
+            if !unstaged.iter().all(u8::is_ascii_whitespace) {
+                unstaged
+            } else {
+                let mut cached_args = base_args.to_vec();
+                cached_args.push("--cached");
+                self.run_git_bytes_limited(&cached_args, MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?
+            }
+        };
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            return Ok(String::new());
         }
-        let unstaged = self.run_git(&base_args)?;
-        if !unstaged.trim().is_empty() {
-            return Ok(unstaged);
+        if !raw.contains(&0)
+            && let Ok(text) = String::from_utf8(raw.clone())
+        {
+            return Ok(text);
         }
-        let mut cached_args = base_args.to_vec();
-        cached_args.push("--cached");
-        self.run_git(&cached_args)
+        Ok(format!("{RAW_PATCH_BASE64_HEADER}{}", encode_base64(&raw)))
     }
 
     pub fn apply_patch(&self, patch_content: &str) -> Result<()> {
-        self.run_git_with_stdin(&["apply", "--3way"], patch_content)?;
+        if let Some(encoded) = patch_content.strip_prefix(RAW_PATCH_BASE64_HEADER) {
+            let raw = decode_base64(encoded)?;
+            self.run_git_with_stdin_bytes(&["apply", "--3way"], &raw)?;
+        } else {
+            self.run_git_with_stdin_bytes(&["apply", "--3way"], patch_content.as_bytes())?;
+        }
         Ok(())
     }
 
@@ -1250,10 +1328,20 @@ impl GitEngine {
     }
 
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<()> {
+        self.delete_branch_returning_oid(name, force).map(|_| ())
+    }
+
+    /// Resolves the live branch tip OID immediately before deletion so Undo always restores
+    /// the exact commit that was deleted (even if the branch advanced after the UI snapshot).
+    pub fn delete_branch_returning_oid(&self, name: &str, force: bool) -> Result<String> {
         validate_non_flag(name, "branch name")?;
+        let live_oid = self
+            .run_git(&["show-ref", "--verify", "--hash", &format!("refs/heads/{name}")])?
+            .trim()
+            .to_string();
         let flag = if force { "-D" } else { "-d" };
         self.run_git(&["branch", flag, "--", name])?;
-        Ok(())
+        Ok(live_oid)
     }
 
     pub fn rename_branch(&self, old_name: &str, new_name: &str) -> Result<()> {
@@ -1468,8 +1556,30 @@ impl GitEngine {
         self.run_git(&args)
     }
 
+    fn verify_stash_oid(&self, index: usize, expected_oid: &str) -> Result<String> {
+        let r = format!("stash@{{{index}}}");
+        let actual = self
+            .run_git(&["rev-parse", "--verify", "--end-of-options", &r])
+            .map_err(|_| {
+                HedgehogError::InvalidOperation(
+                    "Stash list changed since it was selected. Refresh and try again.".into(),
+                )
+            })?;
+        if actual.trim() != expected_oid.trim() {
+            return Err(HedgehogError::InvalidOperation(
+                "Stash list changed since it was selected. Refresh and try again.".into(),
+            ));
+        }
+        Ok(r)
+    }
+
     pub fn stash_pop(&self, index: usize) -> Result<String> {
         let r = format!("stash@{{{index}}}");
+        self.run_git(&["stash", "pop", &r])
+    }
+
+    pub fn stash_pop_checked(&self, index: usize, expected_oid: &str) -> Result<String> {
+        let r = self.verify_stash_oid(index, expected_oid)?;
         self.run_git(&["stash", "pop", &r])
     }
 
@@ -1478,8 +1588,18 @@ impl GitEngine {
         self.run_git(&["stash", "apply", &r])
     }
 
+    pub fn stash_apply_checked(&self, index: usize, expected_oid: &str) -> Result<String> {
+        let r = self.verify_stash_oid(index, expected_oid)?;
+        self.run_git(&["stash", "apply", &r])
+    }
+
     pub fn stash_drop(&self, index: usize) -> Result<String> {
         let r = format!("stash@{{{index}}}");
+        self.run_git(&["stash", "drop", &r])
+    }
+
+    pub fn stash_drop_checked(&self, index: usize, expected_oid: &str) -> Result<String> {
+        let r = self.verify_stash_oid(index, expected_oid)?;
         self.run_git(&["stash", "drop", &r])
     }
 
@@ -1848,6 +1968,92 @@ impl GitEngine {
 
 const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PREVIEW_LINES: usize = 250_000;
+const MAX_CLOUD_PATCH_BYTES: u64 = 4 * 1024 * 1024;
+const RAW_PATCH_BASE64_HEADER: &str = "HEDGEHOG-RAW-PATCH-BASE64-V1\n";
+
+/// Decodes a stored patch for human-readable UI preview (returns `(preview_text, was_raw_encoded)`).
+pub fn decode_patch_for_preview(patch: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    if let Some(encoded) = patch.strip_prefix(RAW_PATCH_BASE64_HEADER)
+        && let Ok(raw) = decode_base64(encoded)
+    {
+        return (
+            std::borrow::Cow::Owned(String::from_utf8_lossy(&raw).into_owned()),
+            true,
+        );
+    }
+    (std::borrow::Cow::Borrowed(patch), false)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            vals.push(0u8);
+            continue;
+        }
+        if pad > 0 {
+            return Err(HedgehogError::Parse("Invalid base64 patch padding".into()));
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(HedgehogError::Parse("Invalid base64 patch character".into())),
+        };
+        vals.push(v);
+    }
+    if !vals.len().is_multiple_of(4) || pad > 2 {
+        return Err(HedgehogError::Parse("Invalid base64 patch length".into()));
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    let (chunks, _) = vals.as_chunks::<4>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let n = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((chunk[2] as u32) << 6)
+            | (chunk[3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        if !is_last || pad < 2 {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if !is_last || pad == 0 {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
 
 pub(crate) fn read_preview(reader: impl Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();

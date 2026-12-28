@@ -556,18 +556,25 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                     )
                 })
                 .children(patches.into_iter().map(|(i, cp)| {
-                    let line_count = cp.patch_content.lines().count();
+                    let (decoded_preview, was_raw_encoded) =
+                        hedgehog_core::git_exec::decode_patch_for_preview(&cp.patch_content);
+                    let line_count = decoded_preview.lines().count();
                     let patch_id = cp.id.clone();
                     let patch_id_toggle = cp.id.clone();
                     let share_code = cp.share_code.clone();
                     let share_code_copy = cp.share_code.clone();
                     let is_expanded = expanded_id.as_deref() == Some(patch_id.as_str());
                     let preview_lines: Vec<String> = if is_expanded {
-                        cp.patch_content.lines().take(200).map(str::to_string).collect()
+                        decoded_preview.lines().take(200).map(str::to_string).collect()
                     } else {
                         Vec::new()
                     };
                     let truncated_preview = is_expanded && line_count > 200;
+                    let encoding_note = if was_raw_encoded {
+                        format!(" · {}", l.t("Lossless raw encoding", "원본 인코딩 무손실 보관"))
+                    } else {
+                        String::new()
+                    };
                     let mono_font = mono_font.clone();
 
                     v_flex()
@@ -693,7 +700,7 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                 ),
                         )
                         .child(div().text_xs().text_color(p.text_muted).child(format!(
-                            "{} ({}) · {} {} · {}",
+                            "{} ({}) · {} {} · {}{encoding_note}",
                             cp.repo_name,
                             cp.base_branch,
                             line_count,
