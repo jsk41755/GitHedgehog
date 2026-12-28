@@ -9,7 +9,7 @@
   <key>CFBundleIdentifier</key>
   <string>io.githedgehog.desktop</string>
   <key>CFBundleVersion</key>
-  <string>0.1.0</string>
+  <string>1</string>
   <key>CFBundleShortVersionString</key>
   <string>0.1.0</string>
   <key>CFBundleExecutable</key>

@@ -25,6 +25,8 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       clean_version: ${{ steps.ver.outputs.clean_version }}
+      core_version: ${{ steps.ver.outputs.core_version }}
+      numeric_version: ${{ steps.ver.outputs.numeric_version }}
       is_prerelease: ${{ steps.ver.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v7
@@ -40,6 +42,11 @@ jobs:
               version = tomllib.load(manifest)["workspace"]["package"]["version"]
           if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?", version):
               raise SystemExit("Expected X.Y.Z or X.Y.Z-prerelease for native packaging")
+          core_version = version.split("-", 1)[0]
+          parts = [int(p) for p in core_version.split(".")]
+          if any(p > 65535 for p in parts):
+              raise SystemExit("Version components must be <= 65535 for Windows installer metadata")
+          numeric_version = f"{core_version}.0"
           tag = f"v{version}"
           if os.environ["GITHUB_REF"].startswith("refs/tags/") and os.environ["GITHUB_REF_NAME"] != tag:
               raise SystemExit(f"The release tag must match Cargo.toml ({tag})")
@@ -48,6 +55,8 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"version={tag}", file=output)
               print(f"clean_version={version}", file=output)
+              print(f"core_version={core_version}", file=output)
+              print(f"numeric_version={numeric_version}", file=output)
               print(f"is_prerelease={str('-' in version).lower()}", file=output)
           PY
 
@@ -92,7 +101,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $ver = "${{ needs.prepare.outputs.version }}"
           $cleanVer = "${{ needs.prepare.outputs.clean_version }}"
-          $numericVer = ($cleanVer -split '-')[0] + ".0"
+          $numericVer = "${{ needs.prepare.outputs.numeric_version }}"
           $setupPath = "dist\GitHedgehog-$ver-windows-x86_64-setup.exe"
           Remove-Item -Force $setupPath -ErrorAction SilentlyContinue
 
@@ -134,9 +143,20 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ needs.prepare.outputs.version }}"
+          $cleanVer = "${{ needs.prepare.outputs.clean_version }}"
+          $numericVer = "${{ needs.prepare.outputs.numeric_version }}"
           $setup = (Resolve-Path "dist\GitHedgehog-$ver-windows-x86_64-setup.exe").Path
           if ((Get-Item $setup).Length -lt 100KB) {
             throw "Windows installer looks unexpectedly small"
+          }
+          $vi = (Get-Item $setup).VersionInfo
+          $actualFileNum = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart).$($vi.FilePrivatePart)"
+          $actualProdNum = "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart).$($vi.ProductPrivatePart)"
+          if ($actualFileNum -ne $numericVer -or $actualProdNum -ne $numericVer) {
+            throw "Installer numeric version mismatch (file=$actualFileNum, product=$actualProdNum, expected=$numericVer)"
+          }
+          if ($vi.ProductVersion.Trim() -ne $cleanVer) {
+            throw "Installer product text version mismatch (actual='$($vi.ProductVersion.Trim())', expected='$cleanVer')"
           }
           $dest = Join-Path $env:RUNNER_TEMP "verify-windows-install"
           Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
@@ -371,8 +391,10 @@ jobs:
             rm -f "$CERT_P12"
           fi
 
-          BUNDLE_VER="${CLEAN_VER%%-*}"
-          BUILD_NUM="${BUNDLE_VER}.${GITHUB_RUN_NUMBER:-1}"
+          BUNDLE_VER="${{ needs.prepare.outputs.core_version }}"
+          # Apple CFBundleVersion accepts 1 to 3 period-separated integers and ignores 4th+ segments.
+          # Using <run_number>.<run_attempt> keeps every build & re-run uniquely ordered within 2 segments.
+          BUILD_NUM="${GITHUB_RUN_NUMBER:-1}.${GITHUB_RUN_ATTEMPT:-1}"
           IS_NOTARIZED="false"
           for pair in "arm64:aarch64-apple-darwin" "x86_64:x86_64-apple-darwin"; do
             ARCH="${pair%%:*}"
@@ -427,6 +449,16 @@ jobs:
             ditto -x -k "$ZIP_OUT" "$VERIFY_DIR"
             UNPACKED="$VERIFY_DIR/GitHedgehog.app"
             plutil -lint "$UNPACKED/Contents/Info.plist"
+            ACTUAL_SHORT="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$UNPACKED/Contents/Info.plist")"
+            ACTUAL_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$UNPACKED/Contents/Info.plist")"
+            if [[ "$ACTUAL_SHORT" != "$BUNDLE_VER" || ! "$ACTUAL_SHORT" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+              echo "::error::Invalid CFBundleShortVersionString: '$ACTUAL_SHORT' (expected '$BUNDLE_VER')"
+              exit 1
+            fi
+            if [[ "$ACTUAL_BUILD" != "$BUILD_NUM" || ! "$ACTUAL_BUILD" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+              echo "::error::Invalid CFBundleVersion: '$ACTUAL_BUILD' (expected '$BUILD_NUM', max 3 integer segments)"
+              exit 1
+            fi
             codesign --verify --deep --strict "$UNPACKED"
             if [[ "$IS_NOTARIZED" == "true" ]]; then
               xcrun stapler validate "$UNPACKED"
