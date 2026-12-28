@@ -2,13 +2,12 @@ use crate::state::{GitHedgehogApp, ModalKind};
 use crate::theme::format_relative_time_localized;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::theme::Theme;
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hedgehog_auth::ProviderKind;
 use std::path::PathBuf;
 
-/// Multi-Repo Workspaces View (Synced with Supabase PostgreSQL or Local DB).
+/// Multi-Repo Workspaces View (Local on-device store or optional self-hosted sync).
 pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
@@ -221,7 +220,7 @@ pub fn render_workspaces_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
         )
 }
 
-/// Unified Launchpad View (GitHub Private Repos PRs & Issues + GitLab / Bitbucket / Jira / Trello tabs).
+/// GitHub Pull Requests & Issues View.
 pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
@@ -233,6 +232,7 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
         .cloned()
         .collect();
     let gh_connected = app.github_token.is_some();
+    let backend_configured = app.backend_config.is_backend_configured();
 
     div()
         .id("launchpad-scroll")
@@ -256,22 +256,22 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 .text_xl()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text_primary)
-                                .child(l.t("Launchpad — PRs & Issues Hub", "런치패드 — PR 및 이슈 허브")),
+                                .child(l.t("PR & Issues", "PR & 이슈")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
                                 .child(l.t(
-                                    "Review Pull Requests, checkout PR branches, or create branches directly from Issues.",
-                                    "Pull Request를 검토·체크아웃하거나 이슈에서 바로 브랜치를 생성하세요.",
+                                    "Review GitHub Pull Requests, checkout PR branches, or create branches directly from Issues.",
+                                    "GitHub Pull Request를 검토·체크아웃하거나 이슈에서 바로 브랜치를 생성하세요.",
                                 )),
                         ),
                 )
                 .child(
                     h_flex()
                         .gap_2()
-                        .when(!gh_connected, |el| {
+                        .when(!gh_connected && backend_configured, |el| {
                             el.child(
                                 Button::new("lp-connect-gh")
                                     .primary()
@@ -280,25 +280,16 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                     .on_click(cx.listener(|this, _, _, cx| this.sign_in_with_github(cx))),
                             )
                         })
-                        .child(
-                            Button::new("lp-refresh")
-                                .secondary()
-                                .small()
-                                .label(l.t("↻ Sync PRs & Issues", "↻ PR 및 이슈 동기화"))
-                                .on_click(cx.listener(|this, _, _, cx| this.refresh_repo_github_prs(cx))),
-                        ),
+                        .when(gh_connected, |el| {
+                            el.child(
+                                Button::new("lp-refresh")
+                                    .secondary()
+                                    .small()
+                                    .label(l.t("↻ Sync PRs & Issues", "↻ PR 및 이슈 동기화"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.refresh_repo_github_prs(cx))),
+                            )
+                        }),
                 ),
-        )
-        .child(
-            h_flex()
-                .gap_1p5()
-                .flex_wrap()
-                .child(provider_pill("lp-all", l.t("All", "전체"), filter.is_none(), None, cx))
-                .child(provider_pill("lp-gh", "GitHub", filter == Some(ProviderKind::GitHub), Some(ProviderKind::GitHub), cx))
-                .child(coming_soon_provider_pill("lp-gl", "GitLab", l, p))
-                .child(coming_soon_provider_pill("lp-bb", "Bitbucket", l, p))
-                .child(coming_soon_provider_pill("lp-jr", "Jira", l, p))
-                .child(coming_soon_provider_pill("lp-tr", "Trello", l, p)),
         )
         .when(items.is_empty(), |el| {
             el.child(
@@ -321,10 +312,17 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child(l.t(
-                                "Sign in with GitHub and open a GitHub repository (public or private) to populate Launchpad.",
-                                "GitHub 계정으로 로그인한 뒤 공개/비공개 GitHub 저장소를 열면 자동으로 표시됩니다.",
-                            )),
+                            .child(if backend_configured {
+                                l.t(
+                                    "Sign in with GitHub and open a GitHub repository (public or private) to populate PR & Issues.",
+                                    "GitHub 계정으로 로그인한 뒤 공개/비공개 GitHub 저장소를 열면 자동으로 표시됩니다.",
+                                )
+                            } else {
+                                l.t(
+                                    "Running in local-only mode. Configure an optional self-hosted OAuth backend to sync GitHub PRs and Issues.",
+                                    "로컬 전용 모드로 실행 중입니다. GitHub PR 및 이슈 동기화가 필요하면 선택적 자가 호스팅 OAuth 백엔드를 설정하세요.",
+                                )
+                            }),
                     ),
             )
         })
@@ -451,37 +449,6 @@ pub fn render_launchpad_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
         )
 }
 
-fn coming_soon_provider_pill(
-    id: &'static str,
-    name: &'static str,
-    l: crate::i18n::AppLanguage,
-    p: crate::theme::HedgehogPalette,
-) -> impl IntoElement {
-    let tip = format!("{} ({})", name, l.t("Coming soon", "지원 예정"));
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .disabled(true)
-        .tooltip(tip)
-        .label(format!("{} · {}", name, l.t("Soon", "지원 예정")))
-        .text_color(p.text_muted)
-}
-
-fn provider_pill(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    target: Option<ProviderKind>,
-    cx: &mut Context<GitHedgehogApp>,
-) -> impl IntoElement {
-    let btn = Button::new(id).xsmall().label(label);
-    let btn = if active { btn.primary() } else { btn.secondary() };
-    btn.on_click(cx.listener(move |this, _, _, cx| {
-        this.launchpad_filter = target;
-        cx.notify();
-    }))
-}
-
 /// Patches for the current account or the separate offline store.
 pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
@@ -520,9 +487,9 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.text_primary)
                                         .child(if local {
-                                            l.t("Local Patches", "로컬 패치")
+                                            l.t("Saved Patches (Local)", "저장된 패치 (로컬)")
                                         } else {
-                                            l.t("Private Cloud Patches", "비공개 클라우드 패치")
+                                            l.t("Saved Patches (Synced)", "저장된 패치 (동기화됨)")
                                         }),
                                 )
                                 .child(div().text_xs().text_color(p.text_muted).child(if local {
@@ -838,7 +805,7 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                 .text_color(p.text_primary)
                 .child(l.t("Settings & Account", "설정 및 계정")),
         )
-        // Card 1: Unified GitHub Account (App Login + Private Repos + PR/Issues + Cloud Sync)
+        // Card 1: Local-Only Mode or Optional Self-Hosted Sync Account
         .child(
             v_flex()
                 .p_4()
@@ -859,42 +826,55 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                         .text_sm()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.text_primary)
-                                        .child(l.t("GitHub Account", "GitHub 계정")),
+                                        .child(if app.backend_config.is_backend_configured() {
+                                            l.t("GitHub Account (Self-Hosted Sync)", "GitHub 계정 (자가 호스팅 동기화)")
+                                        } else {
+                                            l.t("Local-Only Mode (No Central Server)", "로컬 전용 모드 (중앙 서버 미사용)")
+                                        }),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(p.text_muted)
-                                        .child(l.t(
-                                            "Single sign-in for Private Repositories, Pull Requests, Issues, Workspaces, and Cloud Patches. Tokens are stored in your OS Keyring.",
-                                            "한 번의 로그인으로 Private 레포지토리, PR/이슈, 워크스페이스, 클라우드 패치를 모두 사용합니다. 토큰은 OS 키체인에 안전하게 보관됩니다.",
-                                        )),
+                                        .child(if app.backend_config.is_backend_configured() {
+                                            l.t(
+                                                "Single sign-in for Private Repositories, Pull Requests, Issues, Workspaces, and Saved Patches. Tokens are stored in your OS Keyring.",
+                                                "한 번의 로그인으로 Private 레포지토리, PR/이슈, 워크스페이스, 저장된 패치를 모두 사용합니다. 토큰은 OS 키체인에 안전하게 보관됩니다.",
+                                            )
+                                        } else {
+                                            l.t(
+                                                "All repositories, workspaces, and saved patches remain strictly on this device. Private remotes authenticate via SSH keys or Git Credential Manager.",
+                                                "모든 저장소, 워크스페이스, 저장된 패치는 이 기기에만 보관됩니다. 비공개 원격 저장소는 SSH 키 또는 Git 자격 증명 관리자로 인증합니다.",
+                                            )
+                                        }),
                                 ),
                         )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .when(!is_github_signed_in, |row| {
-                                    row.child(
-                                        Button::new("set-gh-login")
-                                            .primary()
-                                            .xsmall()
-                                            .label(l.t("Sign in with GitHub", "GitHub 로그인"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.sign_in_with_github(cx);
-                                            })),
-                                    )
-                                })
-                                .when(is_github_signed_in, |row| {
-                                    row.child(
-                                        Button::new("set-signout")
-                                            .danger()
-                                            .xsmall()
-                                            .label(l.t("Sign Out", "로그아웃"))
-                                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
-                                    )
-                                }),
-                        ),
+                        .when(app.backend_config.is_backend_configured(), |row| {
+                            row.child(
+                                h_flex()
+                                    .gap_2()
+                                    .when(!is_github_signed_in, |inner| {
+                                        inner.child(
+                                            Button::new("set-gh-login")
+                                                .primary()
+                                                .xsmall()
+                                                .label(l.t("Sign in with GitHub", "GitHub 로그인"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sign_in_with_github(cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(is_github_signed_in, |inner| {
+                                        inner.child(
+                                            Button::new("set-signout")
+                                                .danger()
+                                                .xsmall()
+                                                .label(l.t("Sign Out", "로그아웃"))
+                                                .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                                        )
+                                    }),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -911,7 +891,12 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                     s.github_username, s.email, gh_repo_count, gh_private_count
                                 ),
                             },
-                            Some(_) => l.t("Active Session: Local Offline Mode", "현재 세션: 로컬 오프라인 모드").into(),
+                            Some(_) => l
+                                .t(
+                                    "Active Session: Local Offline Mode (zero telemetry, on-device storage)",
+                                    "현재 세션: 로컬 오프라인 모드 (원격 전송 없음, 기기 내 저장)",
+                                )
+                                .into(),
                             None => l.t("Not signed in", "로그인되지 않음").into(),
                         }),
                 ),

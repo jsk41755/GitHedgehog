@@ -1040,8 +1040,8 @@ fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> 
                 .text_center()
                 .text_color(p.text_muted)
                 .child(l.t(
-                    "Sign in once with GitHub to unlock Private Repositories, PRs & Issues,\nMulti-Repo Workspaces, and Cloud Patches.",
-                    "GitHub 계정으로 로그인하면 Private 레포지토리 접근, PR/이슈 관리,\nWorkspaces 및 Cloud Patches 동기화가 한 번에 활성화됩니다.",
+                    "Sign in once with GitHub to unlock Private Repositories, PRs & Issues,\nMulti-Repo Workspaces, and Saved Patches.",
+                    "GitHub 계정으로 로그인하면 Private 레포지토리 접근, PR/이슈 관리,\n워크스페이스 및 저장된 패치 동기화가 한 번에 활성화됩니다.",
                 )),
         )
         .when(is_signing_in, |col| {
@@ -1334,7 +1334,7 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                             "GitHub 연결됨 ✓ (Private 저장소 사용 가능)",
                         ))
                         .into_any_element()
-                } else {
+                } else if app.backend_config.is_backend_configured() {
                     Button::new("clone-gh-auth")
                         .secondary()
                         .xsmall()
@@ -1345,6 +1345,15 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sign_in_with_github(cx);
                         }))
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(l.t(
+                            "Private repos use SSH keys or Git Credential Manager",
+                            "비공개 저장소는 SSH 키 또는 Git 자격 증명 관리자를 사용합니다",
+                        ))
                         .into_any_element()
                 })
                 .child(

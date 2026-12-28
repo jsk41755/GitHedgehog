@@ -1242,11 +1242,18 @@ impl GitHedgehogApp {
         );
 
         let backend_config = AppBackendConfig::load_from_code();
-        // Synchronously read cached OS Keyring session before first frame so already-signed-in
-        // users never see a startup flash of the Login modal.
-        let cached_session = CloudClient::new(backend_config.clone())
-            .load_persisted_session()
-            .filter(|s| s.is_offline_local || s.provider == "github");
+        let backend_configured = backend_config.is_backend_configured();
+        // Synchronously read cached OS Keyring session before first frame when a sync backend is
+        // configured; otherwise default directly to local offline mode without a blocking login gate.
+        let cached_session = if backend_configured {
+            CloudClient::new(backend_config.clone())
+                .load_persisted_session()
+                .filter(|s| s.is_offline_local || s.provider == "github")
+        } else if backend_config.allow_offline_local {
+            Some(AuthSession::offline_local())
+        } else {
+            None
+        };
         let has_cached_session = cached_session.is_some();
         let github_token: Option<String> = cached_session
             .as_ref()
@@ -1255,7 +1262,7 @@ impl GitHedgehogApp {
             .as_ref()
             .filter(|s| !s.github_username.is_empty())
             .map(|s| s.github_username.clone());
-        let initial_modal = if has_cached_session {
+        let initial_modal = if has_cached_session || !backend_configured {
             ModalKind::None
         } else {
             ModalKind::LoginGate
@@ -2376,15 +2383,12 @@ impl GitHedgehogApp {
             ),
             (
                 "launchpad",
-                l.t(
-                    "Navigate: Launchpad (PRs & Issues)",
-                    "이동: 런치패드 (PR 및 이슈)",
-                ),
+                l.t("Navigate: PR & Issues", "이동: PR & 이슈"),
                 false,
             ),
             (
                 "patches",
-                l.t("Navigate: Cloud Patches", "이동: 클라우드 패치"),
+                l.t("Navigate: Saved Patches", "이동: 저장된 패치"),
                 false,
             ),
             (
@@ -7224,6 +7228,17 @@ impl GitHedgehogApp {
         if self.is_signing_in {
             return;
         }
+        if !self.backend_config.is_backend_configured() {
+            self.notify_toast(
+                ToastKind::Info,
+                self.language.t(
+                    "Running in local mode (no sync backend configured). Private repos use SSH keys or Git Credential Manager.",
+                    "중앙 동기화 백엔드가 설정되지 않아 로컬 모드로 실행 중입니다. 비공개 저장소는 SSH 키 또는 Git Credential Manager로 사용할 수 있습니다.",
+                ),
+                cx,
+            );
+            return;
+        }
         self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
         let attempt_id = self.auth_attempt_id;
         let cfg = self.backend_config.clone();
@@ -7431,7 +7446,12 @@ impl GitHedgehogApp {
         });
 
         self.clear_account();
-        self.modal = ModalKind::LoginGate;
+        if self.backend_config.is_backend_configured() {
+            self.modal = ModalKind::LoginGate;
+        } else {
+            self.auth_session = Some(AuthSession::offline_local());
+            self.modal = ModalKind::None;
+        }
         self.notify_toast(
             ToastKind::Info,
             self.language.t("Signed out", "로그아웃되었습니다"),
@@ -7879,13 +7899,13 @@ impl GitHedgehogApp {
                         .await
                         .map_err(|e| anyhow::anyhow!("Export task error: {e}"))??;
                     if patch_content.trim().is_empty() {
-                        anyhow::bail!("No working-tree diff to package into a Cloud Patch");
+                        anyhow::bail!("No working-tree diff to save as a patch");
                     }
                     let record = CloudPatchRecord {
                         id,
                         share_code,
                         title: if title.trim().is_empty() {
-                            "WIP Cloud Patch".into()
+                            "WIP Patch".into()
                         } else {
                             title.trim().to_string()
                         },

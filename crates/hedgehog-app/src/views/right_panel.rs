@@ -10,7 +10,7 @@ use hedgehog_core::{FileChange, FileChangeKind};
 /// File Status Workspace:
 /// - Left Column: Staged Files (top) + Unstaged Files (bottom) + Merge Conflict alert
 /// - Right Column: Live Diff / Code Editor / Blame Pane (Hunk & Line staging)
-/// - Bottom Full-Width Bar: Commit Message + Amend / GPG Sign / Cloud Patch / Commit button
+/// - Bottom Full-Width Bar: Commit Message + Amend / GPG Sign / Save Patch / Commit button
 pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let Some(repo) = app.active_repo() else {
@@ -310,7 +310,7 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                             Button::new("fs-cloud-patch")
                                 .secondary()
                                 .xsmall()
-                                .label(l.t("☁ Cloud Patch", "☁ 클라우드 패치"))
+                                .label(l.t("Save Patch", "패치 저장"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_input_modal(
                                         ModalKind::CreateCloudPatch,

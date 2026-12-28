@@ -1395,13 +1395,13 @@ impl GitEngine {
         self.stash_diff(index)
     }
 
-    /// Creates a bounded, encoding-preserving patch of current working-tree changes for Cloud Patches.
+    /// Creates a bounded, encoding-preserving patch of current working-tree changes for Saved Patches.
     /// - Streams Git output with a strict 4 MiB ceiling (kills Git immediately on overflow).
     /// - Preserves pure UTF-8 diffs as readable text and encodes non-UTF-8/NUL diffs losslessly in
     ///   `HEDGEHOG-RAW-PATCH-BASE64-V1` so CP949/EUC-KR/Shift-JIS/Latin-1 files never get corrupted.
     pub fn export_wip_patch(&self) -> Result<String> {
         const LIMIT_MSG: &str =
-            "Patch exceeds the 4 MiB limit for Cloud Patches. Commit or split large changes first.";
+            "Patch exceeds the 4 MiB limit for Saved Patches. Commit or split large changes first.";
         let base_args = [
             "-c",
             "diff.noprefix=false",

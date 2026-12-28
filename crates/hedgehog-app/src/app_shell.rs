@@ -303,7 +303,7 @@ impl GitHedgehogApp {
                     ))
                     .child(nav_menu_item(
                         "nav-lp",
-                        l.t("Launchpad", "런치패드"),
+                        l.t("PR & Issues", "PR & 이슈"),
                         self.active_main_tab == MainTab::Launchpad,
                         MainTab::Launchpad,
                         p,
@@ -311,7 +311,7 @@ impl GitHedgehogApp {
                     ))
                     .child(nav_menu_item(
                         "nav-cp",
-                        l.t("Cloud Patches", "클라우드 패치"),
+                        l.t("Saved Patches", "저장된 패치"),
                         self.active_main_tab == MainTab::CloudPatches,
                         MainTab::CloudPatches,
                         p,
@@ -379,8 +379,9 @@ impl GitHedgehogApp {
                             .xsmall()
                             .label(user_label)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.auth_session.is_none()
-                                    || this.auth_session.as_ref().is_some_and(|s| s.is_offline_local)
+                                if this.backend_config.is_backend_configured()
+                                    && (this.auth_session.is_none()
+                                        || this.auth_session.as_ref().is_some_and(|s| s.is_offline_local))
                                 {
                                     this.modal = ModalKind::LoginGate;
                                 } else {
