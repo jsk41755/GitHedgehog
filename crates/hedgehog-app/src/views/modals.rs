@@ -181,7 +181,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
         }
         ModalKind::PushTag {
             root,
-            tag_full_ref,
+            tag_name,
             tag_oid,
             tags,
             remote,
@@ -190,22 +190,9 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             let repo = app.active_repo().filter(|r| r.engine.repo_path == root)?;
             let l = app.language;
             let p = app.palette;
-            let valid_tag = tag_full_ref
-                .as_ref()
-                .filter(|selected| tags.iter().any(|(full, _, _)| full == *selected))
-                .cloned();
-            let tag_query = app.modal_primary_input.read(cx).value().trim().to_lowercase();
-            let filtered_indices: Arc<[usize]> = tags
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, name, oid))| {
-                    tag_query.is_empty()
-                        || name.to_lowercase().contains(&tag_query)
-                        || oid.to_lowercase().starts_with(&tag_query)
-                })
-                .map(|(i, _)| i)
-                .collect();
-            let filtered_count = filtered_indices.len();
+            let selected_visible = app.is_selected_push_tag_visible();
+            let filtered_indices = app.push_tag_filtered_indices.clone();
+            let filtered_count = filtered_indices.as_ref().map_or(tags.len(), |v| v.len());
             let tag_scroll = app.push_tag_scroll_handle.clone();
             let view = cx.entity().clone();
             v_flex()
@@ -271,6 +258,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                 let app_ref = view.read(cx);
                                 let ModalKind::PushTag {
                                     tags: ref modal_tags,
+                                    selected_idx: cur_idx,
                                     tag_full_ref: ref cur_full,
                                     ..
                                 } = app_ref.modal
@@ -280,13 +268,16 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                 let p = app_ref.palette;
                                 range
                                     .filter_map(|row_i| {
-                                        let orig_idx = *filtered_indices.get(row_i)?;
-                                        let (full, name, oid) = modal_tags.get(orig_idx)?;
-                                        let full_c = full.clone();
-                                        let name_c = name.clone();
-                                        let oid_c = oid.clone();
-                                        let short_oid = &oid[..oid.len().min(7)];
-                                        let is_selected = cur_full.as_deref() == Some(full.as_str());
+                                        let orig_idx = match &filtered_indices {
+                                            Some(indices) => *indices.get(row_i)?,
+                                            None => row_i,
+                                        };
+                                        let entry = modal_tags.get(orig_idx)?;
+                                        let full_c = entry.full_ref.clone();
+                                        let name_c = entry.name.clone();
+                                        let oid_c = entry.oid.clone();
+                                        let is_selected = cur_idx == Some(orig_idx)
+                                            && cur_full.as_deref() == Some(entry.full_ref.as_str());
                                         let v = view.clone();
                                         Some(
                                             h_flex()
@@ -313,12 +304,14 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                                 .on_click(move |_, _, cx| {
                                                     v.update(cx, |this, cx| {
                                                         if let ModalKind::PushTag {
+                                                            selected_idx,
                                                             tag_full_ref,
                                                             tag_name,
                                                             tag_oid,
                                                             ..
                                                         } = &mut this.modal
                                                         {
+                                                            *selected_idx = Some(orig_idx);
                                                             *tag_full_ref = Some(full_c.clone());
                                                             *tag_name = Some(name_c.clone());
                                                             *tag_oid = Some(oid_c.clone());
@@ -342,7 +335,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                                         } else {
                                                             p.text_primary
                                                         })
-                                                        .child(name.clone()),
+                                                        .child(entry.name.clone()),
                                                 )
                                                 .child(
                                                     div()
@@ -354,7 +347,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                                         } else {
                                                             p.text_muted
                                                         })
-                                                        .child(short_oid.to_string()),
+                                                        .child(entry.short_oid.clone()),
                                                 ),
                                         )
                                     })
@@ -364,6 +357,12 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                             .size_full(),
                         )
                         .into_any_element()
+                })
+                .when(!selected_visible && tag_name.is_some(), |col| {
+                    col.child(div().text_xs().text_color(p.accent_amber).child(l.t(
+                        "The previously selected tag is hidden by the search filter. Click a matching tag above to select it.",
+                        "이전에 선택한 태그가 검색 필터에 의해 숨겨졌습니다. 위 목록에서 푸시할 태그를 선택하세요.",
+                    )))
                 })
                 .child(div().text_sm().child(l.t("Choose a remote", "원격 저장소 선택")))
                 .child(
@@ -408,6 +407,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                 .label(l.t("Cancel", "취소"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.modal = ModalKind::None;
+                                    this.clear_push_tag_filter_cache();
                                     cx.notify();
                                 })),
                         )
@@ -416,7 +416,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                 .primary()
                                 .small()
                                 .label(l.t("Push Tag", "태그 푸시"))
-                                .disabled(valid_tag.is_none() || tag_oid.is_none() || remote.is_none())
+                                .disabled(!selected_visible || tag_oid.is_none() || remote.is_none())
                                 .on_click(cx.listener(|this, _, _, cx| this.push_tag_confirm(cx))),
                         ),
                 )

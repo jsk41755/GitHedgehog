@@ -786,16 +786,9 @@ impl CloudClient {
         if self.is_local(session)? {
             let dir = AppBackendConfig::data_dir();
             let id = patch_id.to_string();
-            return tokio::task::spawn_blocking(move || {
-                let db = OfflineDb::load(&dir)?;
-                db.cloud_patches
-                    .into_iter()
-                    .find(|p| p.id == id)
-                    .map(|p| p.patch_content)
-                    .ok_or_else(|| anyhow!("Patch not found locally"))
-            })
-            .await
-            .map_err(|e| anyhow!("Offline patch fetch failed: {e}"))?;
+            return tokio::task::spawn_blocking(move || OfflineDb::read_patch_body(&dir, &id))
+                .await
+                .map_err(|e| anyhow!("Offline patch fetch failed: {e}"))?;
         }
         #[derive(Deserialize)]
         struct PatchBodyRow {
@@ -836,8 +829,10 @@ impl CloudClient {
         ensure!(patch.author_id == session.user_id, "Patch owner mismatch");
         if self.is_local(session)? {
             let dir = AppBackendConfig::data_dir();
-            let patch_owned = patch.clone();
+            let mut patch_owned = patch.clone();
             return tokio::task::spawn_blocking(move || {
+                let body = std::mem::take(&mut patch_owned.patch_content);
+                OfflineDb::write_patch_body(&dir, &patch_owned.id, &body)?;
                 OfflineDb::update(&dir, |db| {
                     db.cloud_patches.insert(0, patch_owned);
                 })
@@ -871,7 +866,9 @@ impl CloudClient {
             return tokio::task::spawn_blocking(move || {
                 OfflineDb::update(&dir, |db| {
                     db.cloud_patches.retain(|p| p.id != id);
-                })
+                })?;
+                OfflineDb::delete_patch_body(&dir, &id);
+                Ok(())
             })
             .await
             .map_err(|e| anyhow!("Offline patch delete failed: {e}"))?;
@@ -1535,6 +1532,71 @@ fn parse_auth_response(val: Value) -> anyhow::Result<AuthSession> {
 }
 
 impl OfflineDb {
+    fn patch_body_path(dir: &Path, patch_id: &str) -> anyhow::Result<std::path::PathBuf> {
+        ensure!(
+            !patch_id.is_empty()
+                && patch_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "Invalid offline patch ID"
+        );
+        Ok(dir.join("offline_patches").join(format!("{patch_id}.patch")))
+    }
+
+    /// Stores a single offline patch body in its own sidecar file so `offline_db.json`
+    /// only holds lightweight metadata and reading one patch never parses all patches.
+    fn write_patch_body(dir: &Path, patch_id: &str, content: &str) -> anyhow::Result<()> {
+        use std::fs::{self, OpenOptions};
+        use std::io::Write as _;
+        let target = Self::patch_body_path(dir, patch_id)?;
+        let patches_dir = target.parent().expect("patch parent dir");
+        fs::create_dir_all(patches_dir)?;
+        let tmp = patches_dir.join(format!(".{patch_id}-{}.tmp", rand::random::<u64>()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let result = (|| -> anyhow::Result<()> {
+            let mut f = options.open(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &target)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// Reads a single offline patch body directly from its sidecar file without reading
+    /// `offline_db.json`, falling back to legacy inline JSON entries only if migrated from an older version.
+    fn read_patch_body(dir: &Path, patch_id: &str) -> anyhow::Result<String> {
+        let target = Self::patch_body_path(dir, patch_id)?;
+        match std::fs::read_to_string(&target) {
+            Ok(content) => return Ok(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        // Backwards-compatible fallback for legacy offline_db.json rows with inline patch_content.
+        let db = Self::load(dir)?;
+        db.cloud_patches
+            .into_iter()
+            .find(|p| p.id == patch_id)
+            .map(|p| p.patch_content)
+            .ok_or_else(|| anyhow!("Patch not found locally"))
+    }
+
+    fn delete_patch_body(dir: &Path, patch_id: &str) {
+        if let Ok(target) = Self::patch_body_path(dir, patch_id) {
+            let _ = std::fs::remove_file(target);
+        }
+    }
+
     fn load(dir: &Path) -> anyhow::Result<Self> {
         // Legacy caches mixed offline data with copies of authenticated users' drafts.
         // Import local rows only, leaving the original file intact for manual recovery.
@@ -1567,6 +1629,12 @@ impl OfflineDb {
         lock.lock()?;
         let mut db = Self::load(dir)?;
         change(&mut db);
+        // Migrate any legacy inline patch bodies into per-file sidecars so offline_db.json stays small.
+        for p in &mut db.cloud_patches {
+            if !p.patch_content.is_empty() && Self::write_patch_body(dir, &p.id, &p.patch_content).is_ok() {
+                p.patch_content.clear();
+            }
+        }
         let tmp = dir.join(format!(".offline_db-{}.tmp", rand::random::<u64>()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -1802,5 +1870,33 @@ mod tests {
         stop_active_oauth_server().await;
         let second = bind_loopback_port(port).await.expect("second bind after cancel");
         assert_eq!(second.local_addr().unwrap().port(), port);
+    }
+
+    #[test]
+    fn offline_patch_bodies_are_stored_per_file_without_parsing_full_json() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_offline_patch_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = patch(OFFLINE_USER_ID);
+        p.id = "patch-123".into();
+        p.patch_content = "diff --git a/a.txt b/a.txt\n+hello sidecar\n".into();
+
+        // Store via update -> migrates body out of offline_db.json into offline_patches/patch-123.patch
+        OfflineDb::update(&dir, |db| db.cloud_patches.push(p)).unwrap();
+        let raw_json = std::fs::read_to_string(dir.join("offline_db.json")).unwrap();
+        assert!(
+            !raw_json.contains("hello sidecar"),
+            "offline_db.json must store metadata only, not patch bodies"
+        );
+        // Corrupt offline_db.json temporarily to prove read_patch_body reads strictly the sidecar file!
+        std::fs::write(dir.join("offline_db.json"), "{corrupt").unwrap();
+        let body = OfflineDb::read_patch_body(&dir, "patch-123").unwrap();
+        assert_eq!(body, "diff --git a/a.txt b/a.txt\n+hello sidecar\n");
+
+        // Path traversal IDs are rejected
+        assert!(OfflineDb::read_patch_body(&dir, "../evil").is_err());
+
+        OfflineDb::delete_patch_body(&dir, "patch-123");
+        assert!(!dir.join("offline_patches").join("patch-123.patch").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
