@@ -60,6 +60,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\..\..\target\release\git-hedgehog.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\..\dist\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

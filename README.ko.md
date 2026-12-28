@@ -35,7 +35,7 @@ Windows에서는 Direct3D 11, Linux에서는 Vulkan, macOS에서는 Metal로 화
 - **직관적인 데스크톱 Git 레이아웃**: 상단 빅아이콘 툴바, 구조화된 좌측 사이드바(`WORKSPACE`, `BRANCHES`, `TAGS`, `REMOTES`, `STASHES`, `WORKTREES`, `SUBMODULES`, `PULL REQUESTS`, `LFS & HOOKS`), 실시간 분할 Diff 미리보기
 - **원클릭 라이트/다크 테마 & 한/영 언어 전환**: 클래식 라이트/다크 테마 즉시 전환 및 설정 화면에서 **English / 한국어** 실시간 언어 변경(최초 실행 시 OS 언어 자동 감지 + 설정 자동 저장)
 - **네이티브 드래그 앤 드롭**: 로컬 프로젝트 폴더를 앱 창에 끌어다 놓으면 Git 저장소는 즉시 열리고, 일반 폴더는 원클릭 `git init`을 지원합니다.
-- **통합 GitHub OAuth 로그인(Private 레포 지원)**: GitHub OAuth 2.0(PKCE) 단일 로그인으로 Private 레포지토리 Clone/Fetch/Pull/Push, PR/이슈 관리, Multi-Repo Workspaces, Cloud Patches 동기화를 한 번에 활성화합니다. 모든 토큰은 OS 키체인에 암호화 저장되며, 로그인 없이 **로컬 / 오프라인 모드**도 완벽히 지원합니다.
+- **로컬 우선 설계 & 텔레메트리 없음**: 공식 배포판은 개발자가 운영하는 중앙 서버가 없으며, 모든 저장소·**멀티 저장소 워크스페이스**·**저장된 패치**는 사용자 기기에만 보관됩니다(비공개 원격 저장소는 SSH 키 또는 Git 자격 증명 관리자로 바로 사용 가능). 원하는 경우 자체 호스팅 백엔드를 선택적으로 연결할 수 있습니다.
 
 ---
 
@@ -72,7 +72,7 @@ Windows에서는 Direct3D 11, Linux에서는 Vulkan, macOS에서는 Metal로 화
 Git 2.34 이상을 권장합니다. Git을 설치하고 `git --version`으로 실행 경로(`PATH`)를 확인하세요. Ubuntu `.deb` 패키지를 설치하면 Git도 함께 설치됩니다.
 
 - **Windows 10 / 11 (`x86_64`)**:
-  - `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` 실행 (`git-hedgehog.exe`, `LICENSE`, `NOTICE`, `README.md` 설치 및 Windows **설치된 앱** 목록·시작 메뉴·`githedgehog://` 프로토콜 자동 등록)
+  - `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` 실행 (`git-hedgehog.exe`, `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES.txt`, `README.md` 설치 및 Windows **설치된 앱** 목록·시작 메뉴·`githedgehog://` 프로토콜 자동 등록)
 - **Ubuntu 22.04 LTS / 24.04 LTS (`x86_64`)**:
   ```bash
   sudo apt install ./git-hedgehog_X.Y.Z_ubuntu-24.04_amd64.deb
@@ -163,6 +163,7 @@ git push origin v0.1.0
 - **행동 강령**: 본 프로젝트는 [Contributor Covenant 행동 강령](CODE_OF_CONDUCT.md)을 따릅니다.
 - **접근성(Accessibility)**: 현재 충족된 WCAG 대비·다국어·비색상 지표 지원 현황과 향후 로드맵은 [ACCESSIBILITY.md](ACCESSIBILITY.md)에 투명하게 공개되어 있습니다.
 - **보안 제보**: 보안 취약점은 [SECURITY.md](SECURITY.md) 안내에 따라 비공개로 제보해 주세요.
+- **개인정보 처리방침**: 공식 배포판은 중앙 서버 전송 없이 로컬 전용으로 동작합니다. 자세한 내용은 [PRIVACY.md](PRIVACY.md)를 참고하세요.
 
 ---
 

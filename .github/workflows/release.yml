@@ -105,8 +105,12 @@ jobs:
           $setupPath = "dist\GitHedgehog-$ver-windows-x86_64-setup.exe"
           Remove-Item -Force $setupPath -ErrorAction SilentlyContinue
 
-          # Build Windows Inno Setup installer (bundles git-hedgehog.exe, LICENSE, NOTICE, README.md;
-          # registers in Windows Installed Apps, Start Menu, and githedgehog:// URL scheme)
+          # Generate complete third-party license & notice bundle for binary redistribution
+          python scripts\generate-third-party-licenses.py --filter-platform x86_64-pc-windows-msvc --output dist\THIRD-PARTY-LICENSES.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Build Windows Inno Setup installer (bundles git-hedgehog.exe, LICENSE, NOTICE,
+          # THIRD-PARTY-LICENSES.txt, README.md; registers Installed Apps, Start Menu, githedgehog://)
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue
           if (-not $iscc) {
             $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -173,7 +177,7 @@ jobs:
             throw "Silent installer verification failed (exit=$($installProc.ExitCode))"
           }
           try {
-            foreach ($expected in @("git-hedgehog.exe", "LICENSE", "NOTICE", "README.md")) {
+            foreach ($expected in @("git-hedgehog.exe", "LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt", "README.md")) {
               if (-not (Test-Path (Join-Path $dest $expected))) {
                 throw "Installed directory is missing $expected"
               }
@@ -227,7 +231,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl git zstd \
+            ca-certificates curl git zstd python3 \
             build-essential cmake pkg-config clang \
             libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
@@ -249,6 +253,10 @@ jobs:
           CLEAN_VER="${{ needs.prepare.outputs.clean_version }}"
           OS_SLUG="ubuntu-${{ matrix.ubuntu }}"
 
+          python3 scripts/generate-third-party-licenses.py \
+            --filter-platform x86_64-unknown-linux-gnu \
+            --output dist/THIRD-PARTY-LICENSES.txt
+
           # 1. Portable .tar.gz
           STAGE="dist/git-hedgehog-${VER}-${OS_SLUG}-x86_64"
           rm -rf "${STAGE}" "dist/GitHedgehog-${VER}-${OS_SLUG}-x86_64.tar.gz"
@@ -256,7 +264,7 @@ jobs:
           cp target/release/git-hedgehog "${STAGE}/bin/"
           cp assets/packaging/linux/git-hedgehog.desktop "${STAGE}/share/applications/"
           cp assets/icons/app-icon.png "${STAGE}/share/icons/hicolor/512x512/apps/git-hedgehog.png"
-          cp LICENSE NOTICE README.md "${STAGE}/"
+          cp LICENSE NOTICE dist/THIRD-PARTY-LICENSES.txt README.md "${STAGE}/"
           tar -czf "dist/GitHedgehog-${VER}-${OS_SLUG}-x86_64.tar.gz" -C dist "$(basename "${STAGE}")"
 
           # 2. Native .deb installer
@@ -272,6 +280,7 @@ jobs:
           install -m 0644 assets/icons/app-icon.png "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/git-hedgehog.png"
           install -m 0644 LICENSE "${DEB_ROOT}/usr/share/doc/git-hedgehog/LICENSE"
           install -m 0644 NOTICE "${DEB_ROOT}/usr/share/doc/git-hedgehog/NOTICE"
+          install -m 0644 dist/THIRD-PARTY-LICENSES.txt "${DEB_ROOT}/usr/share/doc/git-hedgehog/THIRD-PARTY-LICENSES.txt"
           cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
           Package: git-hedgehog
           Version: ${CLEAN_VER/-/\~}
@@ -326,7 +335,9 @@ jobs:
           apt-get install -y --no-install-recommends ./git-hedgehog_*_amd64.deb
           git --version
           test "$(git-hedgehog --version)" = "git-hedgehog $VERSION"
+          test -s /usr/share/doc/git-hedgehog/THIRD-PARTY-LICENSES.txt
           tar -xzf GitHedgehog-*-x86_64.tar.gz
+          test -s ./git-hedgehog-*/THIRD-PARTY-LICENSES.txt
           test "$(./git-hedgehog-*/bin/git-hedgehog --version)" = "git-hedgehog $VERSION"
 
   build-macos:
@@ -415,7 +426,11 @@ jobs:
             cp assets/packaging/macos/Info.plist "$APP/Contents/Info.plist"
             /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${BUNDLE_VER}" "$APP/Contents/Info.plist"
             /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUM}" "$APP/Contents/Info.plist"
+            python3 scripts/generate-third-party-licenses.py \
+              --filter-platform "${TARGET}" \
+              --output "dist/THIRD-PARTY-LICENSES-${ARCH}.txt"
             cp LICENSE NOTICE "$APP/Contents/Resources/"
+            cp "dist/THIRD-PARTY-LICENSES-${ARCH}.txt" "$APP/Contents/Resources/THIRD-PARTY-LICENSES.txt"
             cp "dist/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
             if [[ -n "$MACOS_CERT_P12_BASE64" && -n "$MACOS_SIGNING_IDENTITY" ]]; then
@@ -466,6 +481,7 @@ jobs:
               echo "::error::Invalid CFBundleVersion: '$ACTUAL_BUILD' (expected '$BUILD_NUM', max 3 integer segments)"
               exit 1
             fi
+            test -s "$UNPACKED/Contents/Resources/THIRD-PARTY-LICENSES.txt"
             codesign --verify --deep --strict "$UNPACKED"
             if [[ "$IS_NOTARIZED" == "true" ]]; then
               xcrun stapler validate "$UNPACKED"

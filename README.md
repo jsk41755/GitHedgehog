@@ -35,7 +35,7 @@ GitHedgehog renders with Direct3D 11 on Windows, Vulkan on Linux, and Metal on m
 - **Intuitive Classic Desktop Layout**: Big-icon action toolbar, structured left sidebar (`WORKSPACE`, `BRANCHES`, `TAGS`, `REMOTES`, `STASHES`, `WORKTREES`, `SUBMODULES`, `PULL REQUESTS`, `LFS & HOOKS`), and split commit/diff previews.
 - **One-Click Light / Dark Themes & Bilingual UI**: Instant switching between **Classic Light** and **Dark** themes, plus built-in **English / 한국어** language switching in Settings (auto-detects OS locale on first run).
 - **Native OS Drag & Drop**: Drop any Git repository folder directly onto the window to open it in a tab — or drop a regular folder for one-click `git init`.
-- **Unified GitHub OAuth (Private Repos Included)**: Single GitHub OAuth 2.0 (PKCE) sign-in unlocks Private repository Clone/Fetch/Pull/Push, Pull Requests & Issues, Multi-Repo Workspaces, and Cloud Patches — with tokens stored securely in your OS Keyring. Full **Local / Offline Mode** is also supported out of the box.
+- **Local-First & Zero Telemetry**: Official builds ship with no central server — all repositories, **Multi-Repo Workspaces**, and **Saved Patches** remain strictly on your device (private Git remotes work directly via SSH keys or Git Credential Manager). Teams who want cross-device sync can optionally point a build at their own self-hosted backend.
 
 ---
 
@@ -68,7 +68,7 @@ GitHedgehog renders with Direct3D 11 on Windows, Vulkan on Linux, and Metal on m
 | **Branching & History** | Branch create/checkout/merge/delete, Tags, Stash push/pop/apply/drop, **3-Way Merge Conflict Editor**, **Interactive Rebase GUI** (`pick`/`reword`/`squash`/`fixup`/`edit`/`drop`), 50-step Undo/Redo |
 | **Advanced Git** | **Git Flow** (`init`, `feature`, `release`, `hotfix`), **Worktrees** (add/remove/terminal), **Submodules**, **Git LFS** & **Git Hooks** inspection |
 | **Integrated Terminal** | Cross-platform `portable-pty` worktree-aware multi-session dockable terminal with bounded 2,000-line scrollback |
-| **GitHub & DevEx** | Unified GitHub OAuth 2.0 PKCE (`repo` scope for Private repos), **Launchpad** (PRs & Issues hub), **Multi-Repo Workspaces**, **Cloud Patches**, Command Palette, OS Keyring storage |
+| **Productivity & Sync** | **Multi-Repo Workspaces**, **Saved Patches** (local on-device storage with optional self-hosted sync), **PR & Issues** view (when self-hosted GitHub OAuth is configured), Command Palette, OS Keyring storage |
 | **Usability** | Native Drag & Drop repo opening, Classic Light & Dark themes, **English / 한국어** instant language toggle |
 
 ---
@@ -91,7 +91,7 @@ We recommend Git 2.34 or newer. Install Git and run `git --version` to check tha
 
 ### Windows (10 / 11, `x86_64`)
 1. Download and run `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` from Releases.
-2. Installs `git-hedgehog.exe`, `LICENSE`, `NOTICE`, and `README.md`, and registers GitHedgehog in **Windows Settings → Apps → Installed Apps**, Start Menu, and the `githedgehog://` OAuth URL scheme (no Administrator rights required for per-user install).
+2. Installs `git-hedgehog.exe`, `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES.txt`, and `README.md`, and registers GitHedgehog in **Windows Settings → Apps → Installed Apps**, Start Menu, and the `githedgehog://` URL scheme (no Administrator rights required for per-user install).
 
 ### Linux (Ubuntu 22.04 LTS & 24.04 LTS, `x86_64`)
 **Option A — Debian Package (`.deb`, Recommended):**
@@ -182,7 +182,9 @@ git-hedgehog/
 │   └── screenshots/        # Documentation screenshots
 ├── docs/
 │   └── database/
-│       └── schema.sql      # Optional PostgreSQL schema & RLS policies for Workspaces and Cloud Patches
+│       └── schema.sql      # Optional self-hosted PostgreSQL schema & RLS policies for Workspaces and Saved Patches
+├── scripts/
+│   └── generate-third-party-licenses.py  # Generates THIRD-PARTY-LICENSES.txt from Cargo metadata for releases
 └── .github/workflows/
     ├── ci.yml              # Cross-platform CI tests, formatting & Clippy checks (push/PR)
     ├── pr-checks.yml       # PR commit signature verification & Conventional Commits title checks
@@ -228,6 +230,7 @@ The release workflow automatically activates full OS code signing and notarizati
 - **Code of Conduct**: Participation is governed by the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md).
 - **Accessibility**: See [ACCESSIBILITY.md](ACCESSIBILITY.md) for current WCAG contrast/usability support and our GPUI assistive-technology roadmap.
 - **Security**: Report vulnerabilities privately per [SECURITY.md](SECURITY.md).
+- **Privacy**: Official builds run locally with zero telemetry; see [PRIVACY.md](PRIVACY.md).
 
 ---
 

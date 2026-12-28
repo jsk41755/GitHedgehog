@@ -1,6 +1,8 @@
-# Private patches and workspaces
+# Optional Self-Hosted Sync (Saved Patches & Workspaces)
 
-Cloud Patches are private to the GitHub account that created them. The legacy `share_code` is a label and grants no access.
+Official GitHedgehog builds run 100% locally with no central server. This directory is only needed if you choose to deploy your own self-hosted PostgreSQL/Auth sync backend using `SUPABASE_URL` and `SUPABASE_ANON_KEY`.
+
+Saved Patches synced to a self-hosted backend are private to the GitHub account that created them. The legacy `share_code` is a label and grants no access.
 
 ## Before releasing a client
 

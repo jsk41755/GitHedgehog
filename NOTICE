@@ -33,3 +33,8 @@ compatible with Apache License 2.0, including:
 - Unmodified MPL-2.0 transitive crates (`dwrote`, `option-ext`) used as part
   of a Larger Work under Section 3.3 of the Mozilla Public License 2.0.
   Source code for these crates is publicly available on https://crates.io/.
+- Additional transitive crates carrying notice files (`uds_windows`,
+  `cfg_aliases`, `simd_helpers`) and all other third-party dependencies:
+  complete SPDX inventories and verbatim license/notice texts are bundled
+  in `THIRD-PARTY-LICENSES.txt` with every binary release package (generated
+  by `scripts/generate-third-party-licenses.py`).
