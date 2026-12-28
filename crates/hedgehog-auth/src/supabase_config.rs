@@ -1,10 +1,13 @@
 use std::path::PathBuf;
 
 /// ============================================================================
-/// In-Code Backend Configuration (GitHub OAuth2 PKCE + Cloud Sync)
+/// Optional Self-Hosted Sync Configuration (Disabled by Default)
 /// ============================================================================
-pub const DEFAULT_SUPABASE_URL: &str = "https://dvfdlxyocseaulcttani.supabase.co";
-pub const DEFAULT_SUPABASE_ANON_KEY: &str = "sb_publishable_0QWVZIqvod5N3ie1ns43Xw_FQKD63xW";
+/// Official GitHedgehog builds ship with NO central backend configured and run
+/// 100% locally on the user's device. Self-hosters may optionally configure
+/// `SUPABASE_URL` and `SUPABASE_ANON_KEY` via build-time or runtime env vars.
+pub const DEFAULT_SUPABASE_URL: &str = "";
+pub const DEFAULT_SUPABASE_ANON_KEY: &str = "";
 
 /// Primary loopback port for GitHub OAuth2 PKCE redirect (`http://127.0.0.1:54329/callback`).
 pub const OAUTH_LOOPBACK_PORT: u16 = 54329;
@@ -100,4 +103,21 @@ fn read_debug_dotenv_allowlist() -> std::collections::HashMap<String, String> {
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_defaults_have_no_hardcoded_central_backend() {
+        assert!(DEFAULT_SUPABASE_URL.is_empty());
+        assert!(DEFAULT_SUPABASE_ANON_KEY.is_empty());
+        let cfg = AppBackendConfig {
+            supabase_url: DEFAULT_SUPABASE_URL.into(),
+            supabase_anon_key: DEFAULT_SUPABASE_ANON_KEY.into(),
+            allow_offline_local: true,
+        };
+        assert!(!cfg.is_backend_configured());
+    }
 }

@@ -3,20 +3,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderKind {
     GitHub,
-    GitLab,
-    Bitbucket,
-    Jira,
-    Trello,
 }
 
 impl ProviderKind {
     pub fn label(&self) -> &'static str {
         match self {
             Self::GitHub => "GitHub",
-            Self::GitLab => "GitLab",
-            Self::Bitbucket => "Bitbucket",
-            Self::Jira => "Jira",
-            Self::Trello => "Trello",
         }
     }
 }

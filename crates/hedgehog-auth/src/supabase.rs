@@ -199,9 +199,13 @@ impl CloudClient {
         &self.config
     }
 
-    /// Restores a previously saved GitHub OAuth session from OS Keyring,
-    /// refreshing expired cloud JWTs while preserving the stored GitHub `provider_token`.
+    /// Restores a previously saved session from OS Keyring, refreshing expired cloud JWTs
+    /// while preserving the stored GitHub `provider_token`. When no optional self-hosted
+    /// backend is configured, automatically activates local offline mode without remote calls.
     pub async fn restore_session(&self) -> Option<AuthSession> {
+        if !self.config.is_backend_configured() {
+            return self.config.allow_offline_local.then(AuthSession::offline_local);
+        }
         let mut session = self.load_persisted_session()?;
         if session.is_offline_local {
             return Some(session);
