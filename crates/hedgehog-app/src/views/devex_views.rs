@@ -746,10 +746,16 @@ pub fn render_cloud_patches_view(app: &GitHedgehogApp, cx: &mut Context<GitHedge
                                             div().whitespace_nowrap().text_color(col).child(line)
                                         }))
                                         .when(truncated, |col| {
-                                            col.child(div().pt_1().text_color(p.text_muted).child(format!(
-                                                "… ({remaining} {})",
-                                                l.t("more lines", "줄 더 있음")
-                                            )))
+                                            let note = if remaining > 0 {
+                                                format!("… ({remaining} {})", l.t("more lines", "줄 더 있음"))
+                                            } else {
+                                                l.t(
+                                                    "… (long line truncated for preview)",
+                                                    "… (긴 행 일부를 생략해 표시함)",
+                                                )
+                                                .to_string()
+                                            };
+                                            col.child(div().pt_1().text_color(p.text_muted).child(note))
                                         })
                                         .into_any_element()
                                 }

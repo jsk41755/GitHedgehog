@@ -340,6 +340,7 @@ pub struct OpenRepoTab {
     pub engine: GitEngine,
     pub summary: RepoSummary,
     pub refs: Vec<GitRef>,
+    pub cached_push_tags: Arc<[PushTagEntry]>,
     pub remotes: Vec<RemoteInfo>,
     pub commits: hedgehog_core::PagedCommitHistory,
     pub verified_signed_oids: std::collections::HashSet<String>,
@@ -500,12 +501,26 @@ struct ApplyRefreshOutcome {
     reload_selected_diff: bool,
 }
 
+fn build_push_tag_entries(refs: &[GitRef]) -> Arc<[PushTagEntry]> {
+    refs.iter()
+        .filter(|r| r.kind == hedgehog_core::RefKind::Tag)
+        .map(|r| {
+            PushTagEntry::new(
+                r.full_name.clone(),
+                r.canonical_name().to_string(),
+                r.target_ref_oid().to_string(),
+            )
+        })
+        .collect()
+}
+
 /// Send-safe repository snapshot loaded on a background thread so opening a repo
 /// never blocks the UI thread or freezes loading animations.
 pub struct LoadedRepoData {
     engine: GitEngine,
     summary: RepoSummary,
     refs: Vec<GitRef>,
+    cached_push_tags: Arc<[PushTagEntry]>,
     remotes: Vec<RemoteInfo>,
     commits: hedgehog_core::PagedCommitHistory,
     status: WorkingTreeStatus,
@@ -527,6 +542,7 @@ pub struct RefreshSnapshot {
     repo_path: PathBuf,
     summary: Option<RepoSummary>,
     refs: Option<Vec<GitRef>>,
+    cached_push_tags: Option<Arc<[PushTagEntry]>>,
     remotes: Option<Vec<RemoteInfo>>,
     commits: Option<hedgehog_core::PagedCommitHistory>,
     history_fingerprint: Option<u64>,
@@ -602,10 +618,13 @@ impl OpenRepoTab {
             WorkspaceView::History
         };
 
+        let cached_push_tags = build_push_tag_entries(&refs);
+
         Ok(LoadedRepoData {
             engine,
             summary,
             refs,
+            cached_push_tags,
             remotes,
             commits,
             status,
@@ -637,6 +656,7 @@ impl OpenRepoTab {
             engine: data.engine,
             summary: data.summary,
             refs: data.refs,
+            cached_push_tags: data.cached_push_tags,
             remotes: data.remotes,
             commits: data.commits,
             verified_signed_oids,
@@ -742,6 +762,13 @@ impl OpenRepoTab {
 
         let history_fingerprint = refs_history_fingerprint(summary.as_ref(), refs.as_deref());
         let skip_history = skip_history_if_fp.is_some() && skip_history_if_fp == history_fingerprint;
+        // Precompute Push Tag entries off-thread whenever refs changed so opening the
+        // Push Tag modal with 50k+ tags is an O(1) Arc::clone on the UI thread.
+        let cached_push_tags = if skip_history {
+            None
+        } else {
+            refs.as_deref().map(build_push_tag_entries)
+        };
 
         let commits = if skip_history {
             None
@@ -775,6 +802,7 @@ impl OpenRepoTab {
             repo_path: engine.repo_path,
             summary,
             refs,
+            cached_push_tags,
             remotes,
             commits,
             history_fingerprint,
@@ -989,6 +1017,9 @@ impl OpenRepoTab {
         if let Some(r) = snap.refs {
             self.refs = r;
         }
+        if let Some(pt) = snap.cached_push_tags {
+            self.cached_push_tags = pt;
+        }
         if let Some(rm) = snap.remotes {
             self.remotes = rm;
         }
@@ -1130,7 +1161,7 @@ impl OpenRepoTab {
 pub struct CloudPatchPreviewState {
     pub patch_id: String,
     pub loading: bool,
-    pub lines: Arc<[String]>,
+    pub lines: Arc<[SharedString]>,
     pub total_lines: usize,
     pub truncated: bool,
 }
@@ -3168,8 +3199,9 @@ impl GitHedgehogApp {
     }
 
     /// Fast working-tree-only refresh for Stage/Unstage/Discard/Save operations.
-    /// Runs only `working_tree_status` and `detect_repo_state` (~40ms) without reloading
-    /// commit history, refs, stashes, submodules, worktrees, LFS, or hooks.
+    /// Runs `working_tree_status`, `detect_repo_state`, and a lightweight `head_snapshot`
+    /// concurrently (~40ms) without reloading commit history unless an external HEAD/branch
+    /// switch is detected, and never swallows `.git/HEAD` or ref watcher events.
     pub fn refresh_working_tree_by_path(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
         let Some(repo) = self.open_repos.iter_mut().find(|r| r.engine.repo_path == root) else {
             return;
@@ -3183,14 +3215,24 @@ impl GitHedgehogApp {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || {
-                    let status = engine.working_tree_status()?;
-                    let state = engine.detect_repo_state();
-                    hedgehog_core::Result::Ok((status, state))
+                    let (status, state, head_snap) = std::thread::scope(|s| {
+                        let eng = &engine;
+                        let t_status = s.spawn(|| eng.working_tree_status());
+                        let t_head = s.spawn(|| eng.head_snapshot());
+                        let state = eng.detect_repo_state();
+                        (
+                            t_status.join().expect("status worker"),
+                            state,
+                            t_head.join().unwrap_or((None, None)),
+                        )
+                    });
+                    hedgehog_core::Result::Ok((status?, state, head_snap))
                 })
                 .await;
-            if let Ok(Ok((status, state))) = res {
+            if let Ok(Ok((status, state, (live_branch, live_oid)))) = res {
                 let _ = this.update(cx, |app, cx| {
                     let mut applied = false;
+                    let mut head_changed = false;
                     if let Some(repo) = app
                         .open_repos
                         .iter_mut()
@@ -3198,6 +3240,19 @@ impl GitHedgehogApp {
                     {
                         repo.status = status;
                         repo.summary.state = state;
+                        if repo.summary.head_branch != live_branch || repo.summary.head_oid != live_oid {
+                            repo.summary.head_branch = live_branch;
+                            repo.summary.head_oid = live_oid;
+                            head_changed = true;
+                            if repo.amend_commit
+                                && let Some((ref expected_branch, ref expected_oid)) = repo.amend_target
+                                && (repo.summary.head_branch.as_deref() != expected_branch.as_deref()
+                                    || repo.summary.head_oid.as_deref() != Some(expected_oid.as_str()))
+                            {
+                                repo.amend_commit = false;
+                                repo.amend_target = None;
+                            }
+                        }
                         if repo.summary.state == hedgehog_core::RepoState::Clean
                             && !repo.status.has_conflicts()
                         {
@@ -3208,14 +3263,20 @@ impl GitHedgehogApp {
                                 repo.workspace_view = WorkspaceView::FileStatus;
                             }
                         }
-                        if let Some(ref w) = repo.watcher
+                        if !head_changed
+                            && let Some(ref w) = repo.watcher
                             && let Some(seq) = watched_seq
                         {
-                            w.clear_up_to(seq);
+                            w.clear_worktree_up_to(seq);
                         }
                         applied = true;
                     }
                     if applied {
+                        if head_changed {
+                            // External branch switch or commit occurred before/during Stage:
+                            // immediately synchronize refs, sidebar, and commit history.
+                            app.refresh_repo_by_path(&root_owned, cx);
+                        }
                         app.reconcile_open_working_diff_for(&root_owned, cx);
                         cx.notify();
                     }
@@ -4405,6 +4466,8 @@ impl GitHedgehogApp {
         } else {
             None
         };
+        let expected_head_branch = head_branch.clone();
+        let expected_head_oid = repo.summary.head_oid.clone();
         let sign = repo.sign_commit;
 
         self.begin_busy(self.language.t("Creating commit...", "커밋 생성 중..."), cx);
@@ -4413,6 +4476,15 @@ impl GitHedgehogApp {
         cx.spawn_in(window, async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || {
+                    if !amend {
+                        let (live_branch, live_oid) = engine.head_snapshot();
+                        if live_branch != expected_head_branch || live_oid != expected_head_oid {
+                            return Err(hedgehog_core::HedgehogError::InvalidOperation(
+                                "HEAD or branch changed externally. Review the updated branch before committing."
+                                    .into(),
+                            ));
+                        }
+                    }
                     let expected = amend_target
                         .as_ref()
                         .map(|(br, oid)| (br.as_deref(), oid.as_str()));
@@ -4466,6 +4538,7 @@ impl GitHedgehogApp {
                         );
                     }
                     Ok(Err(e)) => {
+                        app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(ToastKind::Error, format!("Commit failed: {e}"), cx);
                     }
                     Err(e) => {
@@ -5691,18 +5764,8 @@ impl GitHedgehogApp {
                     .map(|r| r.name.clone())
             })
             .or_else(|| (repo.remotes.len() == 1).then(|| repo.remotes[0].name.clone()));
-        let tags: Arc<[PushTagEntry]> = repo
-            .refs
-            .iter()
-            .filter(|r| r.kind == hedgehog_core::RefKind::Tag)
-            .map(|r| {
-                PushTagEntry::new(
-                    r.full_name.clone(),
-                    r.canonical_name().to_string(),
-                    r.target_ref_oid().to_string(),
-                )
-            })
-            .collect();
+        // Reuse background-precomputed PushTagEntry Arc (O(1) on UI thread even with 50k+ tags).
+        let tags = Arc::clone(&repo.cached_push_tags);
         let selected_idx = tag_full_ref
             .as_deref()
             .and_then(|req| tags.iter().position(|t| t.full_ref == req || t.name == req))
@@ -7022,12 +7085,15 @@ impl GitHedgehogApp {
     pub fn restart_active_terminal(&mut self, cx: &mut Context<Self>) {
         let Some((repo_root, idx, title, cwd)) = self.active_repo().map(|r| {
             let idx = r.active_terminal_idx;
-            let title = r
+            let (title, cwd) = r
                 .terminals
                 .get(idx)
-                .map(|t| t.title.clone())
-                .unwrap_or_else(|| "main".into());
-            (r.engine.repo_path.clone(), idx, title, r.engine.repo_path.clone())
+                .map(|t| {
+                    let dir = resolve_restart_terminal_cwd(&t.cwd, &r.engine.repo_path);
+                    (t.title.clone(), dir)
+                })
+                .unwrap_or_else(|| ("main".into(), r.engine.repo_path.clone()));
+            (r.engine.repo_path.clone(), idx, title, cwd)
         }) else {
             return;
         };
@@ -7349,26 +7415,19 @@ impl GitHedgehogApp {
         let flow_gen = CloudClient::bump_oauth_generation();
         self.is_signing_in = false;
         let cfg = self.backend_config.clone();
-        let cloud = CloudClient::new(cfg.clone());
-        // Resolve the latest token (which may have been rotated in OS Keyring) and clear
-        // keyring synchronously BEFORE returning to LoginGate so an immediate re-login can never race.
-        let token_to_revoke = cloud
-            .load_persisted_session()
+        let fallback_token = self
+            .auth_session
+            .as_ref()
             .filter(|s| !s.is_offline_local && !s.access_token.is_empty())
-            .map(|s| s.access_token)
-            .or_else(|| {
-                self.auth_session
-                    .as_ref()
-                    .filter(|s| !s.is_offline_local && !s.access_token.is_empty())
-                    .map(|s| s.access_token.clone())
-            });
-        cloud.sign_out();
+            .map(|s| s.access_token.clone());
 
+        // Perform all OS Keyring reads/deletes and remote revocation off the UI thread,
+        // serialized under `SESSION_PERSIST_LOCK` with `flow_gen` so an immediate re-login
+        // or offline switch can never race.
         let rt_out = Arc::clone(&self.runtime);
         rt_out.spawn(async move {
             let client = CloudClient::new(cfg);
-            client.cancel_oauth_and_sync_keyring(flow_gen, None).await;
-            client.revoke_remote_session(token_to_revoke.as_deref()).await;
+            client.sign_out_and_revoke_for_gen(flow_gen, fallback_token).await;
         });
 
         self.clear_account();
@@ -7898,6 +7957,8 @@ impl GitHedgehogApp {
         };
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
+        let expected_branch = repo.summary.head_branch.clone();
+        let expected_head_oid = repo.summary.head_oid.clone();
         let patch_id = patch.id.clone();
         let cached_content = patch.patch_content;
         let title = patch.title;
@@ -7922,9 +7983,15 @@ impl GitHedgehogApp {
                         let fetched = client.get_cloud_patch_content(&fresh, &patch_id).await?;
                         (fetched, Some(fresh))
                     };
-                    tokio::task::spawn_blocking(move || engine.apply_patch(&content))
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Apply task join error: {e}"))??;
+                    tokio::task::spawn_blocking(move || {
+                        engine.apply_patch_for_head(
+                            &content,
+                            expected_branch.as_deref(),
+                            expected_head_oid.as_deref(),
+                        )
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Apply task join error: {e}"))??;
                     anyhow::Ok(refreshed_session)
                 })
                 .await;
@@ -7952,11 +8019,14 @@ impl GitHedgehogApp {
                             cx,
                         );
                     }
-                    Ok(Err(e)) => app.notify_toast(
-                        ToastKind::Error,
-                        format!("{}: {e}", app.language.t("Apply patch failed", "패치 적용 실패")),
-                        cx,
-                    ),
+                    Ok(Err(e)) => {
+                        app.refresh_repo_by_path(&root, cx);
+                        app.notify_toast(
+                            ToastKind::Error,
+                            format!("{}: {e}", app.language.t("Apply patch failed", "패치 적용 실패")),
+                            cx,
+                        );
+                    }
                     Err(e) => app.notify_toast(
                         ToastKind::Error,
                         format!("{}: {e}", app.language.t("Task error", "작업 오류")),
@@ -8192,10 +8262,12 @@ impl GitHedgehogApp {
                         {
                             app.auth_session = Some(fresh);
                         }
+                        let shared_lines: Arc<[SharedString]> =
+                            p.lines.iter().cloned().map(SharedString::from).collect();
                         app.expanded_patch_preview = Some(CloudPatchPreviewState {
                             patch_id,
                             loading: false,
-                            lines: p.lines,
+                            lines: shared_lines,
                             total_lines: p.total_lines,
                             truncated: p.truncated,
                         });
@@ -8355,6 +8427,14 @@ fn resolve_repository(dir: &std::path::Path) -> hedgehog_core::Result<Option<Git
     }
 }
 
+fn resolve_restart_terminal_cwd(saved_cwd: &std::path::Path, repo_root: &std::path::Path) -> PathBuf {
+    if saved_cwd.is_dir() {
+        saved_cwd.to_path_buf()
+    } else {
+        repo_root.to_path_buf()
+    }
+}
+
 fn filter_push_tag_indices(tags: &[PushTagEntry], query_lower: &str) -> Option<Arc<[usize]>> {
     if query_lower.is_empty() {
         return None;
@@ -8420,8 +8500,19 @@ fn resolve_push_tag_enter_selection(
 mod tests {
     use super::{
         PushTagEntry, editor_content, filter_push_tag_indices, is_push_tag_index_visible,
-        resolve_push_tag_enter_selection,
+        resolve_push_tag_enter_selection, resolve_restart_terminal_cwd,
     };
+
+    #[test]
+    fn restart_terminal_preserves_existing_worktree_cwd_and_falls_back_when_removed() {
+        let base = std::env::temp_dir().join(format!("hedgehog_wt_cwd_{}", uuid::Uuid::new_v4()));
+        let wt = base.join("wt-feature");
+        std::fs::create_dir_all(&wt).unwrap();
+        assert_eq!(resolve_restart_terminal_cwd(&wt, &base), wt);
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert_eq!(resolve_restart_terminal_cwd(&wt, &base), base);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn editor_rejects_changed_or_binary_files_and_preserves_crlf() {
