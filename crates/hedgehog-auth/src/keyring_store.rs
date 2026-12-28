@@ -102,6 +102,7 @@ impl KeyringStore {
                     .ok()
                     .filter(|s| !s.is_empty() && !s.contains('\0'))
             }
+            Err(keyring::Error::NoEntry) => None,
             Err(_) => entry
                 .get_password()
                 .ok()
@@ -177,8 +178,15 @@ impl KeyringStore {
 
     fn delete_generation_locked(key: &str, gen_id: Option<u8>) {
         for idx in 0..MAX_CHUNKS {
-            if let Ok(entry) = Entry::new(SERVICE_NAME, &chunk_key_name(key, gen_id, idx)) {
-                let _ = entry.delete_credential();
+            let Ok(entry) = Entry::new(SERVICE_NAME, &chunk_key_name(key, gen_id, idx)) else {
+                break;
+            };
+            // Chunks are always written contiguously from index 0, so stopping on the first
+            // `NoEntry` avoids scanning unused slots on every delete.
+            match entry.delete_credential() {
+                Ok(()) => {}
+                Err(keyring::Error::NoEntry) => break,
+                Err(_) => {}
             }
         }
     }
@@ -191,10 +199,28 @@ impl KeyringStore {
 
     pub fn delete_secret(key: &str) {
         let _guard = lock_keyring();
-        if let Ok(entry) = Entry::new(SERVICE_NAME, key) {
-            let _ = entry.delete_credential();
+        let Ok(entry) = Entry::new(SERVICE_NAME, key) else {
+            return;
+        };
+        let existing = Self::read_raw_entry(&entry);
+        let _ = entry.delete_credential();
+        match existing {
+            // Non-chunked values already had their chunk slots cleared when saved.
+            Some(ref raw) if !raw.starts_with("__chunked__:") => {}
+            Some(ref raw) => {
+                if let Some((gen_id, count)) = parse_chunked_header(raw) {
+                    for idx in 0..count {
+                        if let Ok(chunk) = Entry::new(SERVICE_NAME, &chunk_key_name(key, gen_id, idx)) {
+                            let _ = chunk.delete_credential();
+                        }
+                    }
+                }
+                Self::delete_all_chunks_locked(key);
+            }
+            None => {
+                Self::delete_all_chunks_locked(key);
+            }
         }
-        Self::delete_all_chunks_locked(key);
     }
 
     pub const KEY_AUTH_META: &'static str = "github_auth_meta";
