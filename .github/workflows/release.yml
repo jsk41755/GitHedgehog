@@ -202,7 +202,7 @@ jobs:
             Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
           }
       - name: Attest Windows build provenance
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/GitHedgehog-*-windows-x86_64-setup.exe
@@ -288,7 +288,7 @@ jobs:
           EOF
           dpkg-deb --build --root-owner-group "${DEB_ROOT}" "dist/git-hedgehog_${CLEAN_VER}_${OS_SLUG}_amd64.deb"
       - name: Attest Linux build provenance
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
@@ -478,7 +478,7 @@ jobs:
             fi
           done
       - name: Attest macOS build provenance
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
@@ -495,7 +495,7 @@ jobs:
     needs: [prepare, build-windows, verify-linux, build-macos]
     permissions:
       contents: write
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform release artifacts
