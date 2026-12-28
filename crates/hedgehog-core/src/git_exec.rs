@@ -280,6 +280,20 @@ impl GitEngine {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// Returns the canonical checked-out branch name (e.g. `v1`, never Git's disambiguated
+    /// `heads/v1` when a tag shares the same name), or `Ok(None)` when `HEAD` is detached.
+    pub fn current_branch_name(&self) -> Result<Option<String>> {
+        match self.run_git(&["symbolic-ref", "--quiet", "HEAD"]) {
+            Ok(raw) => Ok(raw
+                .trim()
+                .strip_prefix("refs/heads/")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)),
+            Err(HedgehogError::GitCommandFailed { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Reads repository summary (HEAD, branch, ahead/behind, state, GitFlow/LFS/signing config).
     pub fn summary(&self) -> Result<RepoSummary> {
         let name = self
@@ -295,11 +309,7 @@ impl GitEngine {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let sym_branch = self
-            .run_git(&["symbolic-ref", "--short", "HEAD"])
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let sym_branch = self.current_branch_name().ok().flatten();
 
         let is_detached = sym_branch.is_none() && head_oid.is_some();
 
@@ -889,8 +899,11 @@ impl GitEngine {
         if is_missing_or_dir {
             // If a tracked regular file/symlink was deleted and replaced by a directory with the
             // same name, `git add -- <path>` would recursively add files inside that directory.
-            // Check exact index entry metadata (`-z` avoids C-quoting) and use
-            // `update-index --force-remove` unless the entry is a submodule gitlink (mode 160000).
+            // Check exact index entry metadata (`-z` avoids C-quoting):
+            // - Submodule gitlink (mode 160000): stage pointer update via `git add -- <path>`.
+            // - Tracked non-submodule entry: remove strictly that index entry via `update-index`.
+            // - Already absent from index (e.g., repeated Stage clicks): no-op; NEVER fall through
+            //   to `git add -- <dir>` on a directory!
             let ls = self
                 .file_command(&[
                     "-c",
@@ -915,10 +928,14 @@ impl GitEngine {
                     }
                 }
             }
-            if is_tracked_entry && !is_submodule {
-                self.file_command(&["update-index", "--force-remove", "--", path])?;
+            if is_submodule {
+                self.file_command(&["add", "--", path])?;
                 return Ok(());
             }
+            if is_tracked_entry {
+                self.file_command(&["update-index", "--force-remove", "--", path])?;
+            }
+            return Ok(());
         }
         self.file_command(&["add", "--", path])?;
         Ok(())
@@ -1461,10 +1478,7 @@ impl GitEngine {
                 .map_err(|_| HedgehogError::InvalidOperation("No HEAD commit to amend.".into()))?
                 .trim()
                 .to_string();
-            let live_branch = self
-                .run_git(&["symbolic-ref", "--quiet", "HEAD"])
-                .ok()
-                .and_then(|s| s.trim().strip_prefix("refs/heads/").map(str::to_owned));
+            let live_branch = self.current_branch_name()?;
             if live_oid != expected_oid.trim() || live_branch.as_deref() != expected_branch {
                 return Err(HedgehogError::InvalidOperation(
                     "HEAD changed since Amend was enabled. Re-enable Amend to edit the new HEAD commit."
@@ -1624,10 +1638,10 @@ impl GitEngine {
 
     pub fn pull(&self, mode: PullMode) -> Result<String> {
         let tracking_remote = self
-            .run_git(&["symbolic-ref", "--short", "HEAD"])
+            .current_branch_name()
             .ok()
+            .flatten()
             .and_then(|br| {
-                let br = br.trim();
                 self.run_git(&["config", "--get", &format!("branch.{br}.remote")])
                     .ok()
             })
@@ -1646,8 +1660,8 @@ impl GitEngine {
     }
 
     /// Fetches a Pull Request head directly via `refs/pull/<pr_number>/head` on `remote`
-    /// and checks it out onto a dedicated `pr/<pr_number>` branch so fork PRs whose source
-    /// branch shares a name with a local branch never check out the unrelated local branch.
+    /// and checks it out onto a dedicated `pr/<pr_number>` branch without ever running
+    /// `checkout -B` or `reset --hard`, so local commits and ignored files are never overwritten.
     pub fn checkout_pull_request(&self, remote: &str, pr_number: u64) -> Result<String> {
         validate_non_flag(remote, "remote name")?;
         if pr_number == 0 {
@@ -1669,22 +1683,42 @@ impl GitEngine {
             .to_string();
         let local_branch = format!("pr/{pr_number}");
         let local_full_ref = format!("refs/heads/{local_branch}");
-        let current_head = self
-            .run_git(&["symbolic-ref", "--quiet", "HEAD"])
+        let existing_oid = self
+            .run_git(&["show-ref", "--verify", "--hash", &local_full_ref])
             .ok()
-            .map(|s| s.trim().to_string());
-        if current_head.as_deref() == Some(local_full_ref.as_str()) {
-            if self.run_git(&["merge", "--ff-only", &fetched_oid]).is_err() {
-                let status = self.run_git(&["status", "--porcelain"])?;
-                if !status.trim().is_empty() {
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        match existing_oid {
+            None => {
+                // Brand-new PR branch: use safe `-b` (never `-B` or `--force`).
+                self.run_git(&["checkout", "-b", &local_branch, &fetched_oid])?;
+            }
+            Some(old_oid) => {
+                let current_head = self
+                    .run_git(&["symbolic-ref", "--quiet", "HEAD"])
+                    .ok()
+                    .map(|s| s.trim().to_string());
+                if old_oid == fetched_oid {
+                    if current_head.as_deref() != Some(local_full_ref.as_str()) {
+                        self.run_git(&["checkout", &local_branch, "--"])?;
+                    }
+                } else if self
+                    .run_git(&["merge-base", "--is-ancestor", &old_oid, &fetched_oid])
+                    .is_ok()
+                {
+                    // Pure fast-forward update: switch cleanly and fast-forward (Git protects
+                    // uncommitted and untracked/ignored worktree files from being clobbered).
+                    if current_head.as_deref() != Some(local_full_ref.as_str()) {
+                        self.run_git(&["checkout", &local_branch, "--"])?;
+                    }
+                    self.run_git(&["merge", "--ff-only", &fetched_oid])?;
+                } else {
                     return Err(HedgehogError::InvalidOperation(format!(
-                        "Branch '{local_branch}' has uncommitted changes. Commit or stash before updating."
+                        "Local branch '{local_branch}' has diverged from PR #{pr_number} (may contain local commits or the PR was force-pushed). Rename or delete '{local_branch}' before checking out the updated PR."
                     )));
                 }
-                self.run_git(&["reset", "--hard", &fetched_oid, "--"])?;
             }
-        } else {
-            self.run_git(&["checkout", "-B", &local_branch, &fetched_oid])?;
         }
         Ok(local_branch)
     }
@@ -1933,7 +1967,22 @@ impl GitEngine {
 
     // --- Submodules, Worktrees, LFS, Hooks, Blame ---
 
+    pub(crate) fn has_submodule_markers(&self) -> bool {
+        if self.repo_path.join(".gitmodules").is_file()
+            || self.git_common_dir.join("modules").is_dir()
+            || self.git_dir.join("modules").is_dir()
+        {
+            return true;
+        }
+        std::fs::read_to_string(self.git_common_dir.join("config"))
+            .is_ok_and(|cfg| cfg.contains("[submodule "))
+    }
+
     pub fn list_submodules(&self) -> Result<Vec<SubmoduleInfo>> {
+        // Avoid spawning slow `git submodule status` (~500ms on Windows) in repos with no submodules.
+        if !self.has_submodule_markers() {
+            return Ok(Vec::new());
+        }
         let out = self.run_git(&["submodule", "status"]).unwrap_or_default();
         // Parse `.gitmodules` in one pass (mapping path -> url) instead of N sequential git spawns.
         let mut path_to_url: HashMap<String, String> = HashMap::new();
@@ -2055,7 +2104,41 @@ impl GitEngine {
         }
     }
 
+    pub(crate) fn has_lfs_markers(&self) -> bool {
+        if self.git_common_dir.join("lfs").is_dir()
+            || self.git_dir.join("lfs").is_dir()
+            || self.repo_path.join(".lfsconfig").is_file()
+        {
+            return true;
+        }
+        for attr_path in [
+            self.repo_path.join(".gitattributes"),
+            self.git_common_dir.join("info").join("attributes"),
+        ] {
+            if std::fs::read_to_string(&attr_path).is_ok_and(|s| s.contains("filter=lfs")) {
+                return true;
+            }
+        }
+        if std::fs::read_to_string(self.git_common_dir.join("config"))
+            .is_ok_and(|cfg| cfg.contains("[lfs") || cfg.contains("[filter \"lfs\"]"))
+        {
+            return true;
+        }
+        for hook in ["pre-push", "post-checkout", "post-merge"] {
+            if std::fs::read_to_string(self.git_common_dir.join("hooks").join(hook))
+                .is_ok_and(|s| s.contains("git-lfs"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn list_lfs_files(&self) -> Result<Vec<LfsFileInfo>> {
+        // Avoid spawning slow `git lfs ls-files` (~450ms on Windows) when LFS is not installed or used.
+        if !is_git_lfs_installed(&self.git_binary) || !self.has_lfs_markers() {
+            return Ok(Vec::new());
+        }
         let out = self.run_git(&["lfs", "ls-files"]).unwrap_or_default();
         let mut files = Vec::new();
         for line in out.lines() {
@@ -2616,8 +2699,25 @@ pub(crate) fn checked_working_file_path(root: &Path, rel_path: &str) -> Result<P
     Ok(path)
 }
 
-fn base_command(git_binary: &Path) -> Command {
+pub(crate) fn base_command(git_binary: &Path) -> Command {
     let mut cmd = Command::new(git_binary);
+    // Strip inherited Git repository-override variables so an outer shell/IDE/hook with
+    // `GIT_DIR` or `GIT_INDEX_FILE` set can never redirect Git commands to another repository.
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_SUPER_PREFIX",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(var);
+    }
     // Keep Git's messages in English across all OS locales without forcing `LC_CTYPE=C`
     // (which would break UTF-8 hooks, GPG/pinentry, and Unicode `--regexp-ignore-case` search).
     cmd.env_remove("LC_ALL")

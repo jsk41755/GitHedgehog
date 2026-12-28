@@ -610,6 +610,157 @@ mod integration_tests {
     }
 
     #[test]
+    fn repeated_deleted_stage_pr_divergence_same_name_amend_git_dir_scrub_and_fast_markers() {
+        let engine = file_test_repo();
+        let foo = engine.repo_path.join("foo");
+        std::fs::write(&foo, "orig\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("initial", false, false).unwrap();
+
+        // 1. Submodule & LFS fast-path markers are false on plain repos and true when present.
+        assert!(!engine.has_submodule_markers());
+        assert!(!engine.has_lfs_markers());
+        std::fs::write(
+            engine.repo_path.join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs\n",
+        )
+        .unwrap();
+        assert!(engine.has_lfs_markers());
+        std::fs::remove_file(engine.repo_path.join(".gitattributes")).unwrap();
+        assert!(!engine.has_lfs_markers());
+
+        // 2. Repeated `stage_file("foo")` after deleting `foo` and replacing with directory `foo/sub.txt`
+        //    must NEVER add `foo/sub.txt` on the 2nd (or Nth) call!
+        std::fs::remove_file(&foo).unwrap();
+        std::fs::create_dir(&foo).unwrap();
+        std::fs::write(foo.join("sub.txt"), "inside dir\n").unwrap();
+        engine.stage_file("foo").unwrap();
+        engine.stage_file("foo").unwrap();
+        let st = engine.working_tree_status().unwrap();
+        assert!(
+            st.staged
+                .iter()
+                .any(|f| f.path == "foo" && f.kind == FileChangeKind::Deleted)
+        );
+        assert!(
+            !st.staged.iter().any(|f| f.path.starts_with("foo/")),
+            "repeated stage_file must never add files inside same-named directory: {:?}",
+            st.staged
+        );
+        engine.run_git(&["reset", "--hard", "HEAD"]).unwrap();
+        let _ = std::fs::remove_dir_all(&foo);
+
+        // 3. Same-named branch & tag (`v1`): `summary().head_branch` must return `Some("v1")`
+        //    (NOT `heads/v1`) and `commit_with_amend_guard` must accept a normal Amend!
+        engine.create_branch("v1", None, true).unwrap();
+        engine.create_tag("v1", "HEAD", Some("tag v1")).unwrap();
+        let summary = engine.summary().unwrap();
+        assert_eq!(summary.head_branch.as_deref(), Some("v1"));
+        let head_oid = summary.head_oid.as_deref().unwrap();
+        engine
+            .commit_with_amend_guard(
+                "amended on v1",
+                Some((summary.head_branch.as_deref(), head_oid)),
+                false,
+            )
+            .unwrap();
+        assert_eq!(engine.head_commit_message().unwrap().unwrap().0, "amended on v1");
+
+        // 4. `checkout_pull_request` must refuse to overwrite diverged local commits on `pr/99`,
+        //    while allowing pure fast-forward updates cleanly.
+        let origin_path = std::env::temp_dir().join(format!("hedgehog_pr_origin_{}", uuid::Uuid::new_v4()));
+        engine
+            .run_git(&["init", "--bare", "-b", "main", origin_path.to_str().unwrap()])
+            .unwrap();
+        engine
+            .add_remote("origin", origin_path.to_str().unwrap())
+            .unwrap();
+        engine.checkout("main").unwrap();
+        engine.push_branch("origin", "main", "main", true).unwrap();
+
+        let peer_dir = std::env::temp_dir().join(format!("hedgehog_pr_safe_{}", uuid::Uuid::new_v4()));
+        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir, None).unwrap();
+        let peer = GitEngine::open(&peer_dir).unwrap();
+        peer.run_git(&["config", "user.name", "Peer"]).unwrap();
+        peer.run_git(&["config", "user.email", "peer@example.com"])
+            .unwrap();
+        std::fs::write(peer_dir.join("pr.txt"), "v1\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("pr v1", false, false).unwrap();
+        peer.run_git(&["push", "origin", "HEAD:refs/pull/99/head"])
+            .unwrap();
+
+        // First checkout creates `pr/99`
+        assert_eq!(engine.checkout_pull_request("origin", 99).unwrap(), "pr/99");
+        // Fast-forward update on remote PR #99 succeeds cleanly
+        std::fs::write(peer_dir.join("pr.txt"), "v2\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("pr v2", false, false).unwrap();
+        let pr_v2_oid = peer.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        peer.run_git(&["push", "origin", "HEAD:refs/pull/99/head"])
+            .unwrap();
+        assert_eq!(engine.checkout_pull_request("origin", 99).unwrap(), "pr/99");
+        assert_eq!(engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim(), pr_v2_oid);
+
+        // Add a local commit on `pr/99` -> now `pr/99` diverged from a force-pushed PR #99!
+        std::fs::write(engine.repo_path.join("my_local_work.txt"), "precious\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("my local commit on pr/99", false, false).unwrap();
+        let local_pr_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // Remote PR #99 gets force-pushed to a different commit
+        peer.run_git(&["commit", "--amend", "-m", "pr v2 amended"])
+            .unwrap();
+        peer.run_git(&["push", "-f", "origin", "HEAD:refs/pull/99/head"])
+            .unwrap();
+
+        // Checkout while ON `pr/99` must refuse and preserve local commit
+        assert!(
+            engine.checkout_pull_request("origin", 99).is_err(),
+            "must refuse overwriting diverged local pr/99 while checked out"
+        );
+        assert_eq!(
+            engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim(),
+            local_pr_oid
+        );
+
+        // Checkout while on ANOTHER branch (`main`) must ALSO refuse (no `-B` overwrite!)
+        engine.checkout("main").unwrap();
+        assert!(
+            engine.checkout_pull_request("origin", 99).is_err(),
+            "must refuse overwriting diverged local pr/99 from another branch"
+        );
+        assert_eq!(
+            engine.run_git(&["rev-parse", "refs/heads/pr/99"]).unwrap().trim(),
+            local_pr_oid,
+            "local pr/99 commit must stay intact"
+        );
+
+        // 5. `base_command` must explicitly remove inherited `GIT_DIR` / `GIT_INDEX_FILE` / `GIT_WORK_TREE`.
+        let cmd = crate::git_exec::base_command(engine.git_binary());
+        let removed: Vec<&std::ffi::OsStr> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+        ] {
+            assert!(
+                removed.iter().any(|k| *k == std::ffi::OsStr::new(var)),
+                "base_command must remove inherited {var}"
+            );
+        }
+
+        std::fs::remove_dir_all(&peer_dir).unwrap();
+        std::fs::remove_dir_all(&origin_path).unwrap();
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
     fn stale_checkout_cannot_restore_a_same_named_working_file() {
         let engine = file_test_repo();
         let path = engine.repo_path.join("topic");

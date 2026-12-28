@@ -170,14 +170,7 @@ impl UndoManager {
 }
 
 fn current_branch(engine: &GitEngine) -> Result<Option<String>> {
-    match engine.run_git(&["symbolic-ref", "--short", "HEAD"]) {
-        Ok(name) => {
-            let trimmed = name.trim();
-            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
-        }
-        Err(HedgehogError::GitCommandFailed { .. }) => Ok(None),
-        Err(e) => Err(e),
-    }
+    engine.current_branch_name()
 }
 
 fn verify_head(engine: &GitEngine, oid: &str, branch: &Option<String>) -> Result<()> {

@@ -1,23 +1,13 @@
 use crate::error::{HedgehogError, Result};
-use crate::git_exec::GitEngine;
+use crate::git_exec::{GitEngine, base_command};
 use crate::models::{RebaseAction, RebaseTodoItem, RepoState};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
 /// Returns the currently checked-out symbolic branch (or `None` if detached) and HEAD OID.
 pub fn current_head_ref_and_oid(engine: &GitEngine) -> Result<(Option<String>, String)> {
-    let branch = match engine.run_git(&["symbolic-ref", "--short", "HEAD"]) {
-        Ok(name) => {
-            let trimmed = name.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        Err(HedgehogError::GitCommandFailed { .. }) => None,
-        Err(e) => return Err(e),
-    };
+    let branch = engine.current_branch_name()?;
     let head_oid = engine
         .run_git(&["rev-parse", "--verify", "HEAD"])?
         .trim()
@@ -218,7 +208,7 @@ pub fn execute_interactive_rebase_for_head(
         std::fs::write(plan.0.join("comment_char"), ch.to_string())?;
     }
     std::fs::write(plan.0.join("todo"), todo)?;
-    let mut cmd = Command::new(engine.git_binary());
+    let mut cmd = base_command(engine.git_binary());
     cmd.env("HEDGEHOG_PLAN", &plan.0)
         .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR);
     if let Some(ch) = custom_comment_char {
@@ -272,13 +262,8 @@ fn saved_comment_char(engine: &GitEngine) -> Option<char> {
 }
 
 fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x0800_0000);
     let output = cmd
         .current_dir(&engine.repo_path)
-        .env_remove("LC_ALL")
-        .env("LC_MESSAGES", "C")
-        .env("LANGUAGE", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", MESSAGE_EDITOR)
         .output()?;
@@ -292,7 +277,7 @@ fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
 }
 
 pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
-    let mut cmd = Command::new(engine.git_binary());
+    let mut cmd = base_command(engine.git_binary());
     if let Some(ch) = saved_comment_char(engine) {
         cmd.args(["-c", &format!("core.commentChar={ch}")]);
     }
@@ -301,7 +286,7 @@ pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
 }
 
 pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
-    let mut cmd = Command::new(engine.git_binary());
+    let mut cmd = base_command(engine.git_binary());
     if let Some(ch) = saved_comment_char(engine) {
         cmd.args(["-c", &format!("core.commentChar={ch}")]);
     }
