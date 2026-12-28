@@ -42,7 +42,15 @@ def collect_packages(filter_platform: str | None) -> list[dict]:
     cmd = ["cargo", "metadata", "--locked", "--format-version", "1"]
     if filter_platform:
         cmd.extend(["--filter-platform", filter_platform])
-    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    # Always decode `cargo metadata` as UTF-8 regardless of OS default locale (e.g. cp949/cp1252 on Windows).
+    proc = subprocess.run(
+        cmd,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+    )
     meta = json.loads(proc.stdout)
     workspace_ids = set(meta.get("workspace_members", []))
     packages = [
@@ -55,6 +63,12 @@ def collect_packages(filter_platform: str | None) -> list[dict]:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
     parser = argparse.ArgumentParser(description="Generate THIRD-PARTY-LICENSES.txt")
     parser.add_argument(
         "-o",
