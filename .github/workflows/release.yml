@@ -126,7 +126,12 @@ jobs:
               [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERT_B64))
               $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
               if (-not $signtool) { throw "signtool.exe not found on runner" }
-              $signCmd = "`"$($signtool.FullName)`" sign /f `"$pfxPath`" /p `"$($env:WIN_CERT_PWD)`" /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `$f"
+              # Read PFX path/password from environment inside a wrapper script so Inno Setup's
+              # SignTool placeholder expansion ($f, $p, $q, $$) never mangles or leaks the password.
+              $signWrapper = (Resolve-Path "assets\packaging\windows\sign-installer.ps1").Path.Replace('$', '$$')
+              $env:WIN_CERT_PFX_PATH = $pfxPath
+              $env:WIN_SIGNTOOL_PATH = $signtool.FullName
+              $signCmd = "pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `$q$signWrapper`$q `$f"
               $isccArgs += "/DUseSignTool=1"
               $isccArgs += "/Ssigntool=$signCmd"
             }
@@ -134,6 +139,8 @@ jobs:
             & $isccPath @isccArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
+            Remove-Item Env:WIN_CERT_PFX_PATH -ErrorAction SilentlyContinue
+            Remove-Item Env:WIN_SIGNTOOL_PATH -ErrorAction SilentlyContinue
             Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
           }
           if (-not (Test-Path $setupPath)) { throw "Expected installer not found at $setupPath" }
