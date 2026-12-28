@@ -265,6 +265,12 @@ pub struct ConflictFile {
     pub(crate) original: std::sync::Arc<str>,
 }
 
+impl ConflictFile {
+    pub fn original_content(&self) -> &str {
+        &self.original
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RebaseAction {
     Pick,

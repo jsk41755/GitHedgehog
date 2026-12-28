@@ -881,6 +881,45 @@ impl GitEngine {
     // --- Staging & Diff ---
 
     pub fn stage_file(&self, path: &str) -> Result<()> {
+        let abs = self.repo_path.join(path);
+        let is_missing_or_dir = match std::fs::symlink_metadata(&abs) {
+            Ok(m) => m.is_dir(),
+            Err(_) => true,
+        };
+        if is_missing_or_dir {
+            // If a tracked regular file/symlink was deleted and replaced by a directory with the
+            // same name, `git add -- <path>` would recursively add files inside that directory.
+            // Check exact index entry metadata (`-z` avoids C-quoting) and use
+            // `update-index --force-remove` unless the entry is a submodule gitlink (mode 160000).
+            let ls = self
+                .file_command(&[
+                    "-c",
+                    "core.quotePath=false",
+                    "ls-files",
+                    "--stage",
+                    "-z",
+                    "--",
+                    path,
+                ])
+                .unwrap_or_default();
+            let mut is_tracked_entry = false;
+            let mut is_submodule = false;
+            for entry in ls.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+                let s = String::from_utf8_lossy(entry);
+                if let Some((meta, entry_path)) = s.split_once('\t')
+                    && entry_path == path
+                {
+                    is_tracked_entry = true;
+                    if meta.starts_with("160000 ") {
+                        is_submodule = true;
+                    }
+                }
+            }
+            if is_tracked_entry && !is_submodule {
+                self.file_command(&["update-index", "--force-remove", "--", path])?;
+                return Ok(());
+            }
+        }
         self.file_command(&["add", "--", path])?;
         Ok(())
     }
@@ -1407,6 +1446,36 @@ impl GitEngine {
         self.run_git(&args)
     }
 
+    /// Commits staged changes, and when amending verifies that live `HEAD` branch and commit OID
+    /// still match the commit active when Amend was toggled ON (prevents amending the wrong commit
+    /// after switching branches or receiving external commits).
+    pub fn commit_with_amend_guard(
+        &self,
+        message: &str,
+        amend_expected_head: Option<(Option<&str>, &str)>,
+        sign: bool,
+    ) -> Result<String> {
+        if let Some((expected_branch, expected_oid)) = amend_expected_head {
+            let live_oid = self
+                .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+                .map_err(|_| HedgehogError::InvalidOperation("No HEAD commit to amend.".into()))?
+                .trim()
+                .to_string();
+            let live_branch = self
+                .run_git(&["symbolic-ref", "--quiet", "HEAD"])
+                .ok()
+                .and_then(|s| s.trim().strip_prefix("refs/heads/").map(str::to_owned));
+            if live_oid != expected_oid.trim() || live_branch.as_deref() != expected_branch {
+                return Err(HedgehogError::InvalidOperation(
+                    "HEAD changed since Amend was enabled. Re-enable Amend to edit the new HEAD commit."
+                        .into(),
+                ));
+            }
+            return self.commit(message, true, sign);
+        }
+        self.commit(message, false, sign)
+    }
+
     pub fn checkout(&self, target: &str) -> Result<()> {
         validate_non_flag(target, "checkout target")?;
         // Without the final separator Git may restore a same-named working
@@ -1477,11 +1546,32 @@ impl GitEngine {
 
     pub fn merge(&self, branch: &str, no_ff: bool) -> Result<String> {
         validate_non_flag(branch, "merge branch")?;
+        // Git resolves ambiguous bare names to `refs/tags/<name>` BEFORE `refs/heads/<name>`.
+        // Always disambiguate to an explicit branch ref when a local/remote branch exists.
+        let resolved = if branch.starts_with("refs/") {
+            branch.to_string()
+        } else {
+            let local_ref = format!("refs/heads/{branch}");
+            let remote_ref = format!("refs/remotes/{branch}");
+            if self
+                .run_git(&["show-ref", "--verify", "--quiet", &local_ref])
+                .is_ok()
+            {
+                local_ref
+            } else if self
+                .run_git(&["show-ref", "--verify", "--quiet", &remote_ref])
+                .is_ok()
+            {
+                remote_ref
+            } else {
+                branch.to_string()
+            }
+        };
         let mut args = vec!["merge", "--no-edit"];
         if no_ff {
             args.push("--no-ff");
         }
-        args.push(branch);
+        args.push(&resolved);
         self.run_git(&args)
     }
 
@@ -1546,10 +1636,57 @@ impl GitEngine {
             .unwrap_or_else(|| "origin".to_string());
         let use_github_auth = self.remote_uses_github_https(&tracking_remote, false);
         match mode {
-            PullMode::Merge => self.run_git_network_for(&["pull"], use_github_auth),
+            // Explicitly pass `--no-rebase` so `pull.rebase=true` in user config never overrides Merge/FF-only.
+            PullMode::Merge => self.run_git_network_for(&["pull", "--no-rebase"], use_github_auth),
             PullMode::Rebase => self.run_git_network_for(&["pull", "--rebase"], use_github_auth),
-            PullMode::FastForwardOnly => self.run_git_network_for(&["pull", "--ff-only"], use_github_auth),
+            PullMode::FastForwardOnly => {
+                self.run_git_network_for(&["pull", "--no-rebase", "--ff-only"], use_github_auth)
+            }
         }
+    }
+
+    /// Fetches a Pull Request head directly via `refs/pull/<pr_number>/head` on `remote`
+    /// and checks it out onto a dedicated `pr/<pr_number>` branch so fork PRs whose source
+    /// branch shares a name with a local branch never check out the unrelated local branch.
+    pub fn checkout_pull_request(&self, remote: &str, pr_number: u64) -> Result<String> {
+        validate_non_flag(remote, "remote name")?;
+        if pr_number == 0 {
+            return Err(HedgehogError::InvalidOperation(
+                "Invalid pull request number".into(),
+            ));
+        }
+        if !self.run_git(&["remote"])?.lines().any(|name| name == remote) {
+            return Err(HedgehogError::InvalidOperation(
+                "Remote not found. Refresh and try again.".into(),
+            ));
+        }
+        let remote_ref = format!("refs/pull/{pr_number}/head");
+        let use_github_auth = self.remote_uses_github_https(remote, false);
+        self.run_git_network_for(&["fetch", "--", remote, &remote_ref], use_github_auth)?;
+        let fetched_oid = self
+            .run_git(&["rev-parse", "--verify", "FETCH_HEAD"])?
+            .trim()
+            .to_string();
+        let local_branch = format!("pr/{pr_number}");
+        let local_full_ref = format!("refs/heads/{local_branch}");
+        let current_head = self
+            .run_git(&["symbolic-ref", "--quiet", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string());
+        if current_head.as_deref() == Some(local_full_ref.as_str()) {
+            if self.run_git(&["merge", "--ff-only", &fetched_oid]).is_err() {
+                let status = self.run_git(&["status", "--porcelain"])?;
+                if !status.trim().is_empty() {
+                    return Err(HedgehogError::InvalidOperation(format!(
+                        "Branch '{local_branch}' has uncommitted changes. Commit or stash before updating."
+                    )));
+                }
+                self.run_git(&["reset", "--hard", &fetched_oid, "--"])?;
+            }
+        } else {
+            self.run_git(&["checkout", "-B", &local_branch, &fetched_oid])?;
+        }
+        Ok(local_branch)
     }
 
     /// Publish only the explicitly chosen branch. A new tracking relationship

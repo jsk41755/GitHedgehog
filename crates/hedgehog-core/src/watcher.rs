@@ -64,29 +64,9 @@ impl RepoWatcher {
         let cb_pending = Arc::clone(&pending_new_dirs);
 
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            let Ok(event) = res else {
-                return;
-            };
-            // Ignore read/open/access and metadata-only events (such as `git status` stat checks)
-            let is_content_change = matches!(
-                event.kind,
-                EventKind::Create(_)
-                    | EventKind::Remove(_)
-                    | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Any)
-            );
-            if !is_content_change {
-                return;
-            }
-
-            // Empty `event.paths` signals a kernel rescan/overflow event — never swallow it.
-            let is_noisy = !event.paths.is_empty()
-                && event
-                    .paths
-                    .iter()
-                    .all(|p| is_noisy_path(p, &cb_root, cb_git.as_deref(), cb_common.as_deref()));
-
             #[cfg(target_os = "linux")]
-            if matches!(event.kind, EventKind::Create(_))
+            if let Ok(ref event) = res
+                && matches!(event.kind, EventKind::Create(_))
                 && let Ok(mut pending) = cb_pending.lock()
             {
                 for p in &event.paths {
@@ -101,7 +81,7 @@ impl RepoWatcher {
                 }
             }
 
-            if !is_noisy {
+            if should_trigger_refresh(&res, &cb_root, cb_git.as_deref(), cb_common.as_deref()) {
                 change_seq_cb.fetch_add(1, Ordering::Release);
             }
         })?;
@@ -226,6 +206,39 @@ impl RepoWatcher {
             self.watched_count.fetch_add(added, Ordering::Relaxed);
         }
     }
+}
+
+fn should_trigger_refresh(
+    res: &notify::Result<Event>,
+    repo_root: &Path,
+    git_dir: Option<&Path>,
+    git_common_dir: Option<&Path>,
+) -> bool {
+    let Ok(event) = res else {
+        // Watcher errors (such as kernel event queue overflows) must trigger a rescan.
+        return true;
+    };
+    // Kernel queue overflow / rescan notifications (e.g. `EventKind::Other` + `Flag::Rescan`)
+    // must bypass `is_content_change` and `is_noisy` filters so bulk changes are never missed.
+    if event.need_rescan() {
+        return true;
+    }
+    let is_content_change = matches!(
+        event.kind,
+        EventKind::Create(_)
+            | EventKind::Remove(_)
+            | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Any)
+    );
+    if !is_content_change {
+        return false;
+    }
+    if event.paths.is_empty() {
+        return true;
+    }
+    !event
+        .paths
+        .iter()
+        .all(|p| is_noisy_path(p, repo_root, git_dir, git_common_dir))
 }
 
 fn is_noisy_git_rel(rel: &Path) -> bool {
@@ -450,5 +463,28 @@ mod tests {
         );
         assert!(!watcher.poll_changed());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overflow_rescan_events_and_watcher_errors_always_trigger_refresh() {
+        let root = Path::new("/tmp/my-repo");
+        let rescan_event = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(rescan_event.need_rescan());
+        assert!(should_trigger_refresh(&Ok(rescan_event), root, None, None));
+
+        // Even a rescan attached to a noisy path must still trigger refresh.
+        let rescan_noisy = Event::new(EventKind::Other)
+            .add_path(root.join("target/debug/out"))
+            .set_flag(notify::event::Flag::Rescan);
+        assert!(should_trigger_refresh(&Ok(rescan_noisy), root, None, None));
+
+        // Plain watcher errors must also trigger rescan.
+        let err: notify::Result<Event> = Err(notify::Error::generic("queue overflow"));
+        assert!(should_trigger_refresh(&err, root, None, None));
+
+        // Non-rescan access events remain ignored.
+        let access =
+            Event::new(EventKind::Access(notify::event::AccessKind::Any)).add_path(root.join("src/main.rs"));
+        assert!(!should_trigger_refresh(&Ok(access), root, None, None));
     }
 }

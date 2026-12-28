@@ -472,6 +472,144 @@ mod integration_tests {
     }
 
     #[test]
+    fn amend_guard_same_name_branch_merge_stage_deleted_dir_pull_merge_and_fork_pr() {
+        let engine = file_test_repo();
+        let foo = engine.repo_path.join("foo");
+        std::fs::write(&foo, "file-foo\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base commit", false, false).unwrap();
+        let base_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // 1. Amend guard: reject amending if branch or HEAD changed since Amend was enabled
+        engine.create_branch("other", None, true).unwrap();
+        assert!(
+            engine
+                .commit_with_amend_guard("wrong amend", Some((Some("main"), &base_oid)), false)
+                .is_err(),
+            "amend guard must fail after switching branch even at same commit OID"
+        );
+        engine.checkout("main").unwrap();
+        engine
+            .commit_with_amend_guard("amended base", Some((Some("main"), &base_oid)), false)
+            .unwrap();
+        assert_eq!(engine.head_commit_message().unwrap().unwrap().0, "amended base");
+
+        // 2. Single-file stage of a deleted file replaced by a same-named directory must NOT stage
+        //    files inside that new directory!
+        std::fs::remove_file(&foo).unwrap();
+        std::fs::create_dir(&foo).unwrap();
+        std::fs::write(foo.join("nested.txt"), "untracked inside dir\n").unwrap();
+        engine.stage_file("foo").unwrap();
+        let status = engine.working_tree_status().unwrap();
+        assert!(
+            status
+                .staged
+                .iter()
+                .any(|f| f.path == "foo" && f.kind == FileChangeKind::Deleted),
+            "deleted file 'foo' should be staged"
+        );
+        assert!(
+            !status.staged.iter().any(|f| f.path.starts_with("foo/")),
+            "files inside same-named directory 'foo/' must NOT be staged: {:?}",
+            status.staged
+        );
+        engine.run_git(&["reset", "--hard", "HEAD"]).unwrap();
+        let _ = std::fs::remove_dir_all(&foo);
+
+        // 3. Same-named branch & tag merge: branch `v1` has a newer commit than tag `v1`.
+        //    Merging `v1` must merge `refs/heads/v1`, NOT `refs/tags/v1`!
+        let main_base = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        engine.create_branch("v1", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("branch_v1.txt"), "from branch\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("branch v1 commit", false, false).unwrap();
+        let branch_v1_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        // Create tag `v1` pointing to older `main_base` (different from branch `v1`!)
+        engine.create_tag("v1", &main_base, Some("tag v1")).unwrap();
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("main_side.txt"), "from main\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("main side commit", false, false).unwrap();
+        engine.merge("v1", false).unwrap();
+        let second_parent = engine
+            .run_git(&["rev-parse", "HEAD^2"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(
+            second_parent, branch_v1_oid,
+            "merge must resolve same-named branch refs/heads/v1 instead of refs/tags/v1"
+        );
+        assert!(engine.repo_path.join("branch_v1.txt").exists());
+
+        // 4. PullMode::Merge must still merge (NOT rebase) when `pull.rebase = true`!
+        let origin_path = engine.repo_path.join("origin.git");
+        engine
+            .run_git(&["init", "--bare", "-b", "main", "origin.git"])
+            .unwrap();
+        engine
+            .add_remote("origin", origin_path.to_str().unwrap())
+            .unwrap();
+        engine.push_branch("origin", "main", "main", true).unwrap();
+
+        let peer_dir = std::env::temp_dir().join(format!("hedgehog_pull_{}", uuid::Uuid::new_v4()));
+        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir, None).unwrap();
+        let peer = GitEngine::open(&peer_dir).unwrap();
+        peer.run_git(&["config", "user.name", "Peer"]).unwrap();
+        peer.run_git(&["config", "user.email", "peer@example.com"])
+            .unwrap();
+        std::fs::write(peer_dir.join("remote_change.txt"), "remote\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("remote commit", false, false).unwrap();
+        peer.push_branch("origin", "main", "main", false).unwrap();
+
+        // Create a divergent local commit AND enable `pull.rebase = true`
+        std::fs::write(engine.repo_path.join("local_change.txt"), "local\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("local commit", false, false).unwrap();
+        engine.run_git(&["config", "pull.rebase", "true"]).unwrap();
+        engine.pull(PullMode::Merge).unwrap();
+        let parents = engine
+            .run_git(&["rev-list", "--parents", "-n", "1", "HEAD"])
+            .unwrap();
+        assert_eq!(
+            parents.split_whitespace().count(),
+            3,
+            "PullMode::Merge must create a merge commit even with pull.rebase=true: {parents}"
+        );
+
+        // 5. Fork PR checkout via `refs/pull/42/head` must check out `pr/42` at the fork commit
+        //    without checking out local `main` or mutating local `main`!
+        let local_main_before = engine
+            .run_git(&["rev-parse", "refs/heads/main"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(peer_dir.join("fork_pr.txt"), "from fork PR\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("fork pr commit", false, false).unwrap();
+        let fork_pr_oid = peer.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        peer.run_git(&["push", "origin", "HEAD:refs/pull/42/head"])
+            .unwrap();
+
+        let checked_out = engine.checkout_pull_request("origin", 42).unwrap();
+        assert_eq!(checked_out, "pr/42");
+        assert_eq!(
+            engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim(),
+            fork_pr_oid
+        );
+        assert_eq!(
+            engine.run_git(&["rev-parse", "refs/heads/main"]).unwrap().trim(),
+            local_main_before,
+            "local main must remain untouched when checking out fork PR"
+        );
+        assert!(engine.repo_path.join("fork_pr.txt").exists());
+
+        std::fs::remove_dir_all(&peer_dir).unwrap();
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
     fn stale_checkout_cannot_restore_a_same_named_working_file() {
         let engine = file_test_repo();
         let path = engine.repo_path.join("topic");
