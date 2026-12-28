@@ -74,10 +74,11 @@ impl GitFlow {
             )));
         };
 
-        // Ensure develop branch exists from the production branch before writing config,
-        // so failures never leave half-initialized gitflow.* config behind.
+        // Ensure develop branch exists from the production branch (`refs/heads/<master>` so a
+        // same-named tag can never hijack the start point) before writing any gitflow.* config.
         if !branch_exists(engine, &cfg.develop_branch) {
-            engine.create_branch(&cfg.develop_branch, Some(&effective_master), true)?;
+            let master_ref = format!("refs/heads/{effective_master}");
+            engine.create_branch(&cfg.develop_branch, Some(&master_ref), true)?;
         }
 
         engine.run_git(&["config", "--local", "gitflow.branch.master", &effective_master])?;
@@ -130,7 +131,8 @@ impl GitFlow {
             )));
         }
         let branch = format!("{}{}", cfg.feature_prefix, clean);
-        engine.create_branch(&branch, Some(&cfg.develop_branch), true)?;
+        let develop_ref = format!("refs/heads/{}", cfg.develop_branch);
+        engine.create_branch(&branch, Some(&develop_ref), true)?;
         Ok(branch)
     }
 
@@ -160,7 +162,7 @@ impl GitFlow {
             )));
         }
         engine.checkout(&cfg.develop_branch)?;
-        engine.merge(&branch, true)?;
+        engine.merge(&format!("refs/heads/{branch}"), true)?;
         let _ = verify_completed_gitflow_merge(engine, &branch, &cfg.develop_branch)?;
         let (branch_deleted, cleanup_warning) = if delete_branch {
             match engine.delete_branch(&branch, false) {
@@ -199,7 +201,8 @@ impl GitFlow {
             )));
         }
         let branch = format!("{}{}", cfg.release_prefix, clean);
-        engine.create_branch(&branch, Some(&cfg.develop_branch), true)?;
+        let develop_ref = format!("refs/heads/{}", cfg.develop_branch);
+        engine.create_branch(&branch, Some(&develop_ref), true)?;
         Ok(branch)
     }
 
@@ -231,14 +234,15 @@ impl GitFlow {
             )));
         }
 
+        let branch_ref = format!("refs/heads/{branch}");
         engine.checkout(&cfg.master_branch)?;
-        engine.merge(&branch, true)?;
+        engine.merge(&branch_ref, true)?;
         let master_merged_oid = verify_completed_gitflow_merge(engine, &branch, &cfg.master_branch)?;
 
         // Merge back into develop BEFORE creating the release tag so a failed finish never leaves
         // a premature release tag behind, and pin the tag explicitly to `master_merged_oid`.
         engine.checkout(&cfg.develop_branch)?;
-        engine.merge(&branch, true)?;
+        engine.merge(&branch_ref, true)?;
         let _ = verify_completed_gitflow_merge(engine, &branch, &cfg.develop_branch)?;
 
         engine.create_tag(&tag, &master_merged_oid, Some(&format!("Release {tag}")))?;
@@ -274,7 +278,8 @@ impl GitFlow {
             )));
         }
         let branch = format!("{}{}", cfg.hotfix_prefix, clean);
-        engine.create_branch(&branch, Some(&cfg.master_branch), true)?;
+        let master_ref = format!("refs/heads/{}", cfg.master_branch);
+        engine.create_branch(&branch, Some(&master_ref), true)?;
         Ok(branch)
     }
 
@@ -306,14 +311,15 @@ impl GitFlow {
             )));
         }
 
+        let branch_ref = format!("refs/heads/{branch}");
         engine.checkout(&cfg.master_branch)?;
-        engine.merge(&branch, true)?;
+        engine.merge(&branch_ref, true)?;
         let master_merged_oid = verify_completed_gitflow_merge(engine, &branch, &cfg.master_branch)?;
 
         // Merge back into develop BEFORE creating the hotfix tag so a failed finish never leaves
         // a premature release/hotfix tag behind, and pin the tag explicitly to `master_merged_oid`.
         engine.checkout(&cfg.develop_branch)?;
-        engine.merge(&branch, true)?;
+        engine.merge(&branch_ref, true)?;
         let _ = verify_completed_gitflow_merge(engine, &branch, &cfg.develop_branch)?;
 
         engine.create_tag(&tag, &master_merged_oid, Some(&format!("Hotfix {tag}")))?;
@@ -472,6 +478,55 @@ mod tests {
                 .is_err(),
             "failed finish_release must NOT create tag v2.0.0"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_and_branch_flows_disambiguate_same_named_tags() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_gf_tag_{}", uuid::Uuid::new_v4()));
+        let engine = GitEngine::init_repo(&dir, "main").unwrap();
+        engine.run_git(&["config", "user.name", "Hedgehog CI"]).unwrap();
+        engine
+            .run_git(&["config", "user.email", "ci@git-hedgehog.app"])
+            .unwrap();
+        engine.run_git(&["config", "commit.gpgSign", "false"]).unwrap();
+
+        std::fs::write(dir.join("v.txt"), "old\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("older commit", false, false).unwrap();
+        let older_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        // Create tags with the EXACT names `main` and `develop` pointing at the older commit!
+        engine.create_tag("main", &older_oid, None).unwrap();
+        engine.create_tag("develop", &older_oid, None).unwrap();
+
+        std::fs::write(dir.join("v.txt"), "latest\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("latest main commit", false, false).unwrap();
+        let latest_main_oid = engine
+            .run_git(&["rev-parse", "refs/heads/main"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        GitFlow::init(&engine, &GitFlowConfig::default()).unwrap();
+        assert_eq!(
+            engine
+                .run_git(&["rev-parse", "refs/heads/develop"])
+                .unwrap()
+                .trim(),
+            latest_main_oid,
+            "GitFlow init must create develop from refs/heads/main, not refs/tags/main"
+        );
+        assert_eq!(engine.current_branch_name().unwrap().as_deref(), Some("develop"));
+
+        // Finishing a feature must stay attached to refs/heads/develop even when refs/tags/develop exists.
+        GitFlow::start_feature(&engine, "tag-safe").unwrap();
+        std::fs::write(dir.join("feat.txt"), "ok\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("feature commit", false, false).unwrap();
+        GitFlow::finish_feature(&engine, "tag-safe", true).unwrap();
+        assert_eq!(engine.current_branch_name().unwrap().as_deref(), Some("develop"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

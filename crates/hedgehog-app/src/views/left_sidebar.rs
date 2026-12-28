@@ -1,6 +1,6 @@
 use crate::state::{GitHedgehogApp, ModalKind, SidebarRow, SidebarSectionKind, WorkspaceView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -156,6 +156,24 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         };
                         let selected_oid = repo.selected_commit().map(|c| c.oid.as_str());
                         let counts = repo.sidebar_counts;
+                        let pr_disabled_reason = if !app_ref.backend_config.is_backend_configured() {
+                            Some(l.t(
+                                "Unavailable in local-only mode (requires GitHub sign-in)",
+                                "로컬 전용 모드에서는 사용할 수 없습니다 (GitHub 로그인 필요)",
+                            ))
+                        } else if app_ref.github_token.is_none() {
+                            Some(l.t(
+                                "Sign in with GitHub to use Pull Requests",
+                                "Pull Request 기능을 사용하려면 GitHub에 로그인하세요",
+                            ))
+                        } else if repo.github_owner_repo().is_none() {
+                            Some(l.t(
+                                "No GitHub remote configured for this repository",
+                                "이 저장소에 GitHub 원격 저장소가 연결되어 있지 않습니다",
+                            ))
+                        } else {
+                            None
+                        };
 
                         range
                             .filter_map(|row_idx| {
@@ -167,6 +185,7 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     sec,
                                     counts,
                                     selected_oid,
+                                    pr_disabled_reason,
                                     p,
                                     l,
                                     &view,
@@ -189,6 +208,7 @@ fn render_sidebar_row(
     sec: &crate::state::SidebarSections,
     counts: crate::state::SidebarCounts,
     selected_oid: Option<&str>,
+    pr_disabled_reason: Option<&'static str>,
     p: crate::theme::HedgehogPalette,
     l: crate::i18n::AppLanguage,
     view: &Entity<GitHedgehogApp>,
@@ -915,6 +935,11 @@ fn render_sidebar_row(
         SidebarRow::PrActionsRow => {
             let v_new = view.clone();
             let v_sync = view.clone();
+            let pr_disabled = pr_disabled_reason.is_some();
+            let create_tip = pr_disabled_reason
+                .unwrap_or_else(|| l.t("Create a GitHub Pull Request", "GitHub Pull Request 생성"));
+            let sync_tip = pr_disabled_reason
+                .unwrap_or_else(|| l.t("Sync GitHub Pull Requests", "GitHub Pull Request 동기화"));
             h_flex()
                 .w_full()
                 .h(px(SIDEBAR_ROW_H))
@@ -926,7 +951,9 @@ fn render_sidebar_row(
                     Button::new("st-new-pr")
                         .ghost()
                         .xsmall()
+                        .disabled(pr_disabled)
                         .label(l.t("+ Create PR", "+ PR 생성"))
+                        .tooltip(create_tip)
                         .on_click(move |_, window, cx| {
                             v_new.update(cx, |this, cx| {
                                 this.open_input_modal(ModalKind::CreatePullRequest, "", "main", window, cx);
@@ -937,7 +964,9 @@ fn render_sidebar_row(
                     Button::new("st-sync-pr")
                         .ghost()
                         .xsmall()
+                        .disabled(pr_disabled)
                         .label("↻")
+                        .tooltip(sync_tip)
                         .on_click(move |_, _, cx| {
                             v_sync.update(cx, |this, cx| this.refresh_repo_github_prs(cx));
                         }),

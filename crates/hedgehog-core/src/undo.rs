@@ -239,13 +239,20 @@ fn checkout(
         ));
     }
     // Unlike checkout, switch cannot restore a similarly named working file
-    // if the recorded branch was deleted outside the app.
+    // if the recorded branch was deleted outside the app. Guard untracked/ignored
+    // local files before switching so Undo Checkout never silently overwrites them.
     if is_branch(target) {
+        engine.check_ignored_file_conflicts(&format!("refs/heads/{target}"))?;
         engine.run_git(&["switch", "--no-guess", "--", target])?;
     } else if let Some(oid) = target_oid {
-        engine.run_git(&["switch", "--detach", "--", oid.trim()])?;
+        let trimmed = oid.trim();
+        engine.check_ignored_file_conflicts(trimmed)?;
+        engine.run_git(&["switch", "--detach", "--", trimmed])?;
     } else {
-        engine.run_git(&["switch", "--detach", "--", resolve(target)?.trim()])?;
+        let resolved = resolve(target)?;
+        let trimmed = resolved.trim();
+        engine.check_ignored_file_conflicts(trimmed)?;
+        engine.run_git(&["switch", "--detach", "--", trimmed])?;
     }
     Ok(())
 }
@@ -348,7 +355,7 @@ impl UndoActionKind {
                     engine.run_git(&["branch", flag, "--", branch_name])?;
                 } else {
                     engine.run_git(&["branch", "--", branch_name, branch_oid])?;
-                    engine.restore_branch_config(config_entries)?;
+                    engine.restore_branch_config(branch_name, config_entries)?;
                 }
             }
             Self::Reset {
@@ -715,6 +722,103 @@ mod tests {
                 .unwrap()
                 .trim(),
             "true"
+        );
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn delete_branch_undo_never_modifies_dotted_sibling_branch_config() {
+        let engine = repo();
+        engine.create_branch("feature", None, false).unwrap();
+        engine.create_branch("feature.2", None, false).unwrap();
+        engine
+            .run_git(&["config", "--local", "branch.feature.remote", "origin"])
+            .unwrap();
+        engine
+            .run_git(&["config", "--local", "branch.feature.merge", "refs/heads/feature"])
+            .unwrap();
+        engine
+            .run_git(&["config", "--local", "branch.feature.2.remote", "upstream"])
+            .unwrap();
+        engine
+            .run_git(&[
+                "config",
+                "--local",
+                "branch.feature.2.merge",
+                "refs/heads/feature.2",
+            ])
+            .unwrap();
+
+        let deleted = engine.delete_branch_with_metadata("feature", false).unwrap();
+        assert!(
+            deleted
+                .config_entries
+                .iter()
+                .all(|(k, _)| !k.starts_with("branch.feature.2.")),
+            "deleting `feature` must never capture `branch.feature.2.*` keys: {:?}",
+            deleted.config_entries
+        );
+
+        // Change `feature.2`'s remote AFTER deleting `feature`, then Undo `feature` delete.
+        engine
+            .run_git(&["config", "--local", "branch.feature.2.remote", "fork"])
+            .unwrap();
+        let mut history = UndoManager::new();
+        history.push(
+            "delete feature",
+            UndoActionKind::DeleteBranch {
+                branch_name: "feature".into(),
+                branch_oid: deleted.oid,
+                force: false,
+                config_entries: deleted.config_entries,
+            },
+        );
+        history.undo(&engine).unwrap();
+
+        // `feature.2` must keep ONLY `"fork"` (not duplicated or overwritten with `"upstream"`!).
+        let sibling_remotes = engine
+            .run_git(&["config", "--local", "--get-all", "branch.feature.2.remote"])
+            .unwrap();
+        assert_eq!(sibling_remotes.lines().collect::<Vec<_>>(), vec!["fork"]);
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn checkout_undo_refuses_to_overwrite_ignored_local_file() {
+        let engine = repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "secret.env\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("add gitignore", false, false).unwrap();
+
+        // Branch `with-secret` tracks `secret.env`, `main` does not.
+        engine.create_branch("with-secret", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("secret.env"), "TRACKED_SECRET\n").unwrap();
+        engine.run_git(&["add", "-f", "secret.env"]).unwrap();
+        engine.commit("track secret.env", false, false).unwrap();
+        let from_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // Checkout `main`, then create an ignored local `secret.env`.
+        engine.checkout("main").unwrap();
+        let to_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        std::fs::write(engine.repo_path.join("secret.env"), "MY_LOCAL_SECRET\n").unwrap();
+
+        let mut history = UndoManager::new();
+        history.push(
+            "checkout main",
+            UndoActionKind::Checkout {
+                from_ref: "with-secret".into(),
+                to_ref: "main".into(),
+                from_oid: Some(from_oid),
+                to_oid: Some(to_oid),
+            },
+        );
+        let err = history
+            .undo(&engine)
+            .expect_err("Undo Checkout must refuse to overwrite ignored local file");
+        assert!(err.to_string().contains("secret.env"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+            "MY_LOCAL_SECRET\n"
         );
         std::fs::remove_dir_all(engine.repo_path).unwrap();
     }

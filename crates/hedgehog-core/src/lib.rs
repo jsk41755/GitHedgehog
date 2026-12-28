@@ -1422,4 +1422,95 @@ mod integration_tests {
 
         std::fs::remove_dir_all(&engine.repo_path).unwrap();
     }
+
+    #[test]
+    fn pull_all_modes_and_pr_update_with_changing_gitignore_protect_local_files() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "ignored.local\n").unwrap();
+        std::fs::write(engine.repo_path.join("base.txt"), "base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        let origin_dir = std::env::temp_dir().join(format!("hedgehog_origin_{}", uuid::Uuid::new_v4()));
+        engine
+            .run_git(&["init", "--bare", "-b", "main", origin_dir.to_str().unwrap()])
+            .unwrap();
+        engine.add_remote("origin", origin_dir.to_str().unwrap()).unwrap();
+        engine.push_branch("origin", "main", "main", true).unwrap();
+
+        // Peer pushes a commit on `main` that force-adds `ignored.local`.
+        let peer_dir = std::env::temp_dir().join(format!("hedgehog_peer_{}", uuid::Uuid::new_v4()));
+        GitEngine::clone_repo(origin_dir.to_str().unwrap(), &peer_dir, None).unwrap();
+        let peer = GitEngine::open(&peer_dir).unwrap();
+        peer.run_git(&["config", "user.name", "Peer"]).unwrap();
+        peer.run_git(&["config", "user.email", "peer@example.com"])
+            .unwrap();
+        peer.run_git(&["config", "commit.gpgSign", "false"]).unwrap();
+        std::fs::write(peer_dir.join("ignored.local"), "REMOTE_OVERWRITE\n").unwrap();
+        peer.run_git(&["add", "-f", "ignored.local"]).unwrap();
+        peer.commit("remote force adds ignored.local", false, false)
+            .unwrap();
+        peer.push_branch("origin", "main", "main", false).unwrap();
+
+        // 1. Pull (Merge, FastForwardOnly, Rebase) must ALL refuse to overwrite local `ignored.local`.
+        std::fs::write(engine.repo_path.join("ignored.local"), "KEEP_ME\n").unwrap();
+        for mode in [PullMode::Merge, PullMode::FastForwardOnly, PullMode::Rebase] {
+            let err = engine
+                .pull(mode)
+                .expect_err("pull must refuse to overwrite ignored local file");
+            assert!(
+                err.to_string().contains("ignored.local"),
+                "mode={mode:?} err={err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("ignored.local")).unwrap(),
+                "KEEP_ME\n",
+                "mode={mode:?} must leave local ignored file intact"
+            );
+            assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+        }
+        std::fs::remove_file(engine.repo_path.join("ignored.local")).unwrap();
+
+        // 2. PR update when `.gitignore` differs between `main` (does NOT ignore `env.local`),
+        // `pr/99` v1 (adds `env.local` to `.gitignore`), and `pr/99` v2 (force-tracks `env.local`).
+        peer.create_branch("pr-src", None, true).unwrap();
+        std::fs::write(peer_dir.join(".gitignore"), "ignored.local\nenv.local\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("pr v1 ignores env.local", false, false).unwrap();
+        peer.run_git(&["push", "origin", "HEAD:refs/pull/99/head"])
+            .unwrap();
+
+        // Check out PR v1, then return to `main` (whose `.gitignore` does NOT ignore `env.local`).
+        engine.checkout_pull_request("origin", 99).unwrap();
+        engine.checkout("main").unwrap();
+        assert_eq!(engine.current_branch_name().unwrap().as_deref(), Some("main"));
+
+        // Peer updates PR #99 to force-track `env.local`.
+        std::fs::write(peer_dir.join("env.local"), "FROM_PR_V2\n").unwrap();
+        peer.run_git(&["add", "-f", "env.local"]).unwrap();
+        peer.commit("pr v2 force adds env.local", false, false).unwrap();
+        peer.run_git(&["push", "-f", "origin", "HEAD:refs/pull/99/head"])
+            .unwrap();
+
+        // User creates local untracked `env.local` while on `main`, then updates PR #99.
+        std::fs::write(engine.repo_path.join("env.local"), "USER_LOCAL_ENV\n").unwrap();
+        let pr_err = engine
+            .checkout_pull_request("origin", 99)
+            .expect_err("PR update must refuse to overwrite untracked file ignored on PR branch");
+        assert!(pr_err.to_string().contains("env.local"), "got: {pr_err}");
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("env.local")).unwrap(),
+            "USER_LOCAL_ENV\n",
+            "local file must be preserved untouched"
+        );
+        assert_eq!(
+            engine.current_branch_name().unwrap().as_deref(),
+            Some("main"),
+            "HEAD must stay on main when pre-check rejects PR update"
+        );
+
+        std::fs::remove_dir_all(&peer_dir).unwrap();
+        std::fs::remove_dir_all(&origin_dir).unwrap();
+        std::fs::remove_dir_all(&engine.repo_path).unwrap();
+    }
 }

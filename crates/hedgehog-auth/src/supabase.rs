@@ -155,6 +155,23 @@ pub struct CloudPatchRecord {
     pub created_at: i64,
 }
 
+/// Keyset cursor for Saved Patches pagination (`created_at DESC, id DESC`) so deletions in
+/// another app instance never cause skipped or duplicated rows across pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchPageCursor {
+    pub created_at: i64,
+    pub id: String,
+}
+
+impl PatchPageCursor {
+    pub fn from_record(record: &CloudPatchRecord) -> Self {
+        Self {
+            created_at: record.created_at,
+            id: record.id.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedSessionMeta {
     user_id: String,
@@ -165,6 +182,14 @@ struct PersistedSessionMeta {
     expires_at: i64,
     provider: String,
     is_offline_local: bool,
+    /// Normalized backend server URL that issued this session so switching self-hosted
+    /// servers never reuses tokens belonging to an earlier server.
+    #[serde(default)]
+    backend_url: String,
+}
+
+fn normalized_backend_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -225,6 +250,15 @@ impl CloudClient {
         &self.config
     }
 
+    fn meta_matches_backend(&self, meta: &PersistedSessionMeta) -> bool {
+        if meta.is_offline_local {
+            return true;
+        }
+        let expected = normalized_backend_url(&self.config.supabase_url);
+        let stored = normalized_backend_url(&meta.backend_url);
+        !expected.is_empty() && !stored.is_empty() && stored == expected
+    }
+
     /// Restores a previously saved session from OS Keyring, refreshing expired cloud JWTs
     /// while preserving the stored GitHub `provider_token`. When no optional self-hosted
     /// backend is configured, automatically activates local offline mode without remote calls.
@@ -233,7 +267,25 @@ impl CloudClient {
             return self.config.allow_offline_local.then(AuthSession::offline_local);
         }
         let flow_gen = OAUTH_FLOW_GEN.load(Ordering::Acquire);
-        let mut session = self.load_persisted_session()?;
+        let Some(mut session) = self.load_persisted_session() else {
+            // If an incompatible session from a different self-hosted server or legacy
+            // unverified entry exists in Keyring, clear it so stale tokens are not retained.
+            let has_stale_keyring_entry = KeyringStore::get_secret(KeyringStore::KEY_AUTH_META).is_some()
+                || KeyringStore::get_secret(KeyringStore::KEY_AUTH_SESSION_JSON).is_some();
+            if has_stale_keyring_entry {
+                let _guard = session_persist_lock().lock().await;
+                if OAUTH_FLOW_GEN.load(Ordering::Acquire) == flow_gen {
+                    let cfg = self.config.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if OAUTH_FLOW_GEN.load(Ordering::Acquire) == flow_gen {
+                            CloudClient::new(cfg).clear_keyring_entries();
+                        }
+                    })
+                    .await;
+                }
+            }
+            return None;
+        };
         if session.is_offline_local {
             return Some(session);
         }
@@ -288,6 +340,9 @@ impl CloudClient {
         if let Some(meta_raw) = KeyringStore::get_secret(KeyringStore::KEY_AUTH_META)
             && let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&meta_raw)
         {
+            if !self.meta_matches_backend(&meta) {
+                return None;
+            }
             return Some(AuthSession {
                 user_id: meta.user_id,
                 github_username: meta.github_username,
@@ -303,9 +358,11 @@ impl CloudClient {
                 session_gen: None,
             });
         }
-        // Fallback for legacy single-entry sessions
+        // Fallback for legacy single-entry sessions: only allow local offline sessions
+        // because legacy entries carry no `backend_url` binding to verify server identity.
         let raw = KeyringStore::get_secret(KeyringStore::KEY_AUTH_SESSION_JSON)?;
-        serde_json::from_str(&raw).ok()
+        let legacy: AuthSession = serde_json::from_str(&raw).ok()?;
+        legacy.is_offline_local.then_some(legacy)
     }
 
     /// Signs in strictly via **GitHub OAuth 2.0 PKCE (S256)** with `repo read:user user:email` scopes.
@@ -622,6 +679,11 @@ impl CloudClient {
             expires_at: session.expires_at,
             provider: session.provider.clone(),
             is_offline_local: session.is_offline_local,
+            backend_url: if session.is_offline_local {
+                String::new()
+            } else {
+                normalized_backend_url(&self.config.supabase_url)
+            },
         };
         let meta_raw = serde_json::to_string(&meta)?;
         KeyringStore::set_secret(KeyringStore::KEY_AUTH_META, &meta_raw)?;
@@ -880,34 +942,49 @@ impl CloudClient {
         Ok(())
     }
 
-    fn load_offline_patches_page(
+    fn load_offline_patches_after(
         dir: &Path,
         page_size: usize,
-        offset: usize,
+        cursor: Option<&PatchPageCursor>,
     ) -> anyhow::Result<(Vec<CloudPatchRecord>, bool)> {
-        let all = OfflineDb::load(dir)?.cloud_patches;
-        let has_more = all.len() > offset.saturating_add(page_size);
-        let mut patches: Vec<CloudPatchRecord> = all.into_iter().skip(offset).take(page_size).collect();
+        let mut all = OfflineDb::load(dir)?.cloud_patches;
+        all.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        let mut patches: Vec<CloudPatchRecord> = all
+            .into_iter()
+            .filter(|p| match cursor {
+                None => true,
+                Some(cur) => {
+                    p.created_at < cur.created_at
+                        || (p.created_at == cur.created_at && p.id.as_str() < cur.id.as_str())
+                }
+            })
+            .take(page_size + 1)
+            .collect();
+        let has_more = patches.len() > page_size;
+        if has_more {
+            patches.truncate(page_size);
+        }
         for p in &mut patches {
             p.patch_content.clear();
         }
         Ok((patches, has_more))
     }
 
-    /// Lists a page of Saved Patches with metadata only (omitting `patch_content` so login never
-    /// downloads tens or hundreds of megabytes of patch bodies eagerly).
+    /// Lists a page of Saved Patches with metadata only using keyset cursor pagination
+    /// (`created_at DESC, id DESC`) so deletions on another device never skip rows.
     /// Returns `(patches, has_more)` using a `limit + 1` probe.
-    pub async fn list_cloud_patches_page(
+    pub async fn list_cloud_patches_after(
         &self,
         session: &AuthSession,
         limit: usize,
-        offset: usize,
+        cursor: Option<&PatchPageCursor>,
     ) -> anyhow::Result<(Vec<CloudPatchRecord>, bool)> {
         let page_size = limit.clamp(1, 200);
         if self.is_local(session)? {
             let dir = AppBackendConfig::data_dir();
+            let cursor_owned = cursor.cloned();
             return tokio::task::spawn_blocking(move || {
-                Self::load_offline_patches_page(&dir, page_size, offset)
+                Self::load_offline_patches_after(&dir, page_size, cursor_owned.as_ref())
             })
             .await
             .map_err(|e| anyhow!("Offline patches load failed: {e}"))?;
@@ -918,15 +995,27 @@ impl CloudClient {
             self.config.supabase_url
         ))?;
         let fetch_limit = page_size + 1;
-        url.query_pairs_mut()
-            .append_pair(
-                "select",
-                "id,share_code,title,description,repo_name,base_branch,author_id,author_email,created_at",
-            )
-            .append_pair("author_id", &format!("eq.{}", session.user_id))
-            .append_pair("order", "created_at.desc,id.desc")
-            .append_pair("limit", &fetch_limit.to_string())
-            .append_pair("offset", &offset.to_string());
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair(
+                    "select",
+                    "id,share_code,title,description,repo_name,base_branch,author_id,author_email,created_at",
+                )
+                .append_pair("author_id", &format!("eq.{}", session.user_id))
+                .append_pair("order", "created_at.desc,id.desc")
+                .append_pair("limit", &fetch_limit.to_string());
+            if let Some(cur) = cursor {
+                let escaped_id = cur.id.replace('\\', "\\\\").replace('"', "\\\"");
+                pairs.append_pair(
+                    "or",
+                    &format!(
+                        "(created_at.lt.{},and(created_at.eq.{},id.lt.\"{}\"))",
+                        cur.created_at, cur.created_at, escaped_id
+                    ),
+                );
+            }
+        }
         let mut patches: Vec<CloudPatchRecord> = self
             .http()?
             .get(url)
@@ -948,7 +1037,7 @@ impl CloudClient {
     /// Lists up to 50 Saved Patches with metadata only (omitting `patch_content` so login never
     /// downloads tens or hundreds of megabytes of patch bodies eagerly).
     pub async fn list_cloud_patches(&self, session: &AuthSession) -> anyhow::Result<Vec<CloudPatchRecord>> {
-        Ok(self.list_cloud_patches_page(session, 50, 0).await?.0)
+        Ok(self.list_cloud_patches_after(session, 50, None).await?.0)
     }
 
     /// Lazily fetches the `patch_content` of a single Cloud Patch when previewed or applied.
@@ -1834,23 +1923,39 @@ impl OfflineDb {
         Err(anyhow!("Offline patch content is missing for '{patch_id}'"))
     }
 
-    fn remove_patch_sidecars_checked(dir: &Path, patch_id: &str) -> anyhow::Result<()> {
+    /// Stages all existing sidecars for `patch_id` by renaming them to temporary `.del-*.tmp`
+    /// paths BEFORE committing `offline_db.json`. On Windows, renaming a locked file fails
+    /// immediately while `offline_db.json` is still untouched, preventing metadata/body drift.
+    fn stage_delete_patch_sidecars(
+        dir: &Path,
+        patch_id: &str,
+    ) -> anyhow::Result<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
+        let mut candidates = Vec::with_capacity(2);
         if let Ok(target) = Self::patch_body_path(dir, patch_id) {
-            match std::fs::remove_file(&target) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+            candidates.push(target);
         }
         if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id) {
-            let legacy_target = dir.join("offline_patches").join(legacy_name);
-            match std::fs::remove_file(&legacy_target) {
-                Ok(()) => {}
+            candidates.push(dir.join("offline_patches").join(legacy_name));
+        }
+        let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+        for orig in candidates {
+            if !orig.exists() {
+                continue;
+            }
+            let parent = orig.parent().expect("patch parent dir");
+            let temp = parent.join(format!(".del-{}.tmp", rand::random::<u64>()));
+            match std::fs::rename(&orig, &temp) {
+                Ok(()) => staged.push((orig, temp)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    for (prev_orig, prev_temp) in staged {
+                        let _ = std::fs::rename(prev_temp, prev_orig);
+                    }
+                    return Err(e.into());
+                }
             }
         }
-        Ok(())
+        Ok(staged)
     }
 
     fn insert_patch(dir: &Path, patch: CloudPatchRecord) -> anyhow::Result<()> {
@@ -1927,6 +2032,22 @@ impl OfflineDb {
             }
         }
 
+        // Stage deletion of the target sidecar(s) BEFORE committing `offline_db.json` so a
+        // locked sidecar on Windows aborts cleanly without leaving metadata and disk out of sync.
+        let staged_deletes = if let Some(del_id) = deleted_patch_id {
+            match Self::stage_delete_patch_sidecars(dir, del_id) {
+                Ok(staged) => staged,
+                Err(e) => {
+                    for path in newly_created_sidecars {
+                        let _ = fs::remove_file(path);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         let tmp = dir.join(format!(".offline_db-{}.tmp", rand::random::<u64>()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -1946,17 +2067,20 @@ impl OfflineDb {
         })();
         if let Err(e) = result {
             let _ = fs::remove_file(&tmp);
+            for (orig, temp) in staged_deletes {
+                let _ = fs::rename(temp, orig);
+            }
             for path in newly_created_sidecars {
                 let _ = fs::remove_file(path);
             }
             return Err(e);
         }
 
-        // Remove ONLY the explicitly deleted patch's sidecar while STILL holding `offline_db.lock`.
-        // Never sweep unreferenced sidecars automatically so restoring an older `offline_db.json`
+        // Remove ONLY the staged `.del-*.tmp` files after `offline_db.json` is safely committed.
+        // Never sweep unreferenced `.patch` sidecars so restoring an older `offline_db.json`
         // backup cannot silently delete newer `.patch` files.
-        if let Some(del_id) = deleted_patch_id {
-            Self::remove_patch_sidecars_checked(dir, del_id)?;
+        for (_orig, temp) in staged_deletes {
+            let _ = fs::remove_file(temp);
         }
         Ok(())
     }
@@ -2310,21 +2434,29 @@ mod tests {
             "diff --git a/new b/new\n+newer\n"
         );
 
-        // Verify offline pagination past 50 items.
+        // Verify offline keyset pagination past 50 items AND resilience to concurrent deletion.
         for i in 0..55usize {
             let mut p = patch(OFFLINE_USER_ID);
             p.id = format!("page-patch-{i:03}");
+            p.created_at = 100 + i as i64;
             p.patch_content = format!("diff --git a/f{i} b/f{i}\n+{i}\n");
             OfflineDb::insert_patch(&dir, p).unwrap();
         }
-        let (page1, has_more1) = CloudClient::load_offline_patches_page(&dir, 50, 0).unwrap();
+        let (page1, has_more1) = CloudClient::load_offline_patches_after(&dir, 50, None).unwrap();
         assert_eq!(page1.len(), 50);
         assert!(has_more1);
         assert!(page1.iter().all(|p| p.patch_content.is_empty()));
+        let cursor1 = PatchPageCursor::from_record(page1.last().unwrap());
 
-        let (page2, has_more2) = CloudClient::load_offline_patches_page(&dir, 50, 50).unwrap();
-        assert_eq!(page2.len(), 6); // 55 inserted + patch-old = 56 total
+        // Delete a patch from page 1 as if another instance deleted it mid-pagination.
+        OfflineDb::delete_patch(&dir, &page1[0].id).unwrap();
+
+        let (page2, has_more2) = CloudClient::load_offline_patches_after(&dir, 50, Some(&cursor1)).unwrap();
+        // All 6 remaining older patches (5 from loop + patch-old) must still appear with zero skips!
+        assert_eq!(page2.len(), 6);
         assert!(!has_more2);
+        assert!(page2.iter().any(|p| p.id == "page-patch-004"));
+        assert!(page2.iter().any(|p| p.id == "patch-old"));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2392,5 +2524,96 @@ mod tests {
             .expect_err("late refresh arriving after sign-out must fail instead of re-persisting");
         assert!(err.to_string().contains("signed out"), "unexpected error: {err}");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn persisted_session_meta_rejects_different_or_unverified_backend_url() {
+        let client_a = CloudClient::new(AppBackendConfig {
+            supabase_url: "https://server-a.example.org/".into(),
+            supabase_anon_key: "key-a".into(),
+            allow_offline_local: true,
+        });
+        let client_b = CloudClient::new(AppBackendConfig {
+            supabase_url: "https://server-b.example.org".into(),
+            supabase_anon_key: "key-b".into(),
+            allow_offline_local: true,
+        });
+
+        let meta_a = PersistedSessionMeta {
+            user_id: "u1".into(),
+            github_username: "alice".into(),
+            email: "alice@example.org".into(),
+            display_name: "Alice".into(),
+            avatar_url: None,
+            expires_at: 9_999_999_999,
+            provider: "github".into(),
+            is_offline_local: false,
+            backend_url: normalized_backend_url("https://SERVER-A.example.org"),
+        };
+        assert!(client_a.meta_matches_backend(&meta_a));
+        assert!(
+            !client_b.meta_matches_backend(&meta_a),
+            "switching self-hosted server must reject tokens minted for server A"
+        );
+
+        let unverified = PersistedSessionMeta {
+            backend_url: String::new(),
+            ..meta_a.clone()
+        };
+        assert!(
+            !client_a.meta_matches_backend(&unverified),
+            "non-offline metadata without backend_url binding must be rejected"
+        );
+
+        let offline = PersistedSessionMeta {
+            is_offline_local: true,
+            backend_url: String::new(),
+            ..meta_a
+        };
+        assert!(client_b.meta_matches_backend(&offline));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn locked_sidecar_delete_failure_preserves_metadata_and_body_consistency() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hedgehog_locked_del_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = patch(OFFLINE_USER_ID);
+        p.id = "locked-patch".into();
+        p.patch_content = "diff --git a/x b/x\n+important\n".into();
+        OfflineDb::insert_patch(&dir, p).unwrap();
+
+        let sidecar = OfflineDb::patch_body_path(&dir, "locked-patch").unwrap();
+        // Hold an exclusive handle with share_mode(0) so rename/delete fails on Windows.
+        let lock_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&sidecar)
+            .unwrap();
+
+        assert!(
+            OfflineDb::delete_patch(&dir, "locked-patch").is_err(),
+            "deleting a locked sidecar must fail"
+        );
+        // Metadata must STILL exist in offline_db.json so UI/DB/disk never diverge.
+        let db = OfflineDb::load(&dir).unwrap();
+        assert!(
+            db.cloud_patches.iter().any(|row| row.id == "locked-patch"),
+            "offline_db.json metadata must remain intact when sidecar deletion fails"
+        );
+
+        drop(lock_handle);
+        assert_eq!(
+            OfflineDb::read_patch_body(&dir, "locked-patch").unwrap(),
+            "diff --git a/x b/x\n+important\n"
+        );
+
+        // Once unlocked, deletion succeeds cleanly and removes both metadata and sidecar.
+        OfflineDb::delete_patch(&dir, "locked-patch").unwrap();
+        assert!(OfflineDb::load(&dir).unwrap().cloud_patches.is_empty());
+        assert!(!sidecar.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

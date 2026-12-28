@@ -81,35 +81,23 @@ fn run_self_check() -> Result<(), String> {
     drop(rt);
 
     // 5. Native Git binary detection + end-to-end GitEngine smoke check against a temporary repo.
-    let git_bin =
+    // Use `GitEngine::init_repo`, which scrubs external `GIT_DIR` / `GIT_WORK_TREE` variables
+    // so `--self-check` can never accidentally initialize or modify a caller's repository.
+    let _git_bin =
         hedgehog_core::git_exec::detect_git_binary().map_err(|e| format!("git binary check failed: {e}"))?;
     let probe_dir = std::env::temp_dir().join(format!(
         "git-hedgehog-self-check-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    std::fs::create_dir_all(&probe_dir).map_err(|e| format!("failed to create self-check temp dir: {e}"))?;
     let smoke = (|| -> Result<(), String> {
-        let mut init = std::process::Command::new(&git_bin);
-        init.args(["init", "-q"]).current_dir(&probe_dir);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            init.creation_flags(0x0800_0000);
-        }
-        let status = init
-            .status()
-            .map_err(|e| format!("failed to run git init: {e}"))?;
-        if !status.success() {
-            return Err(format!("git init exited with {status}"));
-        }
-        let engine =
-            hedgehog_core::GitEngine::open(&probe_dir).map_err(|e| format!("GitEngine::open failed: {e}"))?;
+        let engine = hedgehog_core::GitEngine::init_repo(&probe_dir, "main")
+            .map_err(|e| format!("GitEngine::init_repo failed: {e}"))?;
         let wt_head = engine
             .working_tree_status_with_head()
             .map_err(|e| format!("working_tree_status_with_head failed: {e}"))?;
         let cfg_snap = engine.read_repo_config();
-        let _summary = engine.build_summary(&wt_head, cfg_snap);
+        let _summary = engine.build_summary(&wt_head, cfg_snap, None);
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&probe_dir);
@@ -220,13 +208,7 @@ fn main() {
             let repo_arg = initial_repo_arg.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("GitHedgehog");
-                cx.new(|cx| {
-                    let mut app = GitHedgehogApp::new(window, cx);
-                    if let Some(path) = repo_arg {
-                        app.open_repo_path(path, window, cx);
-                    }
-                    app
-                })
+                cx.new(|cx| GitHedgehogApp::new(repo_arg, window, cx))
             })
             .detach_and_log_err(cx);
 

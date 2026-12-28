@@ -603,7 +603,7 @@ impl OpenRepoTab {
                 )
             });
         let wt_head = wt_head?;
-        let summary = engine.build_summary(&wt_head, cfg_snap);
+        let summary = engine.build_summary(&wt_head, cfg_snap, Some(&refs));
         let status = wt_head.status;
         let watcher = RepoWatcher::watch_repo(
             &engine.repo_path,
@@ -775,7 +775,7 @@ impl OpenRepoTab {
             });
 
         let wt_head = wt_head?;
-        let summary = Some(engine.build_summary(&wt_head, cfg_snap));
+        let summary = Some(engine.build_summary(&wt_head, cfg_snap, refs.as_deref()));
         let status = wt_head.status;
 
         let history_fingerprint =
@@ -1195,6 +1195,7 @@ pub struct GitHedgehogApp {
     pub github_repos: Vec<GitHubRepo>,
     pub workspaces: Vec<WorkspaceRecord>,
     pub cloud_patches: Vec<CloudPatchRecord>,
+    pub cloud_patches_cursor: Option<hedgehog_auth::PatchPageCursor>,
     pub cloud_patches_has_more: bool,
     pub loading_more_patches: bool,
     pub expanded_patch_id: Option<String>,
@@ -1253,7 +1254,7 @@ pub struct GitHedgehogApp {
 }
 
 impl GitHedgehogApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(initial_repo_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -1437,19 +1438,21 @@ impl GitHedgehogApp {
             .t("Loading workspace...", "작업 공간을 불러오는 중...")
             .to_string();
 
-        // Background initial repository restoration + coordinated splash screen dismissal so the first
-        // painted frame is the Hedgehog logo splash (never a blank/stalled window).
-        // Restores the exact tabs open in the previous session (never force-reopening closed repos).
+        // Background initial repository restoration + optional CLI repo open in ONE coordinated
+        // sequence so restoring previous tabs and opening a CLI path never race, steal focus,
+        // duplicate tabs, or clobber persisted open-tab state.
         let (saved_repo_paths, saved_active_idx) = crate::i18n::AppLanguage::load_open_repos();
         let rt_cwd = Arc::clone(&runtime);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let had_saved_state = saved_repo_paths.is_some();
             let active_root = saved_repo_paths.as_ref().and_then(|paths| paths.get(saved_active_idx)).cloned();
-            let restored = rt_cwd.spawn_blocking(move || restore_tabs(saved_repo_paths)).await;
+            let restored = rt_cwd
+                .spawn_blocking(move || restore_tabs(saved_repo_paths, initial_repo_path))
+                .await;
 
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.show_startup_splash = false;
-                let (loaded_repos, failure) = match restored {
+                let result = match restored {
                     Ok(Ok(data)) => data,
                     Ok(Err(HedgehogError::GitNotFound)) => {
                         app.notify_toast(ToastKind::Error, app.language.t(
@@ -1461,24 +1464,43 @@ impl GitHedgehogApp {
                     Ok(Err(e)) => { app.notify_toast(ToastKind::Error, e.to_string(), cx); return; }
                     Err(e) => { app.notify_toast(ToastKind::Error, e.to_string(), cx); return; }
                 };
-                for data in loaded_repos {
+                let user_already_opened_tab = !app.open_repos.is_empty();
+                for data in result.loaded {
                     let root = data.engine.repo_path.clone();
                     if !app.open_repos.iter().any(|r| r.engine.repo_path == root) {
                         app.add_loaded_tab(data);
                     }
                 }
-                if !app.open_repos.is_empty() {
-                    app.active_repo_idx = app.open_repos.iter().position(|r| Some(&r.engine.repo_path) == active_root.as_ref())
-                        .unwrap_or_else(|| saved_active_idx.min(app.open_repos.len() - 1));
+                if let Some(ref cli_root) = result.cli_focus_root
+                    && let Some(idx) = app.open_repos.iter().position(|r| &r.engine.repo_path == cli_root)
+                {
+                    app.active_repo_idx = idx;
+                    app.show_new_tab = false;
+                    app.active_main_tab = MainTab::Repository;
+                    app.restore_active_tab_inputs(window, cx);
                     app.refresh_repo_github_prs(cx);
-                } else {
+                } else if !app.open_repos.is_empty() && !user_already_opened_tab {
+                    app.active_repo_idx = app
+                        .open_repos
+                        .iter()
+                        .position(|r| Some(&r.engine.repo_path) == active_root.as_ref())
+                        .unwrap_or_else(|| saved_active_idx.min(app.open_repos.len() - 1));
+                    app.restore_active_tab_inputs(window, cx);
+                    app.refresh_repo_github_prs(cx);
+                } else if app.open_repos.is_empty() {
                     app.active_repo_idx = 0;
                 }
+                if let Some(non_git) = result.cli_non_git_dir {
+                    app.modal = ModalKind::DropNonGitFolder(non_git);
+                }
                 // A missing Git installation or temporary drive failure must not erase saved tabs.
-                if let Some(err) = failure {
+                if let Some(err) = result.failure {
                     app.notify_toast(ToastKind::Error, format!("Repository restore failed: {err}"), cx);
-                } else if !had_saved_state {
+                } else if !had_saved_state || result.cli_focus_root.is_some() {
                     app.save_open_repos();
+                }
+                if let Some(cli_err) = result.cli_error {
+                    app.notify_toast(ToastKind::Error, cli_err, cx);
                 }
                 cx.notify();
             });
@@ -1541,7 +1563,10 @@ impl GitHedgehogApp {
                     let session = cloud.restore_session().await;
                     let (ws, patches, has_more_patches, gh_repos) = if let Some(ref s) = session {
                         let w = cloud.list_workspaces(s).await.unwrap_or_default();
-                        let (p, more) = cloud.list_cloud_patches_page(s, 50, 0).await.unwrap_or_default();
+                        let (p, more) = cloud
+                            .list_cloud_patches_after(s, 50, None)
+                            .await
+                            .unwrap_or_default();
                         let repos = if let Some(ref tok) = s.github_provider_token {
                             GitHubClient::new()
                                 .list_repositories(tok)
@@ -1578,6 +1603,8 @@ impl GitHedgehogApp {
                         }
                         app.auth_session = Some(s);
                         app.workspaces = ws;
+                        app.cloud_patches_cursor =
+                            patches.last().map(hedgehog_auth::PatchPageCursor::from_record);
                         app.cloud_patches = patches;
                         app.cloud_patches_has_more = has_more_patches;
                         app.loading_more_patches = false;
@@ -1621,6 +1648,7 @@ impl GitHedgehogApp {
             github_repos: Vec::new(),
             workspaces: Vec::new(),
             cloud_patches: Vec::new(),
+            cloud_patches_cursor: None,
             cloud_patches_has_more: false,
             loading_more_patches: false,
             expanded_patch_id: None,
@@ -2197,6 +2225,21 @@ impl GitHedgehogApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(modal, ModalKind::CreatePullRequest) && self.github_token.is_none() {
+            let msg = if !self.backend_config.is_backend_configured() {
+                self.language.t(
+                    "Creating GitHub Pull Requests is unavailable in local-only mode.",
+                    "로컬 전용 모드에서는 GitHub Pull Request 생성을 사용할 수 없습니다.",
+                )
+            } else {
+                self.language.t(
+                    "Sign in with GitHub first to create a Pull Request.",
+                    "Pull Request를 생성하려면 먼저 GitHub에 로그인하세요.",
+                )
+            };
+            self.notify_toast(ToastKind::Info, msg, cx);
+            return;
+        }
         let l = self.language;
         let (p1, p2) = match &modal {
             ModalKind::CloneRepo => (
@@ -3285,16 +3328,9 @@ impl GitHedgehogApp {
                     {
                         repo.status = wt_head.status;
                         repo.summary.state = state;
-                        repo.summary.ahead = if wt_head.head_branch.is_some() {
-                            wt_head.ahead
-                        } else {
-                            0
-                        };
-                        repo.summary.behind = if wt_head.head_branch.is_some() {
-                            wt_head.behind
-                        } else {
-                            0
-                        };
+                        // Keep existing ahead/behind from the last full refresh because status uses
+                        // `--no-ahead-behind` for speed and Stage/Unstage never changes commit counts;
+                        // if HEAD moved externally, `head_changed` triggers a full refresh below.
                         if repo.summary.head_branch != wt_head.head_branch
                             || repo.summary.head_oid != wt_head.head_oid
                         {
@@ -4461,10 +4497,11 @@ impl GitHedgehogApp {
         }
         if let Some((subject, body)) = head_msg {
             let cur_summary = self.commit_summary_input.read(cx).value().trim().to_string();
+            let cur_body = self.commit_body_input.read(cx).value().trim().to_string();
             if cur_summary.is_empty() {
                 self.commit_summary_input
                     .update(cx, |s, cx| s.set_value(subject, window, cx));
-                if !body.trim().is_empty() {
+                if cur_body.is_empty() && !body.trim().is_empty() {
                     self.commit_body_input
                         .update(cx, |s, cx| s.set_value(body, window, cx));
                 }
@@ -4478,10 +4515,12 @@ impl GitHedgehogApp {
                         let still_active_amend = app
                             .active_repo()
                             .is_some_and(|r| r.engine.repo_path == root && r.amend_commit);
-                        if still_active_amend && app.commit_summary_input.read(cx).value().trim().is_empty() {
+                        let cur_summary_empty = app.commit_summary_input.read(cx).value().trim().is_empty();
+                        let cur_body_empty = app.commit_body_input.read(cx).value().trim().is_empty();
+                        if still_active_amend && cur_summary_empty {
                             app.commit_summary_input
                                 .update(cx, |s, cx| s.set_value(subject, window, cx));
-                            if !body.trim().is_empty() {
+                            if cur_body_empty && !body.trim().is_empty() {
                                 app.commit_body_input
                                     .update(cx, |s, cx| s.set_value(body, window, cx));
                             }
@@ -7388,7 +7427,7 @@ impl GitHedgehogApp {
                     let (session, flow_gen) = cloud.sign_in_github_only_checked(ui_options).await?;
                     let ws = cloud.list_workspaces(&session).await.unwrap_or_default();
                     let (patches, has_more_patches) = cloud
-                        .list_cloud_patches_page(&session, 50, 0)
+                        .list_cloud_patches_after(&session, 50, None)
                         .await
                         .unwrap_or_default();
                     let repos = if let Some(ref tok) = session.github_provider_token {
@@ -7430,6 +7469,8 @@ impl GitHedgehogApp {
                             }
                             app.auth_session = Some(session);
                             app.workspaces = ws;
+                            app.cloud_patches_cursor =
+                                patches.last().map(hedgehog_auth::PatchPageCursor::from_record);
                             app.cloud_patches = patches;
                             app.cloud_patches_has_more = has_more_patches;
                             app.loading_more_patches = false;
@@ -7488,6 +7529,7 @@ impl GitHedgehogApp {
     fn clear_account(&mut self) {
         self.workspaces.clear();
         self.cloud_patches.clear();
+        self.cloud_patches_cursor = None;
         self.cloud_patches_has_more = false;
         self.loading_more_patches = false;
         self.expanded_patch_id = None;
@@ -7531,7 +7573,7 @@ impl GitHedgehogApp {
                         .await;
                     let ws = cloud.list_workspaces(&s_clone).await.unwrap_or_default();
                     let (patches, has_more_patches) = cloud
-                        .list_cloud_patches_page(&s_clone, 50, 0)
+                        .list_cloud_patches_after(&s_clone, 50, None)
                         .await
                         .unwrap_or_default();
                     (ws, patches, has_more_patches)
@@ -7544,6 +7586,8 @@ impl GitHedgehogApp {
                         return;
                     }
                     app.workspaces = ws;
+                    app.cloud_patches_cursor =
+                        patches.last().map(hedgehog_auth::PatchPageCursor::from_record);
                     app.cloud_patches = patches;
                     app.cloud_patches_has_more = has_more_patches;
                     app.loading_more_patches = false;
@@ -8206,15 +8250,21 @@ impl GitHedgehogApp {
         }
     }
 
-    pub fn find_open_repo_for_github(&self, repo_full_name: &str) -> Option<usize> {
-        let expected = repo_full_name.trim();
-        if expected.is_empty() {
-            return None;
-        }
-        self.open_repos.iter().position(|r| {
-            r.github_owner_repo()
-                .is_some_and(|(o, n)| format!("{o}/{n}").eq_ignore_ascii_case(expected))
-        })
+    fn resolve_open_repo_for_github(
+        &self,
+        repo_full_name: &str,
+    ) -> std::result::Result<usize, GithubRepoTabMatchError> {
+        let open_names: Vec<Option<String>> = self
+            .open_repos
+            .iter()
+            .map(|r| r.github_owner_repo().map(|(o, n)| format!("{o}/{n}")))
+            .collect();
+        let active_idx = if self.show_new_tab {
+            None
+        } else {
+            Some(self.active_repo_idx)
+        };
+        resolve_github_repo_tab_index(&open_names, active_idx, repo_full_name)
     }
 
     pub fn checkout_pull_request_for_repo(
@@ -8306,20 +8356,38 @@ impl GitHedgehogApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(idx) = self.find_open_repo_for_github(repo_full_name) else {
-            self.notify_toast(
-                ToastKind::Error,
-                match self.language {
-                    crate::i18n::AppLanguage::En => {
-                        format!("Repository '{repo_full_name}' is not open. Open it in a tab first.")
-                    }
-                    crate::i18n::AppLanguage::Ko => {
-                        format!("'{repo_full_name}' 저장소가 열려 있지 않습니다. 먼저 해당 저장소 탭을 열어 주세요.")
-                    }
-                },
-                cx,
-            );
-            return;
+        let idx = match self.resolve_open_repo_for_github(repo_full_name) {
+            Ok(i) => i,
+            Err(GithubRepoTabMatchError::NotOpen) => {
+                self.notify_toast(
+                    ToastKind::Error,
+                    match self.language {
+                        crate::i18n::AppLanguage::En => {
+                            format!("Repository '{repo_full_name}' is not open. Open it in a tab first.")
+                        }
+                        crate::i18n::AppLanguage::Ko => {
+                            format!("'{repo_full_name}' 저장소가 열려 있지 않습니다. 먼저 해당 저장소 탭을 열어 주세요.")
+                        }
+                    },
+                    cx,
+                );
+                return;
+            }
+            Err(GithubRepoTabMatchError::AmbiguousWorktrees(count)) => {
+                self.notify_toast(
+                    ToastKind::Error,
+                    match self.language {
+                        crate::i18n::AppLanguage::En => format!(
+                            "{count} tabs/worktrees are open for '{repo_full_name}'. Select the target worktree tab first."
+                        ),
+                        crate::i18n::AppLanguage::Ko => format!(
+                            "'{repo_full_name}' 저장소의 탭/작업 트리가 {count}개 열려 있습니다. 대상 작업 트리 탭을 먼저 선택하세요."
+                        ),
+                    },
+                    cx,
+                );
+                return;
+            }
         };
         self.select_repo_tab(idx, window, cx);
         self.checkout_pull_request_for_repo(pr_number_str, Some(branch), cx);
@@ -8332,20 +8400,38 @@ impl GitHedgehogApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(idx) = self.find_open_repo_for_github(repo_full_name) else {
-            self.notify_toast(
-                ToastKind::Error,
-                match self.language {
-                    crate::i18n::AppLanguage::En => {
-                        format!("Repository '{repo_full_name}' is not open. Open it in a tab first.")
-                    }
-                    crate::i18n::AppLanguage::Ko => {
-                        format!("'{repo_full_name}' 저장소가 열려 있지 않습니다. 먼저 해당 저장소 탭을 열어 주세요.")
-                    }
-                },
-                cx,
-            );
-            return;
+        let idx = match self.resolve_open_repo_for_github(repo_full_name) {
+            Ok(i) => i,
+            Err(GithubRepoTabMatchError::NotOpen) => {
+                self.notify_toast(
+                    ToastKind::Error,
+                    match self.language {
+                        crate::i18n::AppLanguage::En => {
+                            format!("Repository '{repo_full_name}' is not open. Open it in a tab first.")
+                        }
+                        crate::i18n::AppLanguage::Ko => {
+                            format!("'{repo_full_name}' 저장소가 열려 있지 않습니다. 먼저 해당 저장소 탭을 열어 주세요.")
+                        }
+                    },
+                    cx,
+                );
+                return;
+            }
+            Err(GithubRepoTabMatchError::AmbiguousWorktrees(count)) => {
+                self.notify_toast(
+                    ToastKind::Error,
+                    match self.language {
+                        crate::i18n::AppLanguage::En => format!(
+                            "{count} tabs/worktrees are open for '{repo_full_name}'. Select the target worktree tab first."
+                        ),
+                        crate::i18n::AppLanguage::Ko => format!(
+                            "'{repo_full_name}' 저장소의 탭/작업 트리가 {count}개 열려 있습니다. 대상 작업 트리 탭을 먼저 선택하세요."
+                        ),
+                    },
+                    cx,
+                );
+                return;
+            }
         };
         self.select_repo_tab(idx, window, cx);
         self.create_branch(branch, None, cx);
@@ -8465,7 +8551,11 @@ impl GitHedgehogApp {
         let local = session.is_offline_local;
         let cfg = self.backend_config.clone();
         let attempt_id = self.auth_attempt_id;
-        let offset = self.cloud_patches.len();
+        let cursor = self.cloud_patches_cursor.clone().or_else(|| {
+            self.cloud_patches
+                .last()
+                .map(hedgehog_auth::PatchPageCursor::from_record)
+        });
         self.loading_more_patches = true;
         cx.notify();
 
@@ -8475,7 +8565,9 @@ impl GitHedgehogApp {
                 .spawn(async move {
                     let client = CloudClient::new(cfg);
                     let fresh = client.ensure_fresh_session(&session).await?;
-                    let (page, has_more) = client.list_cloud_patches_page(&fresh, 50, offset).await?;
+                    let (page, has_more) = client
+                        .list_cloud_patches_after(&fresh, 50, cursor.as_ref())
+                        .await?;
                     anyhow::Ok((page, has_more, fresh))
                 })
                 .await;
@@ -8488,6 +8580,10 @@ impl GitHedgehogApp {
                     Ok(Ok((page, has_more, fresh))) => {
                         if !local {
                             app.auth_session = Some(fresh);
+                        }
+                        if let Some(last) = page.last() {
+                            app.cloud_patches_cursor =
+                                Some(hedgehog_auth::PatchPageCursor::from_record(last));
                         }
                         let existing_ids: std::collections::HashSet<String> =
                             app.cloud_patches.iter().map(|p| p.id.clone()).collect();
@@ -8591,13 +8687,67 @@ impl GitHedgehogApp {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GithubRepoTabMatchError {
+    NotOpen,
+    AmbiguousWorktrees(usize),
+}
+
+fn resolve_github_repo_tab_index(
+    open_repo_names: &[Option<String>],
+    active_idx: Option<usize>,
+    repo_full_name: &str,
+) -> std::result::Result<usize, GithubRepoTabMatchError> {
+    let expected = repo_full_name.trim();
+    if expected.is_empty() {
+        return Err(GithubRepoTabMatchError::NotOpen);
+    }
+    if let Some(active) = active_idx
+        && open_repo_names
+            .get(active)
+            .and_then(|name| name.as_deref())
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+    {
+        return Ok(active);
+    }
+    let matches: Vec<usize> = open_repo_names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| {
+            name.as_deref()
+                .filter(|n| n.eq_ignore_ascii_case(expected))
+                .map(|_| i)
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Err(GithubRepoTabMatchError::NotOpen),
+        [only] => Ok(*only),
+        many => Err(GithubRepoTabMatchError::AmbiguousWorktrees(many.len())),
+    }
+}
+
+struct StartupRestoreOutcome {
+    loaded: Vec<LoadedRepoData>,
+    failure: Option<String>,
+    cli_focus_root: Option<PathBuf>,
+    cli_non_git_dir: Option<PathBuf>,
+    cli_error: Option<String>,
+}
+
 fn restore_tabs(
     saved_repo_paths: Option<Vec<PathBuf>>,
-) -> hedgehog_core::Result<(Vec<LoadedRepoData>, Option<String>)> {
+    initial_repo_path: Option<PathBuf>,
+) -> hedgehog_core::Result<StartupRestoreOutcome> {
     hedgehog_core::git_exec::detect_git_binary()?;
     let had_saved_state = saved_repo_paths.is_some();
-    let paths = saved_repo_paths.unwrap_or_else(|| std::env::current_dir().into_iter().collect());
-    let mut out = Vec::new();
+    // If the user explicitly launched with a CLI repo path and has no saved session yet,
+    // do not also auto-open the process's current working directory.
+    let paths = match saved_repo_paths {
+        Some(saved) => saved,
+        None if initial_repo_path.is_some() => Vec::new(),
+        None => std::env::current_dir().into_iter().collect(),
+    };
+    let mut out: Vec<LoadedRepoData> = Vec::new();
     let mut failure = None;
     // Each tab already fans out into concurrent Git queries.
     for group in paths.chunks(2) {
@@ -8622,7 +8772,45 @@ fn restore_tabs(
             }
         });
     }
-    Ok((out, failure))
+
+    let mut cli_focus_root = None;
+    let mut cli_non_git_dir = None;
+    let mut cli_error = None;
+    if let Some(cli_path) = initial_repo_path {
+        match resolve_repository(&cli_path) {
+            Ok(Some(engine)) => {
+                let root = engine.repo_path.clone();
+                if !out.iter().any(|d| d.engine.repo_path == root) {
+                    match OpenRepoTab::load_data_blocking(engine) {
+                        Ok(data) => out.push(data),
+                        Err(e) => cli_error = Some(format!("Cannot open repo: {e}")),
+                    }
+                }
+                if cli_error.is_none() {
+                    cli_focus_root = Some(root);
+                }
+            }
+            Ok(None) => {
+                if cli_path.is_dir() {
+                    cli_non_git_dir = Some(cli_path);
+                } else {
+                    cli_error = Some(format!(
+                        "Cannot open repo: Not a Git repository ({})",
+                        cli_path.display()
+                    ));
+                }
+            }
+            Err(e) => cli_error = Some(format!("Cannot open repo: {e}")),
+        }
+    }
+
+    Ok(StartupRestoreOutcome {
+        loaded: out,
+        failure,
+        cli_focus_root,
+        cli_non_git_dir,
+        cli_error,
+    })
 }
 
 /// Also accept an archive wrapper directory with one nested repository.
@@ -8838,5 +9026,56 @@ mod tests {
             fp_empty, fp_with_stash,
             "creating a stash must invalidate history_fingerprint so the commit graph refreshes"
         );
+    }
+
+    #[test]
+    fn github_repo_tab_resolution_respects_active_worktree_and_rejects_ambiguity() {
+        use super::{GithubRepoTabMatchError, resolve_github_repo_tab_index};
+
+        let tabs = vec![
+            Some("acme/other".to_string()),
+            Some("acme/app".to_string()),
+            Some("acme/app".to_string()),
+        ];
+
+        // When worktree tab #2 is active, PR actions target tab #2 (not tab #1).
+        assert_eq!(resolve_github_repo_tab_index(&tabs, Some(2), "acme/app"), Ok(2));
+        // When another repo (#0) is active and 2 worktrees of `acme/app` exist, fail safely instead of guessing.
+        assert_eq!(
+            resolve_github_repo_tab_index(&tabs, Some(0), "acme/app"),
+            Err(GithubRepoTabMatchError::AmbiguousWorktrees(2))
+        );
+        // Unique match resolves even when inactive.
+        assert_eq!(resolve_github_repo_tab_index(&tabs, Some(1), "ACME/OTHER"), Ok(0));
+        // Missing repo returns NotOpen.
+        assert_eq!(
+            resolve_github_repo_tab_index(&tabs, Some(0), "acme/missing"),
+            Err(GithubRepoTabMatchError::NotOpen)
+        );
+    }
+
+    #[test]
+    fn restore_tabs_coordinates_saved_tabs_and_cli_repo_without_race() {
+        use super::restore_tabs;
+        use hedgehog_core::GitEngine;
+
+        let dir_saved = std::env::temp_dir().join(format!("hedgehog_s1_{}", uuid::Uuid::new_v4()));
+        let dir_cli = std::env::temp_dir().join(format!("hedgehog_s2_{}", uuid::Uuid::new_v4()));
+        let e1 = GitEngine::init_repo(&dir_saved, "main").unwrap();
+        let e2 = GitEngine::init_repo(&dir_cli, "main").unwrap();
+
+        let res = restore_tabs(Some(vec![e1.repo_path.clone()]), Some(e2.repo_path.clone())).unwrap();
+        assert_eq!(res.loaded.len(), 2);
+        assert_eq!(res.cli_focus_root.as_ref(), Some(&e2.repo_path));
+        assert!(res.failure.is_none());
+        assert!(res.cli_error.is_none());
+
+        // Passing a CLI path that is already in saved tabs must NOT create duplicates.
+        let dedup = restore_tabs(Some(vec![e1.repo_path.clone()]), Some(e1.repo_path.clone())).unwrap();
+        assert_eq!(dedup.loaded.len(), 1);
+        assert_eq!(dedup.cli_focus_root.as_ref(), Some(&e1.repo_path));
+
+        let _ = std::fs::remove_dir_all(&dir_saved);
+        let _ = std::fs::remove_dir_all(&dir_cli);
     }
 }

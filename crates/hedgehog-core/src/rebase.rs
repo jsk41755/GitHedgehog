@@ -190,7 +190,9 @@ pub fn execute_interactive_rebase_for_head(
     std::fs::create_dir(&messages)?;
     let mut todo = String::new();
     let mut msg_index = String::new();
-    let mut reword_contents: Vec<(String, String)> = Vec::new();
+    let mut reword_count: usize = 0;
+    let mut protected_messages: Vec<String> = Vec::new();
+    let has_squash = items.iter().any(|it| it.action == RebaseAction::Squash);
     for item in items {
         // A validated OID and a fixed keyword suffice. Commit text does not
         // belong in executable rebase instructions.
@@ -210,17 +212,31 @@ pub fn execute_interactive_rebase_for_head(
             } else {
                 format!("{subject}\n\n{body}")
             };
-            let idx = reword_contents.len();
+            let idx = reword_count;
+            reword_count += 1;
             std::fs::write(messages.join(idx.to_string()), &content)?;
             msg_index.push_str(&format!("{} {idx}\n", item.oid));
-            reword_contents.push((item.oid.clone(), content));
+            protected_messages.push(content);
+        } else if has_squash && item.action != RebaseAction::Drop {
+            // Protect subjects/bodies of all kept & squashed commits (e.g. `#123 Fix`) so
+            // Git's squash commit message cleanup never treats commit lines as comments.
+            if let Ok(full_msg) = engine.run_git(&[
+                "show",
+                "-s",
+                "--no-show-signature",
+                "--no-notes",
+                "--format=format:%B",
+                &item.oid,
+            ]) {
+                protected_messages.push(full_msg);
+            }
         }
     }
     std::fs::write(messages.join("i"), &msg_index)?;
     // Always override `core.commentChar` explicitly with a character guaranteed NOT to start any
-    // reword line, so a user's custom `core.commentChar` (e.g. `;` or `auto`) can never strip a
-    // reword subject while squash/conflict template comments are still cleaned up normally.
-    let safe_comment_char = pick_safe_comment_char(&reword_contents);
+    // reword or squashed commit line, so `#` subjects or a user's custom `core.commentChar`
+    // (e.g. `;` or `auto`) never strip commit text while Git template comments are still cleaned.
+    let safe_comment_char = pick_safe_comment_char(&protected_messages);
     std::fs::write(plan.0.join("hc"), safe_comment_char.to_string())?;
     std::fs::write(plan.0.join("t"), todo)?;
     let mut cmd = base_command(engine.git_binary());
@@ -244,7 +260,7 @@ pub fn execute_interactive_rebase_for_head(
     run_rebase(engine, cmd)
 }
 
-fn pick_safe_comment_char(messages: &[(String, String)]) -> char {
+fn pick_safe_comment_char(messages: &[String]) -> char {
     [
         '#', ';', '@', '!', '$', '%', '^', '&', '|', ':', '~', '+', '=', '?', '*', '`', ',', '.',
     ]
@@ -252,7 +268,7 @@ fn pick_safe_comment_char(messages: &[(String, String)]) -> char {
     .find(|&candidate| {
         !messages
             .iter()
-            .any(|(_, msg)| msg.lines().any(|line| line.starts_with(candidate)))
+            .any(|msg| msg.lines().any(|line| line.starts_with(candidate)))
     })
     .unwrap_or('#')
 }
@@ -508,5 +524,33 @@ mod tests {
         assert_eq!(subj, "; keep semicolon subject");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn squash_without_reword_preserves_hash_prefixed_commit_subjects() {
+        let engine = repo();
+        std::fs::write(engine.repo_path.join("h1.txt"), "h1\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("#123 first hash subject", false, false).unwrap();
+        std::fs::write(engine.repo_path.join("h2.txt"), "h2\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("#456 second hash subject", false, false).unwrap();
+
+        let mut items = plan_interactive_rebase(&engine, "HEAD~2").unwrap();
+        items[0].action = RebaseAction::Pick;
+        items[1].action = RebaseAction::Squash;
+        execute_interactive_rebase(&engine, "HEAD~2", &items).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+
+        let msg = engine.run_git(&["log", "-1", "--format=%B", "HEAD"]).unwrap();
+        assert!(
+            msg.contains("#123 first hash subject") && msg.contains("#456 second hash subject"),
+            "Squash must preserve `#`-prefixed commit subjects: {msg:?}"
+        );
+        assert!(
+            !msg.contains("This is a combination"),
+            "Git template comments must still be stripped: {msg:?}"
+        );
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
     }
 }

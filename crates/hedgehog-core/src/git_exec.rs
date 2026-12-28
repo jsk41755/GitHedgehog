@@ -378,9 +378,15 @@ impl GitEngine {
         cfg
     }
 
-    /// Assembles a [`RepoSummary`] from a [`WorkingTreeAndHead`] status snapshot and
-    /// [`RepoConfigSnapshot`] without spawning additional `rev-parse` / `symbolic-ref` / `rev-list` commands.
-    pub fn build_summary(&self, head: &WorkingTreeAndHead, cfg: RepoConfigSnapshot) -> RepoSummary {
+    /// Assembles a [`RepoSummary`] from a [`WorkingTreeAndHead`] status snapshot,
+    /// [`RepoConfigSnapshot`], and optional preloaded `refs` without spawning additional
+    /// `rev-parse` / `symbolic-ref` / `rev-list` commands.
+    pub fn build_summary(
+        &self,
+        head: &WorkingTreeAndHead,
+        cfg: RepoConfigSnapshot,
+        refs: Option<&[GitRef]>,
+    ) -> RepoSummary {
         let name = self
             .repo_path
             .file_name()
@@ -390,6 +396,16 @@ impl GitEngine {
         let is_detached = head.head_branch.is_none() && head.head_oid.is_some();
         let state = self.detect_repo_state();
         let lfs_installed = is_git_lfs_installed(&self.git_binary);
+        let (ahead, behind) = if head.head_branch.is_some() {
+            refs.and_then(|rs| {
+                rs.iter()
+                    .find(|r| r.kind == RefKind::LocalBranch && r.is_current)
+                    .map(|r| (r.ahead, r.behind))
+            })
+            .unwrap_or((head.ahead, head.behind))
+        } else {
+            (0, 0)
+        };
 
         RepoSummary {
             path: self.repo_path.clone(),
@@ -398,12 +414,8 @@ impl GitEngine {
             head_oid: head.head_oid.clone(),
             is_detached,
             state,
-            ahead: if head.head_branch.is_some() { head.ahead } else { 0 },
-            behind: if head.head_branch.is_some() {
-                head.behind
-            } else {
-                0
-            },
+            ahead,
+            behind,
             gitflow_initialized: cfg.gitflow_initialized,
             gitflow_config: cfg.gitflow_config,
             lfs_installed,
@@ -986,11 +998,15 @@ impl GitEngine {
     }
 
     fn status_v2_with_untracked(&self, untracked: &str) -> Result<WorkingTreeAndHead> {
+        // Pass `--no-ahead-behind` so repositories tens of thousands of commits ahead of
+        // upstream avoid an expensive commit-graph walk (~191ms -> ~49ms); full refreshes
+        // read ahead/behind from `list_refs()` once instead of computing it twice.
         let bytes = self.file_command(&[
             "--no-optional-locks",
             "status",
             "--porcelain=v2",
             "--branch",
+            "--no-ahead-behind",
             "-z",
             untracked,
         ])?;
@@ -1749,6 +1765,19 @@ impl GitEngine {
 
     pub fn checkout(&self, target: &str) -> Result<()> {
         validate_non_flag(target, "checkout target")?;
+        // When checking out a local branch by short name, use `git switch --no-guess` so a
+        // same-named tag (`refs/tags/<target>`) or working file can never hijack or detach HEAD.
+        if !target.starts_with("refs/") {
+            let local_ref = format!("refs/heads/{target}");
+            if self
+                .run_git(&["show-ref", "--verify", "--quiet", &local_ref])
+                .is_ok()
+            {
+                self.check_ignored_file_conflicts(&local_ref)?;
+                self.run_git(&["switch", "--no-guess", "--", target])?;
+                return Ok(());
+            }
+        }
         self.check_ignored_file_conflicts(target)?;
         // Without the final separator Git may restore a same-named working
         // file if a branch disappeared after the sidebar was populated.
@@ -1806,7 +1835,9 @@ impl GitEngine {
 
     fn read_local_branch_config(&self, branch_name: &str) -> Vec<(String, String)> {
         let escaped = escape_git_config_regex(branch_name);
-        let pattern = format!("^branch\\.{escaped}\\.");
+        // Anchor the variable segment (`[^.]+$`) AND filter exact case-sensitive prefix in Rust
+        // so deleting `feature` NEVER captures dotted sibling branches like `feature.2` or `Feature`.
+        let pattern = format!("^branch\\.{escaped}\\.[^.]+$");
         let mut cmd = base_command(&self.git_binary);
         cmd.current_dir(&self.repo_path)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -1820,19 +1851,29 @@ impl GitEngine {
         let Ok(raw) = std::str::from_utf8(&output.stdout) else {
             return Vec::new();
         };
+        let exact_prefix = format!("branch.{branch_name}.");
         let mut entries = Vec::new();
         for record in raw.split('\0').filter(|s| !s.is_empty()) {
-            if let Some((key, val)) = record.split_once('\n') {
+            if let Some((key, val)) = record.split_once('\n')
+                && let Some(var_name) = key.strip_prefix(&exact_prefix)
+                && !var_name.is_empty()
+                && !var_name.contains('.')
+            {
                 entries.push((key.to_owned(), val.to_owned()));
             }
         }
         entries
     }
 
-    /// Restores previously captured local `branch.<name>.*` configuration entries (used by Undo).
-    pub fn restore_branch_config(&self, entries: &[(String, String)]) -> Result<()> {
+    /// Restores previously captured local `branch.<name>.*` configuration entries (used by Undo),
+    /// strictly scoped to `branch_name` so sibling branches (e.g. `feature.2`) are never modified.
+    pub fn restore_branch_config(&self, branch_name: &str, entries: &[(String, String)]) -> Result<()> {
+        let exact_prefix = format!("branch.{branch_name}.");
         for (key, value) in entries {
-            if !key.starts_with("branch.") || key.contains(['\0', '\r', '\n']) {
+            let Some(var_name) = key.strip_prefix(&exact_prefix) else {
+                continue;
+            };
+            if var_name.is_empty() || var_name.contains('.') || key.contains(['\0', '\r', '\n']) {
                 continue;
             }
             self.run_git(&["config", "--local", "--add", "--", key, value])?;
@@ -1944,38 +1985,101 @@ impl GitEngine {
     }
 
     pub fn pull(&self, mode: PullMode) -> Result<String> {
+        let Some(branch) = self.current_branch_name()? else {
+            return Err(HedgehogError::InvalidOperation(
+                "You are not currently on a branch. Check out a branch before pulling.".into(),
+            ));
+        };
         let tracking_remote = self
-            .current_branch_name()
+            .run_git(&["config", "--get", &format!("branch.{branch}.remote")])
             .ok()
-            .flatten()
-            .and_then(|br| {
-                self.run_git(&["config", "--get", &format!("branch.{br}.remote")])
-                    .ok()
-            })
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| "origin".to_string());
+            .ok_or_else(|| {
+                HedgehogError::InvalidOperation(format!(
+                    "There is no tracking information for branch '{branch}'. Configure an upstream branch first."
+                ))
+            })?;
+        let merge_ref = self
+            .run_git(&["config", "--get", &format!("branch.{branch}.merge")])
+            .ok()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+
         let use_github_auth = self.remote_uses_github_https(&tracking_remote, false);
+        let is_named_remote = self
+            .run_git(&["remote"])
+            .map(|out| out.lines().any(|r| r == tracking_remote))
+            .unwrap_or(false);
+
+        // Fetch first WITHOUT modifying the working tree so we can guard ignored/untracked
+        // local files across Merge, Fast-Forward, AND Rebase before integrating upstream commits.
+        let (merge_target, target_oid) = if is_named_remote {
+            self.run_git_network_for(&["fetch", "--", &tracking_remote], use_github_auth)?;
+            if let Ok(up) = self.run_git(&["rev-parse", "--verify", "--symbolic-full-name", "@{upstream}"]) {
+                let up_ref = up.trim().to_string();
+                let oid = self
+                    .run_git(&["rev-parse", "--verify", &format!("{up_ref}^{{commit}}")])?
+                    .trim()
+                    .to_string();
+                (up_ref, oid)
+            } else if let Some(ref mref) = merge_ref {
+                self.run_git_network_for(&["fetch", "--", &tracking_remote, mref], use_github_auth)?;
+                let oid = self
+                    .run_git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?
+                    .trim()
+                    .to_string();
+                ("FETCH_HEAD".to_string(), oid)
+            } else {
+                return Err(HedgehogError::InvalidOperation(format!(
+                    "Branch '{branch}' has remote '{tracking_remote}' but no upstream merge branch configured."
+                )));
+            }
+        } else {
+            let Some(ref mref) = merge_ref else {
+                return Err(HedgehogError::InvalidOperation(format!(
+                    "Branch '{branch}' has no upstream merge branch configured."
+                )));
+            };
+            self.run_git_network_for(&["fetch", "--", &tracking_remote, mref], use_github_auth)?;
+            let oid = self
+                .run_git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?
+                .trim()
+                .to_string();
+            ("FETCH_HEAD".to_string(), oid)
+        };
+
         match mode {
-            // Explicitly pass `--no-rebase --no-squash --commit` so `pull.rebase=true` or
-            // `branch.<name>.mergeoptions=--squash/--no-commit` never override Merge/FF-only.
-            PullMode::Merge => self.run_git_network_for(
-                &["pull", "--no-rebase", "--no-squash", "--commit"],
-                use_github_auth,
-            ),
-            PullMode::Rebase => self.run_git_network_for(&["pull", "--rebase"], use_github_auth),
-            PullMode::FastForwardOnly => self.run_git_network_for(
-                &["pull", "--no-rebase", "--ff-only", "--no-squash", "--commit"],
-                use_github_auth,
-            ),
+            // Explicitly pass `--no-squash --commit` so `branch.<name>.mergeoptions`
+            // (`--squash` / `--no-commit`) never override Merge or Fast-Forward Only.
+            PullMode::Merge => {
+                self.check_ignored_file_conflicts(&target_oid)?;
+                self.run_git(&["merge", "--no-edit", "--commit", "--no-squash", &merge_target])
+            }
+            PullMode::FastForwardOnly => {
+                self.check_ignored_file_conflicts(&target_oid)?;
+                self.run_git(&[
+                    "merge",
+                    "--ff-only",
+                    "--no-edit",
+                    "--commit",
+                    "--no-squash",
+                    &merge_target,
+                ])
+            }
+            PullMode::Rebase => {
+                self.check_rebase_ignored_file_conflicts(&target_oid)?;
+                self.run_git(&["rebase", &target_oid])
+            }
         }
     }
 
     /// Checks whether switching `HEAD` to `target_rev` would silently overwrite any untracked
-    /// `.gitignore`d local file (or an ignored file inside a directory colliding with a tracked
-    /// file in `target_rev`). Git protects untracked non-ignored files during checkout/merge,
-    /// but overwrites ignored files unless explicitly guarded beforehand.
-    fn check_ignored_file_conflicts(&self, target_rev: &str) -> Result<()> {
+    /// (ignored OR unignored) local file or an untracked file inside a colliding directory.
+    /// Checking all untracked paths via `git ls-files --others` (instead of only `check-ignore`
+    /// under the current branch's `.gitignore`) prevents file loss even when `.gitignore` rules
+    /// differ between branches during multi-step transitions (such as PR updates).
+    pub(crate) fn check_ignored_file_conflicts(&self, target_rev: &str) -> Result<()> {
         // Resolve `target_rev` to an unambiguous commit OID first, matching `git checkout`'s
         // branch-over-tag precedence for unqualified names; if it is not a valid commit ref
         // (e.g. a deleted branch), let Git itself return the standard ref-not-found error.
@@ -2021,13 +2125,56 @@ impl GitEngine {
         } else {
             self.run_git(&["ls-tree", "-r", "--name-only", "-z", target_oid, "--"])?
         };
+        self.check_untracked_conflicts_for_paths(raw_paths.split('\0').filter(|p| !p.is_empty()))
+    }
 
+    /// Guards `git rebase <onto_rev>` against overwriting untracked/ignored local files both
+    /// when moving `HEAD` onto `onto_rev` and when replaying any local commit in `onto_rev..HEAD`.
+    pub(crate) fn check_rebase_ignored_file_conflicts(&self, onto_rev: &str) -> Result<()> {
+        self.check_ignored_file_conflicts(onto_rev)?;
+        let Ok(onto_oid_raw) = self.run_git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{onto_rev}^{{commit}}"),
+        ]) else {
+            return Ok(());
+        };
+        let onto_oid = onto_oid_raw.trim();
+        let has_head = self
+            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_ok();
+        if !has_head {
+            return Ok(());
+        }
+        // If `onto_oid` is already an ancestor of `HEAD`, `git rebase` is a no-op.
+        if self
+            .run_git(&["merge-base", "--is-ancestor", onto_oid, "HEAD"])
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let range = format!("{onto_oid}..HEAD");
+        let raw = self.run_git(&[
+            "log",
+            "--format=",
+            "--name-only",
+            "--diff-filter=ACMRT",
+            "-z",
+            &range,
+            "--",
+        ])?;
+        self.check_untracked_conflicts_for_paths(raw.split('\0').filter(|p| !p.is_empty()))
+    }
+
+    fn check_untracked_conflicts_for_paths<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
         let mut candidates: Vec<String> = Vec::new();
-        let mut ignored_conflicts: Vec<String> = Vec::new();
+        let mut conflicts: Vec<String> = Vec::new();
 
-        for rel in raw_paths.split('\0').filter(|p| !p.is_empty()) {
-            // Check ancestor file-vs-directory collisions (e.g. ignored file `a` when PR adds `a/b.txt`).
+        for rel in paths {
+            // Check ancestor file-vs-directory collisions (e.g. ignored file `a` when target adds `a/b.txt`).
             let mut prefix = String::new();
             let parts: Vec<&str> = rel.split('/').collect();
             for part in &parts[..parts.len().saturating_sub(1)] {
@@ -2047,90 +2194,45 @@ impl GitEngine {
                 && let Ok(meta) = self.repo_path.join(rel).symlink_metadata()
             {
                 if meta.is_dir() {
-                    // Directory on disk colliding with a tracked file `rel` in `target_rev`:
-                    // inspect only this directory for ignored files that would be destroyed.
-                    if let Ok(inner) = self.run_git(&[
-                        "ls-files",
-                        "--others",
-                        "--ignored",
-                        "--exclude-standard",
-                        "-z",
-                        "--",
-                        rel,
-                    ]) {
+                    // Directory on disk colliding with a tracked file `rel` in the target commit:
+                    // list ALL untracked files inside it (both ignored and unignored).
+                    if let Ok(bytes) = self.file_command(&["ls-files", "--others", "-z", "--", rel]) {
+                        let inner = String::from_utf8_lossy(&bytes);
                         for item in inner.split('\0').filter(|s| !s.is_empty()) {
-                            ignored_conflicts.push(item.to_string());
+                            conflicts.push(item.to_string());
                         }
                     }
-                    candidates.push(rel.to_string());
                 } else {
                     candidates.push(rel.to_string());
                 }
             }
         }
 
-        if !candidates.is_empty() {
-            let mut payload = Vec::new();
-            for c in &candidates {
-                payload.extend_from_slice(c.as_bytes());
-                payload.push(0);
-            }
-            let mut cmd = base_command(&self.git_binary);
-            cmd.current_dir(&self.repo_path)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .args(["check-ignore", "--stdin", "-z"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut child = cmd.spawn()?;
-            let stdin_pipe = child.stdin.take();
-            let (write_res, output_res) = std::thread::scope(|s| {
-                let writer = s.spawn(move || {
-                    if let Some(mut stdin) = stdin_pipe {
-                        stdin.write_all(&payload)
-                    } else {
-                        Ok(())
-                    }
-                });
-                let output_res = child.wait_with_output();
-                let write_res = writer
-                    .join()
-                    .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
-                (write_res, output_res)
-            });
-            let output = output_res?;
-            if let Err(e) = write_res
-                && e.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(e.into());
-            }
-            // `git check-ignore` exits 0 when one or more paths are ignored, 1 when none are ignored.
-            if output.status.code() == Some(0) {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for item in stdout.split('\0').filter(|s| !s.is_empty()) {
-                    if !ignored_conflicts.iter().any(|existing| existing == item) {
-                        ignored_conflicts.push(item.to_string());
-                    }
-                }
-            } else if output.status.code() != Some(1) {
-                return Err(HedgehogError::GitCommandFailed {
-                    command: "git check-ignore --stdin -z".into(),
-                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                });
+        // Query `git --literal-pathspecs ls-files --others -z -- <batch>` in bounded chunks:
+        // tracked index entries are excluded automatically, while every untracked local file
+        // (whether ignored under the current branch, target branch, or not ignored at all) is caught.
+        for chunk in candidates.chunks(80) {
+            let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
+            args.extend(["ls-files", "--others", "-z", "--"]);
+            args.extend(chunk.iter().map(String::as_str));
+            let bytes = self.file_command(&args)?;
+            let out = String::from_utf8_lossy(&bytes);
+            for item in out.split('\0').filter(|s| !s.is_empty()) {
+                conflicts.push(item.to_string());
             }
         }
 
-        if !ignored_conflicts.is_empty() {
-            ignored_conflicts.sort();
-            ignored_conflicts.dedup();
-            let shown: Vec<&str> = ignored_conflicts.iter().take(5).map(String::as_str).collect();
-            let suffix = if ignored_conflicts.len() > 5 {
-                format!(" (+{} more)", ignored_conflicts.len() - 5)
+        if !conflicts.is_empty() {
+            conflicts.sort();
+            conflicts.dedup();
+            let shown: Vec<&str> = conflicts.iter().take(5).map(String::as_str).collect();
+            let suffix = if conflicts.len() > 5 {
+                format!(" (+{} more)", conflicts.len() - 5)
             } else {
                 String::new()
             };
             return Err(HedgehogError::InvalidOperation(format!(
-                "Cannot switch because ignored local file(s) would be overwritten: {}{suffix}. Move or back them up first.",
+                "Cannot switch because untracked/ignored local file(s) would be overwritten: {}{suffix}. Move or back them up first.",
                 shown.join(", ")
             )));
         }
@@ -2194,7 +2296,9 @@ impl GitEngine {
                     }
                     self.check_ignored_file_conflicts(&fetched_oid)?;
                     if current_head.as_deref() != Some(local_full_ref.as_str()) {
-                        self.run_git(&["checkout", &local_branch, "--"])?;
+                        self.run_git(&["switch", "--no-guess", "--", &local_branch])?;
+                        // Re-verify right before fast-forwarding in case `.gitignore` or working tree changed.
+                        self.check_ignored_file_conflicts(&fetched_oid)?;
                     }
                     // Explicitly override `branch.<name>.mergeoptions` (`--squash` / `--no-commit`)
                     // and verify HEAD actually advanced to `fetched_oid`.
