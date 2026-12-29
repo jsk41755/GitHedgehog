@@ -17,6 +17,10 @@ GitHedgehog ships **without any central backend, cloud sync service, analytics, 
 
 Starting with **v0.2.0**, the optional self-hosted sync backend and GitHub OAuth login have been completely removed:
 
-- **Local data preserved**: Existing on-device workspaces (`offline_db.json`), saved patches (`offline_patches/`), and UI preferences continue working automatically.
-- **Self-hosted server data**: If you previously configured a custom self-hosted database, export your `workspaces` and `cloud_patches` tables from your server before upgrading (or remain on `v0.1.0` if you require external sync).
-- **Old OS keyring entries**: Any OAuth tokens previously stored under the `git-hedgehog` service entry in Windows Credential Manager, macOS Keychain, or Linux Secret Service are no longer read and may be safely deleted.
+- **Local data preserved**: Existing on-device workspaces (`offline_db.json`), saved patch sidecars (`offline_patches/`), and UI preferences continue working automatically. Default app data directories:
+  - **Windows**: `%LOCALAPPDATA%\githedgehog\GitHedgehog\data\`
+  - **macOS**: `~/Library/Application Support/io.githedgehog.GitHedgehog/`
+  - **Linux**: `~/.local/share/githedgehog/` (or `$XDG_DATA_HOME/githedgehog/`)
+- **Legacy `local_db.json` backup & unsynced account rows**: Earlier builds stored mixed local and account-scoped records in `local_db.json`. On upgrade, local rows (`local-hedgehog-user`) are imported into `offline_db.json` while `local_db.json` is left untouched as a read-only backup. If you had unsynced workspaces or patches stored under a previous account UUID in `local_db.json`, open `local_db.json` in a text editor before removing it and copy or re-save those entries (their diff text is inline in `patch_content` or inside `offline_patches/`).
+- **Self-hosted server data**: If you previously configured a custom self-hosted database, export your `workspaces` and `cloud_patches` tables from your PostgreSQL server before upgrading (or remain on `v0.1.0` if you require external sync).
+- **Old OS keyring entries**: Any OAuth tokens previously stored under the `io.githedgehog.desktop` service entry in Windows Credential Manager, macOS Keychain, or Linux Secret Service are no longer read and may be safely deleted.

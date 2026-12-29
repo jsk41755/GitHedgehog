@@ -33,6 +33,12 @@ NOTICE_PREFIXES = (
     "copyright",
     "authors",
     "contributors",
+    "credits",
+    "legal",
+    "acknowledg",
+    "disclaimer",
+    "eula",
+    "trademark",
 )
 
 NOTICE_SUFFIXES = (
@@ -142,6 +148,21 @@ def find_crate_license_files(pkg: dict, pkg_dir: pathlib.Path) -> list[pathlib.P
     return [found[k] for k in sorted(found)]
 
 
+def read_license_text(path: pathlib.Path) -> str:
+    """Decode license/notice files cleanly without introducing UTF-8 replacement characters.
+
+    Some upstream notice files (for example `rav1e`'s `PATENTS` file) contain Windows-1252
+    smart punctuation (`0x93`/`0x94`) or ISO-8859-1 copyright symbols.
+    """
+    raw_bytes = path.read_bytes()
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
 def collect_packages(filter_platform: str | None) -> list[dict]:
     cmd = ["cargo", "metadata", "--locked", "--format-version", "1"]
     if filter_platform:
@@ -213,7 +234,7 @@ def main() -> int:
         files = find_crate_license_files(pkg, pkg_dir)
         for path in files:
             try:
-                raw = path.read_text(encoding="utf-8", errors="replace").strip()
+                raw = read_license_text(path).strip()
             except OSError:
                 continue
             if not raw or raw.startswith("#!"):

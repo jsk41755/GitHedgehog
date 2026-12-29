@@ -85,9 +85,13 @@ GitHedgehog renders with Direct3D 11 on Windows, Vulkan on Linux, and Metal on m
 
 Starting with **v0.2.0**, GitHedgehog is **100% local-only** — the optional self-hosted sync backend and GitHub OAuth login have been removed to eliminate server maintenance, credential storage surface, and telemetry risk:
 
-- **Existing on-device data is preserved automatically**: Local workspaces (`offline_db.json`), saved patch sidecars (`offline_patches/`), and UI preferences continue working without any migration step.
+- **Existing on-device data is preserved automatically**: Local workspaces (`offline_db.json`), saved patch sidecars (`offline_patches/`), and UI preferences continue working without any migration step. Default data locations:
+  - **Windows**: `%LOCALAPPDATA%\githedgehog\GitHedgehog\data\`
+  - **macOS**: `~/Library/Application Support/io.githedgehog.GitHedgehog/`
+  - **Linux**: `~/.local/share/githedgehog/` (or `$XDG_DATA_HOME/githedgehog/`)
+- **Recovering legacy `local_db.json` & unsynced account rows**: Earlier builds stored both local and account-scoped records in `local_db.json`. GitHedgehog automatically imports local rows (`local-hedgehog-user`) into `offline_db.json` while leaving `local_db.json` untouched on disk as a read-only backup. If you had unsynced workspaces or patches under a previous account UUID, inspect `local_db.json` (and `offline_patches/`) to recover their JSON metadata and diff contents.
 - **If you ran an optional self-hosted database**: Export your `workspaces` and `cloud_patches` rows from PostgreSQL before upgrading (or remain on `v0.1.0` if you require external sync).
-- **Optional keyring cleanup**: Any OAuth tokens previously stored under the `git-hedgehog` service entry in Windows Credential Manager, macOS Keychain, or Linux Secret Service are no longer accessed and can be safely removed.
+- **Optional keyring cleanup**: Any OAuth tokens previously stored under the `io.githedgehog.desktop` service entry in Windows Credential Manager, macOS Keychain, or Linux Secret Service are no longer accessed and can be safely removed.
 - **Private Git remotes**: Continue working seamlessly via native SSH keys or your OS Git Credential Manager (`git config --global credential.helper`).
 
 ---

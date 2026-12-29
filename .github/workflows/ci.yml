@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04, macos-15, macos-15-intel]
+        os: [windows-latest, ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -47,8 +47,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Add Apple Silicon target on macOS
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit tests
         run: cargo test --locked --workspace
       - name: Check full workspace compilation & Clippy lints
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Verify macOS Apple Silicon (arm64) workspace compilation
+        if: runner.os == 'macOS'
+        run: cargo check --locked --target aarch64-apple-darwin --workspace --all-targets

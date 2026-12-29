@@ -67,9 +67,13 @@ Windows에서는 Direct3D 11, Linux에서는 Vulkan, macOS에서는 Metal로 화
 
 **v0.2.0**부터 GitHedgehog는 **100% 로컬 전용**으로 단순화되었으며, 선택적 자체 호스팅 동기화 백엔드와 GitHub OAuth 로그인이 제거되었습니다.
 
-- **기존 기기 내 로컬 데이터 자동 유지**: 로컬 워크스페이스(`offline_db.json`), 저장된 패치(`offline_patches/`), UI 설정은 별도 작업 없이 그대로 이어서 사용할 수 있습니다.
+- **기존 기기 내 로컬 데이터 자동 유지**: 로컬 워크스페이스(`offline_db.json`), 저장된 패치(`offline_patches/`), UI 설정은 별도 작업 없이 그대로 이어서 사용할 수 있습니다. OS별 기본 데이터 경로:
+  - **Windows**: `%LOCALAPPDATA%\githedgehog\GitHedgehog\data\`
+  - **macOS**: `~/Library/Application Support/io.githedgehog.GitHedgehog/`
+  - **Linux**: `~/.local/share/githedgehog/` (또는 `$XDG_DATA_HOME/githedgehog/`)
+- **구형 `local_db.json` 백업 및 미전송 자료 복구**: 이전 버전의 `local_db.json`은 로컬 데이터(`local-hedgehog-user`)만 `offline_db.json`으로 자동 가져오고 원본 파일은 읽기 전용 백업으로 디스크에 그대로 남깁니다. 이전 계정 UUID로 저장되어 미전송 상태로 남은 워크스페이스나 패치가 있다면 `local_db.json`(및 `offline_patches/`)에서 직접 확인·복구할 수 있습니다.
 - **기존 자체 호스팅 DB 사용자**: 업그레이드 전에 PostgreSQL 서버의 `workspaces` 및 `cloud_patches` 테이블을 직접 내보내 보관하거나, 외부 동기화가 꼭 필요한 경우 `v0.1.0` 버전을 유지하세요.
-- **기존 OS 키링 항목 정리(선택)**: 이전 버전이 Windows 자격 증명 관리자·macOS 키체인·Linux Secret Service에 저장한 `git-hedgehog` OAuth 토큰은 더 이상 읽지 않으므로 안전하게 삭제할 수 있습니다.
+- **기존 OS 키링 항목 정리(선택)**: 이전 버전이 Windows 자격 증명 관리자·macOS 키체인·Linux Secret Service에 저장한 `io.githedgehog.desktop` 서비스 항목의 OAuth 토큰은 더 이상 읽지 않으므로 안전하게 삭제할 수 있습니다.
 - **비공개 원격 저장소 인증**: 기존처럼 로컬 Git의 SSH 키 또는 시스템 Git 자격 증명 관리자(`credential.helper`)를 통해 그대로 동작합니다.
 
 ---

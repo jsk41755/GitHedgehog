@@ -704,7 +704,7 @@ jobs:
             | **macOS (Apple Silicon)** | `arm64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-macos-arm64.zip` |
             | **macOS (Intel)** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-macos-x86_64.zip` |
 
-            > **Upgrading from v0.1.0**: GitHedgehog v0.2.0 is 100% local-only (optional self-hosted backend and OAuth login removed). Existing local workspaces (`offline_db.json`) and saved patches (`offline_patches/`) are preserved automatically; private Git remotes authenticate via native SSH keys or your OS Git Credential Manager. See `PRIVACY.md` for self-hosted data export and old keyring cleanup guidance.
+            > **Upgrading from v0.1.0**: GitHedgehog v0.2.0 is 100% local-only (optional self-hosted backend and OAuth login removed). Existing local workspaces (`offline_db.json`), saved patches (`offline_patches/`), and any legacy `local_db.json` backup are preserved automatically; old OS keyring tokens under `io.githedgehog.desktop` are unused and can be deleted. Private Git remotes authenticate via native SSH keys or your OS Git Credential Manager. See `PRIVACY.md` for recovery and cleanup details.
 
             > **macOS (ad-hoc signed builds)**: Move `GitHedgehog.app` to `/Applications`, then open **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/GitHedgehog.app`.
 
