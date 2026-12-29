@@ -1721,4 +1721,152 @@ mod integration_tests {
         let _ = std::fs::remove_dir_all(&origin_dir);
         let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
+
+    #[test]
+    fn rebase_file_to_dir_history_remote_revert_pull_rebase_and_renamed_hunk_unstage() {
+        // 1. Rebase through a file <-> directory transition must NOT delete ignored local files inside that dir.
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("foo")).unwrap();
+        std::fs::write(engine.repo_path.join("foo/bar.txt"), "v0\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("c0 dir foo/bar.txt", false, false).unwrap();
+        let onto_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // Commit 1: replace directory `foo/` with regular file `foo`.
+        std::fs::remove_dir_all(engine.repo_path.join("foo")).unwrap();
+        std::fs::write(engine.repo_path.join("foo"), "file foo\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("c1 file foo", false, false).unwrap();
+
+        // Commit 2: replace regular file `foo` back with directory `foo/bar.txt`.
+        std::fs::remove_file(engine.repo_path.join("foo")).unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("foo")).unwrap();
+        std::fs::write(engine.repo_path.join("foo/bar.txt"), "v2\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("c2 dir foo/bar.txt again", false, false).unwrap();
+
+        // Place an ignored local file inside `foo/` and run interactive rebase onto `onto_oid`.
+        std::fs::write(engine.repo_path.join("foo/secret.env"), "KEEP_ME\n").unwrap();
+        let plan = rebase::plan_interactive_rebase(&engine, &onto_oid).unwrap();
+        let rebase_err = rebase::execute_interactive_rebase(&engine, &onto_oid, &plan)
+            .expect_err("rebase across file<->dir history must protect ignored foo/secret.env");
+        assert!(
+            rebase_err.to_string().contains("foo/secret.env"),
+            "unexpected error: {rebase_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("foo/secret.env")).unwrap(),
+            "KEEP_ME\n"
+        );
+        std::fs::remove_file(engine.repo_path.join("foo/secret.env")).unwrap();
+
+        // 2. Staged rename (`old.txt` -> `new.txt`) with edits: hunk & line unstage must NOT leave orphan `D old.txt`.
+        let lines_v1: Vec<String> = (1..=20).map(|i| format!("line{i}")).collect();
+        std::fs::write(
+            engine.repo_path.join("old.txt"),
+            format!("{}\n", lines_v1.join("\n")),
+        )
+        .unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("add old.txt", false, false).unwrap();
+
+        engine.run_git(&["mv", "old.txt", "new.txt"]).unwrap();
+        let mut lines_v2 = lines_v1.clone();
+        lines_v2[1] = "line2_edited".into();
+        lines_v2[18] = "line19_edited".into();
+        std::fs::write(
+            engine.repo_path.join("new.txt"),
+            format!("{}\n", lines_v2.join("\n")),
+        )
+        .unwrap();
+        engine.stage_file("new.txt").unwrap();
+
+        let staged_diff = engine.file_diff("new.txt", true, false).unwrap();
+        assert_eq!(staged_diff.old_path.as_deref(), Some("old.txt"));
+        assert_eq!(staged_diff.hunks.len(), 2);
+
+        // Unstage hunk 0 (line2_edited): rename old.txt -> new.txt stays intact, hunk 0 moves to unstaged.
+        engine.unstage_hunk(&staged_diff, 0).unwrap();
+        let staged_diff_after_h0 = engine.file_diff("new.txt", true, false).unwrap();
+        assert_eq!(staged_diff_after_h0.old_path.as_deref(), Some("old.txt"));
+        assert_eq!(staged_diff_after_h0.hunks.len(), 1);
+
+        // Unstage the remaining hunk via unstage_lines on its changed lines: pure rename stays staged.
+        let changed_idx: Vec<usize> = staged_diff_after_h0.hunks[0]
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (l.kind != DiffLineKind::Context).then_some(i))
+            .collect();
+        engine
+            .unstage_lines(&staged_diff_after_h0, 0, &changed_idx)
+            .unwrap();
+        let status = engine.working_tree_status().unwrap();
+        assert!(
+            status
+                .staged
+                .iter()
+                .any(|f| f.path == "new.txt" && f.kind == FileChangeKind::Renamed),
+            "staged rename must remain intact rather than leaving orphan D old.txt: {:?}",
+            status.staged
+        );
+        // Commit the staged pure rename: `new.txt` MUST exist in HEAD and `old.txt` must not.
+        engine.commit("pure rename", false, false).unwrap();
+        let committed_files = engine.run_git(&["ls-tree", "--name-only", "HEAD"]).unwrap();
+        assert!(committed_files.lines().any(|l| l == "new.txt"));
+        assert!(!committed_files.lines().any(|l| l == "old.txt"));
+        // Restore working tree before next test section.
+        engine.run_git(&["checkout", "--", "new.txt"]).unwrap();
+
+        // 3. PullMode::Rebase must NOT re-apply a commit that was reverted on remote,
+        //    even when local `origin/main` reflog only had an ancestor prior to the reverted commit.
+        let origin_dir =
+            std::env::temp_dir().join(format!("hedgehog_revert_origin_{}", uuid::Uuid::new_v4()));
+        engine
+            .run_git(&["init", "--bare", "-b", "main", origin_dir.to_str().unwrap()])
+            .unwrap();
+        engine.add_remote("origin", origin_dir.to_str().unwrap()).unwrap();
+        engine.push_branch("origin", "main", "main", true).unwrap();
+
+        let peer_dir = std::env::temp_dir().join(format!("hedgehog_revert_peer_{}", uuid::Uuid::new_v4()));
+        GitEngine::clone_repo(origin_dir.to_str().unwrap(), &peer_dir).unwrap();
+        let peer = GitEngine::open(&peer_dir).unwrap();
+        for (k, v) in [
+            ("user.name", "Peer"),
+            ("user.email", "peer@example.com"),
+            ("commit.gpgSign", "false"),
+        ] {
+            peer.run_git(&["config", k, v]).unwrap();
+        }
+
+        // Peer creates commit B, pushes, then reverts B (commit R) and pushes.
+        std::fs::write(peer_dir.join("reverted.txt"), "bad feature\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("commit B bad", false, false).unwrap();
+        let b_oid = peer.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        peer.push_branch("origin", "main", "main", false).unwrap();
+        peer.run_git(&["revert", "--no-edit", &b_oid]).unwrap();
+        peer.push_branch("origin", "main", "main", false).unwrap();
+
+        // Engine acquired B directly (e.g. via branch/fetch without advancing `origin/main` reflog past A),
+        // then added local commit L on top of B.
+        engine.run_git(&["fetch", "origin", &b_oid]).unwrap();
+        engine.run_git(&["merge", "--ff-only", "FETCH_HEAD"]).unwrap();
+        std::fs::write(engine.repo_path.join("local_l.txt"), "keep L\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("local commit L", false, false).unwrap();
+
+        // Pull Rebase must replay ONLY L onto R, NEVER resurrecting reverted commit B / `reverted.txt`!
+        engine.pull(PullMode::Rebase).unwrap();
+        assert!(engine.repo_path.join("local_l.txt").exists());
+        assert!(
+            !engine.repo_path.join("reverted.txt").exists(),
+            "PullMode::Rebase must NOT re-apply commit B that was reverted on remote"
+        );
+
+        let _ = std::fs::remove_dir_all(&peer_dir);
+        let _ = std::fs::remove_dir_all(&origin_dir);
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
 }

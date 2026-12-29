@@ -1,4 +1,4 @@
-use crate::diff::{build_hunk_patch, build_line_patch, parse_unified_diff};
+use crate::diff::{build_hunk_patch, build_hunk_patch_for_unstage, build_line_patch, parse_unified_diff};
 use crate::error::{HedgehogError, Result};
 use crate::graph::compute_commit_graph_layout;
 use crate::models::{
@@ -1111,14 +1111,17 @@ impl GitEngine {
         Ok(())
     }
 
-    pub fn unstage_file(&self, path: &str) -> Result<()> {
-        // Reset both sides of a staged rename using an index-only diff (never stats the working tree).
-        // Copies leave the source intact.
-        let mut source: Option<String> = None;
+    /// Returns the original path if `path` is currently the destination of a staged rename
+    /// (`R`) in the index relative to `HEAD`, using an index-only diff (never stats worktree).
+    fn staged_rename_source(&self, path: &str) -> Option<String> {
         if self
             .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
-            .is_ok()
-            && let Ok(raw) = self.file_command(&[
+            .is_err()
+        {
+            return None;
+        }
+        let raw = self
+            .file_command(&[
                 "-c",
                 "core.quotePath=false",
                 "diff",
@@ -1128,28 +1131,33 @@ impl GitEngine {
                 "-z",
                 "HEAD",
             ])
-        {
-            let mut parts = raw.split(|&b| b == 0);
-            while let Some(status_bytes) = parts.next() {
-                if status_bytes.is_empty() {
-                    continue;
+            .ok()?;
+        let mut parts = raw.split(|&b| b == 0);
+        while let Some(status_bytes) = parts.next() {
+            if status_bytes.is_empty() {
+                continue;
+            }
+            let status = String::from_utf8_lossy(status_bytes);
+            if status.starts_with('R') {
+                let old_p = parts.next().map(|b| String::from_utf8_lossy(b).into_owned());
+                let new_p = parts.next().map(|b| String::from_utf8_lossy(b).into_owned());
+                if new_p.as_deref() == Some(path) {
+                    return old_p;
                 }
-                let status = String::from_utf8_lossy(status_bytes);
-                if status.starts_with('R') {
-                    let old_p = parts.next().map(|b| String::from_utf8_lossy(b).into_owned());
-                    let new_p = parts.next().map(|b| String::from_utf8_lossy(b).into_owned());
-                    if new_p.as_deref() == Some(path) {
-                        source = old_p;
-                        break;
-                    }
-                } else if status.starts_with('C') {
-                    let _ = parts.next();
-                    let _ = parts.next();
-                } else {
-                    let _ = parts.next();
-                }
+            } else if status.starts_with('C') {
+                let _ = parts.next();
+                let _ = parts.next();
+            } else {
+                let _ = parts.next();
             }
         }
+        None
+    }
+
+    pub fn unstage_file(&self, path: &str) -> Result<()> {
+        // Reset both sides of a staged rename using an index-only diff (never stats the working tree).
+        // Copies leave the source intact.
+        let source = self.staged_rename_source(path);
         let mut args = vec!["reset", "--", path];
         if let Some(ref src) = source {
             args.push(src.as_str());
@@ -1407,6 +1415,11 @@ impl GitEngine {
             });
         }
 
+        let rename_source = if staged {
+            self.staged_rename_source(path)
+        } else {
+            None
+        };
         let mut args = vec![
             "-c",
             "diff.noprefix=false",
@@ -1420,27 +1433,49 @@ impl GitEngine {
         ];
         if staged {
             args.push("--cached");
+            if rename_source.is_some() {
+                args.push("-M");
+            }
         }
-        args.extend(["--", path]);
+        args.push("--");
+        if let Some(ref src) = rename_source {
+            args.push(src.as_str());
+        }
+        args.push(path);
         let bytes = self.preview_command(&args)?;
         // A lossy conversion could stage replacement characters into an
         // otherwise valid patch. Treat non-UTF-8 as binary instead.
         let raw = std::str::from_utf8(&bytes).ok().filter(|s| !s.contains('\0'));
         let mut parsed = raw.map(parse_unified_diff).unwrap_or_default();
-        if parsed.len() > 1 {
-            return Err(HedgehogError::InvalidOperation(format!(
-                "Expected one file: {path}"
-            )));
-        }
-        let mut diff = parsed.pop().unwrap_or(FileDiff {
-            path: String::new(),
-            old_path: None,
-            header_lines: Vec::new(),
-            is_binary: raw.is_none(),
-            hunks: Vec::new(),
-            additions: 0,
-            deletions: 0,
-        });
+        let mut diff = if let Some(ref src) = rename_source {
+            parsed
+                .into_iter()
+                .find(|d| d.path == path && d.old_path.as_deref() == Some(src.as_str()))
+                .unwrap_or(FileDiff {
+                    path: path.to_owned(),
+                    old_path: Some(src.clone()),
+                    header_lines: Vec::new(),
+                    is_binary: raw.is_none(),
+                    hunks: Vec::new(),
+                    additions: 0,
+                    deletions: 0,
+                })
+        } else {
+            if parsed.len() > 1 {
+                return Err(HedgehogError::InvalidOperation(format!(
+                    "Expected one file: {path}"
+                )));
+            }
+            parsed.pop().unwrap_or(FileDiff {
+                path: String::new(),
+                old_path: None,
+                header_lines: Vec::new(),
+                is_binary: raw.is_none(),
+                hunks: Vec::new(),
+                additions: 0,
+                deletions: 0,
+            })
+        };
         // The machine-readable status path is authoritative, even if Git
         // quoted the patch header or appended a tab to a path with spaces.
         diff.path = path.to_owned();
@@ -1464,7 +1499,15 @@ impl GitEngine {
     }
 
     pub fn unstage_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
-        let patch = build_hunk_patch(file, hunk_index)?;
+        if file.header_lines.iter().any(|h| h == "--- /dev/null")
+            && self.staged_rename_source(&file.path).is_some()
+        {
+            return Err(HedgehogError::InvalidOperation(
+                "Cannot unstage a stale new-file hunk for a renamed file; reload the diff or unstage the whole file."
+                    .into(),
+            ));
+        }
+        let patch = build_hunk_patch_for_unstage(file, hunk_index)?;
         self.run_git_with_stdin(
             &[
                 "-c",
@@ -1513,6 +1556,14 @@ impl GitEngine {
     }
 
     pub fn unstage_lines(&self, file: &FileDiff, hunk_index: usize, line_indices: &[usize]) -> Result<()> {
+        if file.header_lines.iter().any(|h| h == "--- /dev/null")
+            && self.staged_rename_source(&file.path).is_some()
+        {
+            return Err(HedgehogError::InvalidOperation(
+                "Cannot unstage lines from a stale new-file diff for a renamed file; reload the diff or unstage the whole file."
+                    .into(),
+            ));
+        }
         let patch = build_line_patch(file, hunk_index, line_indices, true)?;
         self.run_git_with_stdin(
             &[
@@ -2087,8 +2138,21 @@ impl GitEngine {
                 ])
             }
             PullMode::Rebase => {
+                // If `target_oid` is already in HEAD's ancestry, local is purely ahead/synced.
+                if self
+                    .run_git(&["merge-base", "--is-ancestor", &target_oid, "HEAD"])
+                    .is_ok()
+                {
+                    return Ok("Already up to date.".into());
+                }
+
                 // Match `git pull --rebase` fork-point detection so commits retracted/rewritten
                 // on the remote are NOT resurrected when replaying local commits onto `target_oid`.
+                // Only use `--onto target_oid fork_oid` when:
+                //   1) `fork_oid` is NOT an ancestor of `target_oid` (remote actually rewrote/retracted it), AND
+                //   2) every `merge-base --all target_oid HEAD` is an ancestor of `fork_oid`
+                // so `fork_oid..HEAD` can NEVER replay commits already in `target_oid` (such as a
+                // commit that was subsequently reverted on the remote).
                 let fork_point = upstream_ref_name
                     .as_deref()
                     .and_then(|u| {
@@ -2102,14 +2166,28 @@ impl GitEngine {
                             self.run_git(&["merge-base", "--is-ancestor", old, "HEAD"])
                                 .is_ok()
                         })
+                    })
+                    .filter(|fork_oid| {
+                        if self
+                            .run_git(&["merge-base", "--is-ancestor", fork_oid, &target_oid])
+                            .is_ok()
+                        {
+                            return false;
+                        }
+                        let merge_bases = self
+                            .run_git(&["merge-base", "--all", &target_oid, "HEAD"])
+                            .unwrap_or_default();
+                        merge_bases
+                            .lines()
+                            .map(str::trim)
+                            .filter(|mb| !mb.is_empty())
+                            .all(|mb| {
+                                self.run_git(&["merge-base", "--is-ancestor", mb, fork_oid])
+                                    .is_ok()
+                            })
                     });
 
                 if let Some(fork_oid) = fork_point {
-                    // Purely ahead of remote (`target_oid == fork_oid`): already up to date,
-                    // avoiding a false-positive rebase block on local unpushed commits.
-                    if fork_oid == target_oid {
-                        return Ok("Already up to date.".into());
-                    }
                     self.check_rebase_onto_ignored_file_conflicts(&target_oid, Some(&fork_oid), false)?;
                     self.run_git(&[
                         "-c",
@@ -2332,7 +2410,12 @@ impl GitEngine {
     }
 
     fn check_untracked_conflicts_for_paths<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Result<()> {
-        let mut seen = std::collections::HashSet::new();
+        // Track ancestor-file checks and exact target-path checks separately so visiting
+        // `foo/bar.txt` (where `foo` is currently a directory on disk) never poisons `seen`
+        // and skips a subsequent exact target `foo` (from file->directory history during rebase).
+        let mut seen_ancestors = std::collections::HashSet::new();
+        let mut seen_targets = std::collections::HashSet::new();
+        let mut seen_files = std::collections::HashSet::new();
         let mut file_candidates: Vec<String> = Vec::new();
         let mut dir_candidates: Vec<String> = Vec::new();
 
@@ -2345,20 +2428,21 @@ impl GitEngine {
                     prefix.push('/');
                 }
                 prefix.push_str(part);
-                if seen.insert(prefix.clone())
+                if seen_ancestors.insert(prefix.clone())
                     && let Ok(meta) = self.repo_path.join(&prefix).symlink_metadata()
                     && !meta.is_dir()
+                    && seen_files.insert(prefix.clone())
                 {
                     file_candidates.push(prefix.clone());
                 }
             }
 
-            if seen.insert(rel.to_string())
+            if seen_targets.insert(rel.to_string())
                 && let Ok(meta) = self.repo_path.join(rel).symlink_metadata()
             {
                 if meta.is_dir() {
                     dir_candidates.push(rel.to_string());
-                } else {
+                } else if seen_files.insert(rel.to_string()) {
                     file_candidates.push(rel.to_string());
                 }
             }

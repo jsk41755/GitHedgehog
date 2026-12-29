@@ -306,22 +306,50 @@ fn append_patch_line(patch: &mut String, prefix: char, line: &DiffLine) {
     }
 }
 
-/// Builds a valid unified diff patch containing ONLY the specified hunk,
-/// suitable for `git apply --cached` (staging) or `git apply -R` (unstaging/discarding).
-pub fn build_hunk_patch(file: &FileDiff, hunk_index: usize) -> Result<String> {
+fn rename_target_headers(file: &FileDiff) -> (String, String, String) {
+    let plus_line = file
+        .header_lines
+        .iter()
+        .find(|h| h.starts_with("+++ "))
+        .cloned()
+        .unwrap_or_else(|| format!("+++ b/{}", file.path));
+    let minus_line = swap_diff_header_prefix(&plus_line, "+++ ", "b/", "--- ", "a/")
+        .unwrap_or_else(|| format!("--- a/{}", file.path));
+    let a_tok = minus_line
+        .strip_prefix("--- ")
+        .unwrap_or("")
+        .trim_end_matches('\t');
+    let b_tok = plus_line
+        .strip_prefix("+++ ")
+        .unwrap_or("")
+        .trim_end_matches('\t');
+    (format!("diff --git {a_tok} {b_tok}"), minus_line, plus_line)
+}
+
+fn build_hunk_patch_inner(file: &FileDiff, hunk_index: usize, target_only_rename: bool) -> Result<String> {
     let hunk = file
         .hunks
         .get(hunk_index)
         .ok_or_else(|| HedgehogError::InvalidOperation(format!("Hunk {hunk_index} out of range")))?;
 
-    let omit_mode_change = file.hunks.len() > 1;
     let mut patch = String::new();
-    for h in &file.header_lines {
-        if omit_mode_change && (h.starts_with("old mode ") || h.starts_with("new mode ")) {
-            continue;
-        }
-        patch.push_str(h);
+    if target_only_rename && file.old_path.is_some() {
+        let (diff_hdr, minus_hdr, plus_hdr) = rename_target_headers(file);
+        patch.push_str(&diff_hdr);
         patch.push('\n');
+        patch.push_str(&minus_hdr);
+        patch.push('\n');
+        patch.push_str(&plus_hdr);
+        patch.push('\n');
+    } else {
+        let omit_mode_change = file.hunks.len() > 1;
+        for h in &file.header_lines {
+            if omit_mode_change && (h.starts_with("old mode ") || h.starts_with("new mode ")) {
+                continue;
+            }
+            patch.push_str(h);
+            patch.push('\n');
+        }
     }
     patch.push_str(&hunk.header);
     patch.push('\n');
@@ -334,6 +362,20 @@ pub fn build_hunk_patch(file: &FileDiff, hunk_index: usize) -> Result<String> {
         append_patch_line(&mut patch, prefix, line);
     }
     Ok(patch)
+}
+
+/// Builds a valid unified diff patch containing ONLY the specified hunk,
+/// suitable for `git apply --cached` (staging) or `git apply -R` (discarding).
+pub fn build_hunk_patch(file: &FileDiff, hunk_index: usize) -> Result<String> {
+    build_hunk_patch_inner(file, hunk_index, false)
+}
+
+/// Builds a single-hunk patch suitable for `git apply --cached -R` (unstaging).
+/// For staged renames (`old_path -> path`), rewrites headers to target `path` in-place
+/// so unstaging a hunk reverts only the content edit without deleting `path` or leaving
+/// an orphan deletion of `old_path` staged in the index.
+pub fn build_hunk_patch_for_unstage(file: &FileDiff, hunk_index: usize) -> Result<String> {
+    build_hunk_patch_inner(file, hunk_index, true)
 }
 
 /// Builds a valid single-line patch from a hunk so individual lines can be
@@ -421,30 +463,40 @@ pub fn build_line_patch(
             .unwrap_or_else(|| format!("+++ b/{}", file.path))
     });
 
-    for h in &file.header_lines {
-        if h.starts_with("old mode ") || h.starts_with("new mode ") {
-            continue;
-        }
-        if is_partial_new_file && (h.starts_with("new file mode ") || h == "--- /dev/null") {
-            if h == "--- /dev/null"
-                && let Some(ref hdr) = derived_old_header
-            {
-                patch.push_str(hdr);
-                patch.push('\n');
-            }
-            continue;
-        }
-        if is_partial_deleted_file && (h.starts_with("deleted file mode ") || h == "+++ /dev/null") {
-            if h == "+++ /dev/null"
-                && let Some(ref hdr) = derived_new_header
-            {
-                patch.push_str(hdr);
-                patch.push('\n');
-            }
-            continue;
-        }
-        patch.push_str(h);
+    if reverse && file.old_path.is_some() {
+        let (diff_hdr, minus_hdr, plus_hdr) = rename_target_headers(file);
+        patch.push_str(&diff_hdr);
         patch.push('\n');
+        patch.push_str(&minus_hdr);
+        patch.push('\n');
+        patch.push_str(&plus_hdr);
+        patch.push('\n');
+    } else {
+        for h in &file.header_lines {
+            if h.starts_with("old mode ") || h.starts_with("new mode ") {
+                continue;
+            }
+            if is_partial_new_file && (h.starts_with("new file mode ") || h == "--- /dev/null") {
+                if h == "--- /dev/null"
+                    && let Some(ref hdr) = derived_old_header
+                {
+                    patch.push_str(hdr);
+                    patch.push('\n');
+                }
+                continue;
+            }
+            if is_partial_deleted_file && (h.starts_with("deleted file mode ") || h == "+++ /dev/null") {
+                if h == "+++ /dev/null"
+                    && let Some(ref hdr) = derived_new_header
+                {
+                    patch.push_str(hdr);
+                    patch.push('\n');
+                }
+                continue;
+            }
+            patch.push_str(h);
+            patch.push('\n');
+        }
     }
     let old_start = if old_count > 0 && hunk.old_start == 0 {
         1

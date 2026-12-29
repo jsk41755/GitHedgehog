@@ -256,19 +256,18 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
 
 /// Page-oriented, `Arc`-shared commit history with incremental checkpointed graph layout.
 /// - Cloning the handle on the UI thread copies only O(num_pages) `Arc` pointers (~100 pointers
-///   at 50,000 commits) instead of deep-cloning tens of thousands of `CommitNode` structs.
+///   at 50,000 commits, ~400 at 200,000 commits) with ZERO per-commit `String`/`HashMap` cloning.
 /// - Appending a new page recomputes layout strictly from the earliest page whose previously
 ///   unloaded parent just became visible (typically only the previous boundary page + new page).
 #[derive(Debug, Clone, Default)]
 pub struct PagedCommitHistory {
     pages: Vec<Arc<[Arc<CommitNode>]>>,
-    oid_pages: Vec<Arc<HashSet<String>>>,
-    /// Global O(1) OID -> absolute row index lookup (avoids O(P) / O(P^2 * B) page scans).
-    oid_to_pos: HashMap<String, usize>,
+    /// Per-page `Arc`-shared OID -> local index maps (O(num_pages) clone, O(num_pages) hash lookup).
+    oid_pages: Vec<Arc<HashMap<String, usize>>>,
     layout_pages: Vec<Arc<[CommitGraphRow]>>,
     page_max_lanes: Vec<usize>,
     page_offsets: Vec<usize>,
-    checkpoints: Vec<GraphLaneState>,
+    checkpoints: Vec<Arc<GraphLaneState>>,
     end_checkpoint: GraphLaneState,
     /// Maps each parent OID not yet loaded when referenced -> earliest page index needing relayout.
     unresolved_parents: HashMap<String, usize>,
@@ -300,7 +299,7 @@ impl PagedCommitHistory {
     }
 
     pub fn contains_oid(&self, oid: &str) -> bool {
-        self.oid_to_pos.contains_key(oid)
+        self.oid_pages.iter().rev().any(|map| map.contains_key(oid))
     }
 
     pub fn get(&self, idx: usize) -> Option<(&Arc<CommitNode>, &CommitGraphRow)> {
@@ -327,7 +326,12 @@ impl PagedCommitHistory {
     }
 
     pub fn position_by_oid(&self, oid: &str) -> Option<usize> {
-        self.oid_to_pos.get(oid).copied()
+        for (page_idx, map) in self.oid_pages.iter().enumerate() {
+            if let Some(&local) = map.get(oid) {
+                return Some(self.page_offsets[page_idx] + local);
+            }
+        }
+        None
     }
 
     pub fn find_by_oid(&self, oid: &str) -> Option<&Arc<CommitNode>> {
@@ -342,12 +346,12 @@ impl PagedCommitHistory {
     /// earliest page whose previously-unresolved parent appeared in `commits`.
     pub fn append_page(&mut self, commits: Vec<CommitNode>) {
         let mut new_commits: Vec<Arc<CommitNode>> = Vec::with_capacity(commits.len());
-        let mut new_oids: HashSet<String> = HashSet::with_capacity(commits.len());
+        let mut new_oids: HashMap<String, usize> = HashMap::with_capacity(commits.len());
         let base_offset = self.total_len;
         for c in commits {
-            if !self.oid_to_pos.contains_key(&c.oid) && new_oids.insert(c.oid.clone()) {
-                let pos = base_offset + new_commits.len();
-                self.oid_to_pos.insert(c.oid.clone(), pos);
+            if !self.contains_oid(&c.oid) && !new_oids.contains_key(&c.oid) {
+                let local_idx = new_commits.len();
+                new_oids.insert(c.oid.clone(), local_idx);
                 new_commits.push(Arc::new(c));
             }
         }
@@ -364,7 +368,7 @@ impl PagedCommitHistory {
 
         let mut dirty_page = new_page_idx;
         if let Some(last_oids) = self.oid_pages.last() {
-            for oid in last_oids.iter() {
+            for oid in last_oids.keys() {
                 if let Some(earliest) = self.unresolved_parents.remove(oid.as_str()) {
                     dirty_page = dirty_page.min(earliest);
                 }
@@ -376,21 +380,22 @@ impl PagedCommitHistory {
 
     fn layout_from_page(&mut self, start_page: usize) {
         let mut state = if start_page < self.checkpoints.len() {
-            self.checkpoints[start_page].clone()
+            (*self.checkpoints[start_page]).clone()
         } else {
             self.end_checkpoint.clone()
         };
 
         let mut visible: HashSet<&str> = self.oid_pages[start_page..]
             .iter()
-            .flat_map(|set| set.iter().map(String::as_str))
+            .flat_map(|map| map.keys().map(String::as_str))
             .collect();
 
         for page_idx in start_page..self.pages.len() {
+            let ckpt = Arc::new(state.clone());
             if page_idx < self.checkpoints.len() {
-                self.checkpoints[page_idx] = state.clone();
+                self.checkpoints[page_idx] = ckpt;
             } else {
-                self.checkpoints.push(state.clone());
+                self.checkpoints.push(ckpt);
             }
 
             let page = &self.pages[page_idx];
