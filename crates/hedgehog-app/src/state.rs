@@ -443,6 +443,8 @@ pub struct OpenRepoTab {
     pub cached_max_lanes: usize,
     pub commit_limit: usize,
     pub history_query: String,
+    /// Exact search query that produced the currently displayed `commits` list.
+    applied_history_query: String,
     pub history_anchor_rev: Option<String>,
     pub loading_history: bool,
     pending_search_request: Option<uuid::Uuid>,
@@ -767,6 +769,7 @@ impl OpenRepoTab {
             cached_max_lanes,
             commit_limit: COMMIT_PAGE_SIZE,
             history_query: String::new(),
+            applied_history_query: String::new(),
             history_anchor_rev: None,
             loading_history: false,
             pending_search_request: None,
@@ -1506,7 +1509,18 @@ impl GitHedgehogApp {
                     app.active_repo_idx = 0;
                 }
                 if let Some(non_git) = result.cli_non_git_dir {
-                    app.modal = ModalKind::DropNonGitFolder(non_git);
+                    if is_unsafe_init_directory(&non_git) {
+                        app.notify_toast(
+                            ToastKind::Error,
+                            app.language.t(
+                                "Cannot open or initialize your home directory or filesystem root as a Git repository.",
+                                "홈 디렉터리나 루트 디렉터리는 Git 저장소로 열거나 초기화할 수 없습니다.",
+                            ),
+                            cx,
+                        );
+                    } else {
+                        app.modal = ModalKind::DropNonGitFolder(non_git);
+                    }
                 }
                 // A missing Git installation or temporary drive failure must not erase saved tabs.
                 if let Some(err) = result.failure {
@@ -1780,7 +1794,7 @@ impl GitHedgehogApp {
         self.active_main_tab = MainTab::Repository;
         self.show_new_tab = false;
 
-        let (found_idx, repo_path, engine, current_limit, req_id) = {
+        let (found_idx, repo_path, engine, current_limit, req_id, sync_search_to) = {
             let Some(repo) = self.active_repo_mut() else {
                 return;
             };
@@ -1790,16 +1804,21 @@ impl GitHedgehogApp {
                     .iter_commits()
                     .position(|c| c.oid.starts_with(&target_oid))
             });
+            let mut sync_query: Option<String> = None;
             let req = if idx.is_none() {
                 let r = uuid::Uuid::new_v4();
                 repo.history_request = r;
                 repo.pending_search_request = None;
                 r
             } else {
-                if repo.is_search_debounce_active() {
+                // Cancel any pending or in-flight search whose query does not match the
+                // currently displayed commits so refreshing/Load More never mixes results.
+                if repo.is_search_debounce_active() || repo.history_query != repo.applied_history_query {
                     repo.history_request = uuid::Uuid::new_v4();
                     repo.pending_search_request = None;
                     repo.loading_history = false;
+                    repo.history_query.clone_from(&repo.applied_history_query);
+                    sync_query = Some(repo.applied_history_query.clone());
                 }
                 uuid::Uuid::nil()
             };
@@ -1809,8 +1828,17 @@ impl GitHedgehogApp {
                 repo.engine.clone(),
                 repo.commit_limit,
                 req,
+                sync_query,
             )
         };
+
+        if let Some(sync_q) = sync_search_to
+            && self.displayed_search != sync_q
+        {
+            self.displayed_search = sync_q.clone();
+            self.search_input
+                .update(cx, |s, cx| s.set_value(sync_q, window, cx));
+        }
 
         if let Some(idx) = found_idx {
             if let Some(repo) = self.active_repo() {
@@ -1879,7 +1907,7 @@ impl GitHedgehogApp {
                 app.end_busy();
                 app.pop_overlay_loading(overlay_tok);
 
-                let mut cleared_active_query = false;
+                let mut sync_search_value: Option<String> = None;
                 if let Ok((commits, found, anchor_rev, diffs)) = loaded
                     && let Some(repo) = app
                         .open_repos
@@ -1887,9 +1915,10 @@ impl GitHedgehogApp {
                         .find(|r| r.engine.repo_path == repo_path && r.history_request == req_id)
                 {
                     if let Some(idx) = found {
-                        if !repo.history_query.is_empty() {
+                        if !repo.history_query.is_empty() || !repo.applied_history_query.is_empty() {
                             repo.history_query.clear();
-                            cleared_active_query = true;
+                            repo.applied_history_query.clear();
+                            sync_search_value = Some(String::new());
                         }
                         repo.loading_history = false;
                         repo.diff_request = uuid::Uuid::new_v4();
@@ -1915,6 +1944,10 @@ impl GitHedgehogApp {
                             .scroll_to_item_strict(idx, ScrollStrategy::Center);
                     } else {
                         repo.loading_history = false;
+                        if repo.history_query != repo.applied_history_query {
+                            repo.history_query.clone_from(&repo.applied_history_query);
+                            sync_search_value = Some(repo.applied_history_query.clone());
+                        }
                         let msg = match app.language {
                             crate::i18n::AppLanguage::En => {
                                 format!("Commit for '{label_owned}' not found in recent history")
@@ -1926,10 +1959,13 @@ impl GitHedgehogApp {
                         app.notify_toast(ToastKind::Info, msg, cx);
                     }
                 }
-                if cleared_active_query && app.active_repo().is_some_and(|r| r.engine.repo_path == repo_path)
+                if let Some(next_q) = sync_search_value
+                    && app.active_repo().is_some_and(|r| r.engine.repo_path == repo_path)
+                    && app.displayed_search != next_q
                 {
-                    app.displayed_search.clear();
-                    app.search_input.update(cx, |s, cx| s.set_value("", window, cx));
+                    app.displayed_search = next_q.clone();
+                    app.search_input
+                        .update(cx, |s, cx| s.set_value(next_q, window, cx));
                 }
                 cx.notify();
             });
@@ -2931,9 +2967,18 @@ impl GitHedgehogApp {
                         );
                     }
                     Ok(Ok(None)) => {
-                        if original_path.is_dir() {
+                        if original_path.is_dir() && !is_unsafe_init_directory(&original_path) {
                             app.modal = ModalKind::DropNonGitFolder(original_path);
                             cx.notify();
+                        } else if original_path.is_dir() {
+                            app.notify_toast(
+                                ToastKind::Error,
+                                app.language.t(
+                                    "Cannot open or initialize your home directory or filesystem root as a Git repository.",
+                                    "홈 디렉터리나 루트 디렉터리는 Git 저장소로 열거나 초기화할 수 없습니다.",
+                                ),
+                                cx,
+                            );
                         } else {
                             app.notify_toast(
                                 ToastKind::Error,
@@ -3092,6 +3137,17 @@ impl GitHedgehogApp {
     }
 
     pub fn init_and_open_path(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if is_unsafe_init_directory(&folder) {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Cannot initialize your home directory or filesystem root as a Git repository. Choose a project subfolder.",
+                    "홈 디렉터리나 루트 디렉터리는 Git 저장소로 초기화할 수 없습니다. 하위 프로젝트 폴더를 지정해 주세요.",
+                ),
+                cx,
+            );
+            return;
+        }
         self.modal = ModalKind::None;
         let display_name = folder
             .file_name()
@@ -3238,8 +3294,19 @@ impl GitHedgehogApp {
                 } else if failure.is_none()
                     && let Some(dir) = first_non_git_dir
                 {
-                    app.modal = ModalKind::DropNonGitFolder(dir);
-                    cx.notify();
+                    if is_unsafe_init_directory(&dir) {
+                        app.notify_toast(
+                            ToastKind::Error,
+                            app.language.t(
+                                "Cannot initialize your home directory or filesystem root as a Git repository. Drop a project subfolder instead.",
+                                "홈 디렉터리나 루트 디렉터리는 Git 저장소로 초기화할 수 없습니다. 하위 프로젝트 폴더를 드롭해 주세요.",
+                            ),
+                            cx,
+                        );
+                    } else {
+                        app.modal = ModalKind::DropNonGitFolder(dir);
+                        cx.notify();
+                    }
                 }
                 if let Some(e) = failure {
                     app.notify_toast(ToastKind::Error, format!("Cannot open repo: {e}"), cx);
@@ -3505,8 +3572,15 @@ impl GitHedgehogApp {
             .selected_commit()
             .filter(|_| !repo.is_loading_diff && repo.commit_preview.error.is_none())
             .map(|c| (c.oid.clone(), repo.commit_preview.clone()));
-        let search_query = Some(repo.history_query.clone());
-        let skip_history_if_fp = (!repo.commits.is_empty())
+        let query_for_refresh = if repo.is_search_debounce_active() {
+            repo.applied_history_query.clone()
+        } else {
+            repo.history_query.clone()
+        };
+        let query_changed = query_for_refresh != repo.applied_history_query;
+        let query_applied = query_for_refresh.clone();
+        let search_query = Some(query_for_refresh);
+        let skip_history_if_fp = (!query_changed && !repo.commits.is_empty())
             .then_some(repo.history_fingerprint)
             .flatten();
         let rt = Arc::clone(&self.runtime);
@@ -3536,6 +3610,8 @@ impl GitHedgehogApp {
                     {
                         if repo.history_request != request {
                             snap.commits = None;
+                        } else if snap.commits.is_some() {
+                            repo.applied_history_query = query_applied;
                         }
                         let preserve_diff = repo.diff_request != diff_request;
                         let apply_status = repo.status_request == request;
@@ -3596,13 +3672,21 @@ impl GitHedgehogApp {
             .selected_commit()
             .filter(|_| !repo.is_loading_diff && repo.commit_preview.error.is_none())
             .map(|c| (c.oid.clone(), repo.commit_preview.clone()));
-        let search_query = Some(repo.history_query.clone());
-        // Reuse the commit graph whenever refs/HEAD are unchanged unless manual Refresh forced it.
-        let skip_history_if_fp = if !force_history && focus_oid.is_none() && !repo.commits.is_empty() {
-            repo.history_fingerprint
+        let query_for_refresh = if repo.is_search_debounce_active() {
+            repo.applied_history_query.clone()
         } else {
-            None
+            repo.history_query.clone()
         };
+        let query_changed = query_for_refresh != repo.applied_history_query;
+        let query_applied = query_for_refresh.clone();
+        let search_query = Some(query_for_refresh);
+        // Reuse the commit graph whenever refs/HEAD and the search query are unchanged unless forced.
+        let skip_history_if_fp =
+            if !force_history && !query_changed && focus_oid.is_none() && !repo.commits.is_empty() {
+                repo.history_fingerprint
+            } else {
+                None
+            };
 
         self.refresh_in_flight = self.refresh_in_flight.saturating_add(1);
         let overlay_tok = if show_status_spinner {
@@ -3662,6 +3746,8 @@ impl GitHedgehogApp {
                     {
                         if repo.history_request != request {
                             snap.commits = None;
+                        } else if snap.commits.is_some() {
+                            repo.applied_history_query = query_applied;
                         }
                         let preserve_diff = repo.diff_request != diff_request;
                         let apply_status = repo.status_request == request;
@@ -3707,14 +3793,19 @@ impl GitHedgehogApp {
             return;
         };
         let staged = repo.active_diff_staged;
-        let untracked_now = if staged {
-            repo.status.staged.iter().any(|f| f.path == path).then_some(false)
+        let (untracked_now, old_path) = if staged {
+            match repo.status.staged.iter().find(|f| f.path == path) {
+                Some(entry) => (Some(false), entry.old_path.clone()),
+                None => (None, None),
+            }
         } else {
-            repo.status
+            let u = repo
+                .status
                 .unstaged
                 .iter()
                 .find(|f| f.path == path)
-                .map(|f| f.kind == hedgehog_core::FileChangeKind::Untracked)
+                .map(|f| f.kind == hedgehog_core::FileChangeKind::Untracked);
+            (u, None)
         };
         let Some(is_untracked) = untracked_now else {
             repo.clear_file_selection();
@@ -3733,7 +3824,9 @@ impl GitHedgehogApp {
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn_blocking(move || engine.file_diff(&path, staged, is_untracked))
+                .spawn_blocking(move || {
+                    engine.file_diff_with_old_path(&path, old_path.as_deref(), staged, is_untracked)
+                })
                 .await;
             if let Ok(Ok(diff)) = res {
                 let _ = this.update(cx, |app, cx| {
@@ -3759,7 +3852,7 @@ impl GitHedgehogApp {
 
     pub fn load_more_commits(&mut self, cx: &mut Context<Self>) {
         if let Some(repo) = self.active_repo().filter(|r| !r.loading_history) {
-            self.request_history(repo.history_query.clone(), true, false, cx);
+            self.request_history(repo.applied_history_query.clone(), true, false, cx);
         }
     }
 
@@ -3770,7 +3863,9 @@ impl GitHedgehogApp {
         };
         let request = uuid::Uuid::new_v4();
         repo.history_request = request;
-        repo.history_query.clone_from(&query);
+        if !append {
+            repo.history_query.clone_from(&query);
+        }
         repo.pending_search_request = debounce.then_some(request);
         if !append {
             repo.history_anchor_rev = None;
@@ -3783,6 +3878,7 @@ impl GitHedgehogApp {
         repo.loading_history = true;
         let engine = repo.engine.clone();
         let skip = if append { repo.commits.len() } else { 0 };
+        let query_applied = query.clone();
         // Clones only O(num_pages) Arc pointers on the UI thread (zero CommitNode copying).
         let mut previous = if append {
             repo.commits.clone()
@@ -3843,6 +3939,7 @@ impl GitHedgehogApp {
                         drop_history_in_background(&app.runtime, old_commits);
                         repo.recompute_max_lanes();
                         if !append {
+                            repo.applied_history_query = query_applied;
                             repo.diff_request = uuid::Uuid::new_v4();
                             if diffs.is_signed
                                 && let Some(first) = repo.commits.first()
@@ -3889,12 +3986,23 @@ impl GitHedgehogApp {
         repo.loading_file = true;
         let request = uuid::Uuid::new_v4();
         repo.file_request = request;
+        let old_path = if staged {
+            repo.status
+                .staged
+                .iter()
+                .find(|f| f.path == path)
+                .and_then(|f| f.old_path.clone())
+        } else {
+            None
+        };
         let engine = repo.engine.clone();
         cx.notify();
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let result = rt
-                .spawn_blocking(move || engine.file_diff(&path, staged, untracked))
+                .spawn_blocking(move || {
+                    engine.file_diff_with_old_path(&path, old_path.as_deref(), staged, untracked)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let Some(repo) = app.open_repos.iter_mut().find(|r| r.file_request == request) else {
@@ -4097,14 +4205,14 @@ impl GitHedgehogApp {
             let res = rt
                 .spawn_blocking(
                     move || -> std::result::Result<(String, Option<FileDiff>), (bool, String)> {
-                        let disk = engine
-                            .read_working_file(&path_run)
-                            .map_err(|_| (true, String::new()))?;
-                        let content =
-                            editor_content(&original, &disk, &edited).ok_or_else(|| (true, String::new()))?;
-                        engine
-                            .write_working_file(&path_run, &content)
+                        let content = editor_content(&original, &original, &edited)
+                            .ok_or_else(|| (true, String::new()))?;
+                        let wrote = engine
+                            .save_working_file_if_unchanged(&path_run, &original, &content)
                             .map_err(|e| (false, e.to_string()))?;
+                        if !wrote {
+                            return Err((true, String::new()));
+                        }
                         // Disk edits are always unstaged working-tree changes.
                         let updated_diff = engine.file_diff(&path_run, false, untracked).ok();
                         Ok((content, updated_diff))
@@ -4546,7 +4654,9 @@ impl GitHedgehogApp {
                     } else {
                         engine.stage_hunk(&diff, hunk_idx)?;
                     }
-                    let updated = engine.file_diff(&diff.path, staged, false).ok();
+                    let updated = engine
+                        .file_diff_with_old_path(&diff.path, diff.old_path.as_deref(), staged, false)
+                        .ok();
                     hedgehog_core::Result::Ok(updated)
                 })
                 .await;
@@ -4666,7 +4776,9 @@ impl GitHedgehogApp {
                     } else {
                         engine.stage_lines(&diff, hunk_idx, &[line_idx])?;
                     }
-                    let updated = engine.file_diff(&diff.path, staged, false).ok();
+                    let updated = engine
+                        .file_diff_with_old_path(&diff.path, diff.old_path.as_deref(), staged, false)
+                        .ok();
                     hedgehog_core::Result::Ok(updated)
                 })
                 .await;
