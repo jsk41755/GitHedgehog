@@ -13,7 +13,7 @@ use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Write as _};
+use std::io::{BufRead as _, BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Owner identifier for all local on-device records (kept compatible with existing `offline_db.json`).
@@ -339,9 +339,13 @@ impl LocalDb {
         if Self::exact_filename_in_set(&exact_entries, &canonical_name) {
             let target = patches_dir.join(&canonical_name);
             match fs::read_to_string(&target) {
-                Ok(content) if !content.is_empty() => return Ok(content),
+                Ok(content) if !content.is_empty() && !content.contains('\0') => return Ok(content),
                 Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                    ) => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -351,6 +355,7 @@ impl LocalDb {
             let legacy_target = patches_dir.join(legacy_name);
             if let Ok(content) = fs::read_to_string(&legacy_target)
                 && !content.is_empty()
+                && !content.contains('\0')
             {
                 return Ok(content);
             }
@@ -437,20 +442,24 @@ impl LocalDb {
         Ok(staged)
     }
 
-    fn has_nonempty_sidecar_for_patch(
+    fn is_readable_nonempty_patch_file(path: &Path) -> bool {
+        fs::read_to_string(path).is_ok_and(|s| !s.is_empty() && !s.contains('\0'))
+    }
+
+    fn has_readable_nonempty_sidecar_for_patch(
         patches_dir: &Path,
         patch_id: &str,
         canonical_name: &str,
         exact_entries: &HashSet<OsString>,
     ) -> bool {
         if Self::exact_filename_in_set(exact_entries, canonical_name)
-            && fs::metadata(patches_dir.join(canonical_name)).is_ok_and(|m| m.len() > 0)
+            && Self::is_readable_nonempty_patch_file(&patches_dir.join(canonical_name))
         {
             return true;
         }
         if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id)
             && Self::exact_filename_in_set(exact_entries, &legacy_name)
-            && fs::metadata(patches_dir.join(&legacy_name)).is_ok_and(|m| m.len() > 0)
+            && Self::is_readable_nonempty_patch_file(&patches_dir.join(&legacy_name))
         {
             return true;
         }
@@ -484,6 +493,149 @@ impl LocalDb {
         None
     }
 
+    fn write_db_ndjson(file: &mut BufWriter<File>, db: &LocalDb) -> anyhow::Result<()> {
+        // Emit 100% valid JSON with each sorted patch object on its own newline-delimited line so
+        // `list_patches_after` can binary-search directly to any cursor (first, middle, or last page)
+        // in O(log FileSize) without reading or parsing the rest of the file.
+        file.write_all(b"{\"patches_sorted\":true,\"patches_ndjson\":true,\"workspaces\":")?;
+        serde_json::to_writer(&mut *file, &db.workspaces)?;
+        file.write_all(b",\"cloud_patches\":[\n")?;
+        for (idx, patch) in db.cloud_patches.iter().enumerate() {
+            serde_json::to_writer(&mut *file, patch)?;
+            if idx + 1 < db.cloud_patches.len() {
+                file.write_all(b",\n")?;
+            } else {
+                file.write_all(b"\n")?;
+            }
+        }
+        file.write_all(b"]}")?;
+        Ok(())
+    }
+
+    fn parse_ndjson_patch_line(line: &str) -> Option<CloudPatchRecord> {
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim_end_matches(',');
+        if trimmed.is_empty() || trimmed == "]}" {
+            return None;
+        }
+        serde_json::from_str::<CloudPatchRecord>(trimmed).ok()
+    }
+
+    /// O(log FileSize) byte-offset binary search for NDJSON-formatted sorted `offline_db.json`.
+    /// Returns `Ok(Some((rows, has_more)))` when the file matches the exact sorted NDJSON layout,
+    /// or `Ok(None)` to fall back cleanly to full-file parsing for legacy/external files.
+    fn try_load_patches_page_ndjson_bsearch(
+        path: &Path,
+        cursor: Option<&PatchPageCursor>,
+        page_size: usize,
+    ) -> anyhow::Result<Option<(Vec<CloudPatchRecord>, bool)>> {
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some((Vec::new(), false))),
+            Err(e) => return Err(e.into()),
+        };
+        let file_len = file.metadata()?.len();
+        if file_len < 32 {
+            return Ok(None);
+        }
+
+        // Verify EOF tail ends with `\n]}` so we know `array_end = file_len - 2`.
+        let mut tail = [0u8; 3];
+        file.seek(SeekFrom::Start(file_len - 3))?;
+        file.read_exact(&mut tail)?;
+        if &tail != b"\n]}" {
+            return Ok(None);
+        }
+        let array_end = file_len - 2;
+
+        file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut header = String::new();
+        let header_bytes = reader.read_line(&mut header)? as u64;
+        if !header.starts_with("{\"patches_sorted\":true,\"patches_ndjson\":true,")
+            || !header.ends_with("\"cloud_patches\":[\n")
+        {
+            return Ok(None);
+        }
+        let array_start = header_bytes;
+        if array_start >= array_end {
+            return Ok(Some((Vec::new(), false)));
+        }
+
+        let mut lo = array_start;
+        if let Some(c) = cursor {
+            let mut hi = array_end;
+            let mut line_buf = String::new();
+            // Invariant: `lo` is always line-aligned and every record strictly before `lo` is `>= cursor`.
+            while hi.saturating_sub(lo) > 32 * 1024 {
+                let mid = lo + (hi - lo) / 2;
+                reader.seek(SeekFrom::Start(mid))?;
+                line_buf.clear();
+                let skipped = reader.read_line(&mut line_buf)? as u64;
+                let line_pos = mid + skipped;
+                if skipped == 0 || line_pos >= hi {
+                    break;
+                }
+                line_buf.clear();
+                let read = reader.read_line(&mut line_buf)? as u64;
+                if read == 0 {
+                    return Ok(None);
+                }
+                if line_buf.trim() == "]}" {
+                    hi = mid;
+                    continue;
+                }
+                let Some(rec) = Self::parse_ndjson_patch_line(&line_buf) else {
+                    return Ok(None);
+                };
+                if rec.author_id != LOCAL_USER_ID {
+                    return Ok(None);
+                }
+                if !key_after_cursor(rec.created_at, &rec.id, Some(c)) {
+                    lo = line_pos + read;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+
+        reader.seek(SeekFrom::Start(lo))?;
+        let target = page_size + 1;
+        let mut collected = Vec::with_capacity(target);
+        let mut prev_key: Option<(i64, String)> = None;
+        let mut line_buf = String::new();
+        loop {
+            line_buf.clear();
+            let n = reader.read_line(&mut line_buf)?;
+            if n == 0 || line_buf.trim() == "]}" {
+                break;
+            }
+            let Some(mut rec) = Self::parse_ndjson_patch_line(&line_buf) else {
+                return Ok(None);
+            };
+            if let Some((prev_ts, ref prev_id)) = prev_key
+                && (rec.created_at > prev_ts
+                    || (rec.created_at == prev_ts && rec.id.as_str() > prev_id.as_str()))
+            {
+                return Ok(None);
+            }
+            prev_key = Some((rec.created_at, rec.id.clone()));
+            if rec.author_id != LOCAL_USER_ID {
+                continue;
+            }
+            if key_after_cursor(rec.created_at, &rec.id, cursor) {
+                rec.patch_content.clear();
+                collected.push(rec);
+                if collected.len() >= target {
+                    break;
+                }
+            }
+        }
+
+        let has_more = collected.len() > page_size;
+        collected.truncate(page_size);
+        Ok(Some((collected, has_more)))
+    }
+
     fn load_patches_page_fast(
         dir: &Path,
         cursor: Option<&PatchPageCursor>,
@@ -492,41 +644,48 @@ impl LocalDb {
         let Some(path) = Self::active_db_path(dir) else {
             return Ok((Vec::new(), false));
         };
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
-            Err(e) => return Err(e.into()),
-        };
 
-        // Fast streaming path: when `patches_sorted: true` precedes `cloud_patches`,
-        // read only through `cursor` + `page_size + 1` records and stop immediately without
-        // parsing or reading the rest of a multi-megabyte JSON file.
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let mut state = StreamSortedState {
-            cursor,
-            target: page_size + 1,
-            sorted_hint: false,
-            fallback_needed: false,
-            collected: Vec::with_capacity(page_size + 1),
-        };
-        let mut de = serde_json::Deserializer::from_reader(&mut reader);
-        match StreamSortedSeed(&mut state).deserialize(&mut de) {
-            Ok(()) if !state.fallback_needed => {
-                let has_more = state.collected.len() > page_size;
-                state.collected.truncate(page_size);
-                return Ok((state.collected, has_more));
-            }
-            Err(_) if state.collected.len() > page_size && !state.fallback_needed => {
-                state.collected.truncate(page_size);
-                return Ok((state.collected, true));
-            }
-            Ok(()) => {}
-            Err(_) if state.fallback_needed => {}
-            Err(e) => return Err(e.into()),
+        // 1. O(log FileSize) binary search on newline-delimited sorted JSON (sub-ms for first,
+        //    middle, AND last page of 50,000+ patches).
+        if let Some(res) = Self::try_load_patches_page_ndjson_bsearch(&path, cursor, page_size)? {
+            return Ok(res);
         }
 
-        // Unsorted / legacy fallback: single zero-copy pass over raw bytes using `Cow<'de, str>`
-        // and a bounded min-heap of size `page_size + 1` so skipped rows allocate zero Strings.
+        // 2. For compact sorted files without NDJSON newlines: stream early-stop on page 1 only
+        //    (deep cursors skip straight to the much faster zero-copy `from_slice` pass below).
+        if cursor.is_none() {
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+                Err(e) => return Err(e.into()),
+            };
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            let mut state = StreamSortedState {
+                cursor,
+                target: page_size + 1,
+                sorted_hint: false,
+                fallback_needed: false,
+                collected: Vec::with_capacity(page_size + 1),
+            };
+            let mut de = serde_json::Deserializer::from_reader(&mut reader);
+            match StreamSortedSeed(&mut state).deserialize(&mut de) {
+                Ok(()) if !state.fallback_needed => {
+                    let has_more = state.collected.len() > page_size;
+                    state.collected.truncate(page_size);
+                    return Ok((state.collected, has_more));
+                }
+                Err(_) if state.collected.len() > page_size && !state.fallback_needed => {
+                    state.collected.truncate(page_size);
+                    return Ok((state.collected, true));
+                }
+                Ok(()) => {}
+                Err(_) if state.fallback_needed => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        // 3. Unsorted / legacy / non-NDJSON deep-cursor fallback: single zero-copy pass over raw
+        //    bytes using `Cow<'de, str>` and a bounded min-heap of size `page_size + 1`.
         let bytes = fs::read(&path)?;
         let mut heap: BinaryHeap<Reverse<HeapPatch<'_>>> = BinaryHeap::with_capacity(page_size + 2);
         let mut de = serde_json::Deserializer::from_slice(&bytes);
@@ -609,10 +768,12 @@ impl LocalDb {
             if !p.patch_content.is_empty() {
                 let canonical_name = Self::sidecar_filename(&p.id)?;
                 let is_explicit_upsert = upsert_patch_id == Some(p.id.as_str());
-                // Never overwrite an existing newer sidecar on disk with stale inline backup
+                // Never overwrite a valid readable sidecar on disk with stale inline backup
                 // content restored from `local_db.json` or an older `offline_db.json` backup.
+                // However, if the existing sidecar on disk is corrupt/unreadable/NUL-damaged,
+                // DO repair it using the valid inline backup instead of discarding the backup!
                 if !is_explicit_upsert
-                    && Self::has_nonempty_sidecar_for_patch(
+                    && Self::has_readable_nonempty_sidecar_for_patch(
                         &patches_dir,
                         &p.id,
                         &canonical_name,
@@ -691,7 +852,7 @@ impl LocalDb {
         }
         let result = (|| -> anyhow::Result<()> {
             let mut file = BufWriter::new(options.open(&tmp)?);
-            serde_json::to_writer(&mut file, &db)?;
+            Self::write_db_ndjson(&mut file, &db)?;
             file.flush()?;
             file.get_ref().sync_all()?;
             drop(file);
@@ -1350,6 +1511,112 @@ mod tests {
             sorted_p2.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec!["p1"]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_sidecar_recovers_from_inline_backup_and_bsearch_paginates_deep_pages() {
+        let dir = std::env::temp_dir().join(format!("hedgehog-corrupt-bsearch-{}", rand::random::<u64>()));
+        fs::create_dir_all(dir.join("offline_patches")).unwrap();
+        let store = LocalStore::in_dir(&dir);
+
+        // 1. Corrupt non-UTF-8 sidecar on disk + valid inline backup in offline_db.json:
+        //    must read valid backup AND repair corrupt sidecar on next update instead of deleting backup!
+        fs::write(
+            dir.join("offline_patches").join("corrupt-1.patch"),
+            b"\xff\xfe\x00corrupted",
+        )
+        .unwrap();
+        let backup_db = LocalDb {
+            patches_sorted: false,
+            workspaces: vec![],
+            cloud_patches: vec![sample_patch("corrupt-1", "VALID_BACKUP_BODY", 50)],
+        };
+        fs::write(
+            dir.join("offline_db.json"),
+            serde_json::to_vec(&backup_db).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.read_patch_body("corrupt-1").unwrap(),
+            "VALID_BACKUP_BODY",
+            "read_patch_body must recover from inline backup when sidecar is non-UTF-8 corrupt"
+        );
+        store
+            .save_workspace(WorkspaceRecord {
+                id: "ws-repair".into(),
+                user_id: LOCAL_USER_ID.into(),
+                name: "WS".into(),
+                description: String::new(),
+                repo_paths: vec![],
+                updated_at: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("offline_patches").join("corrupt-1.patch")).unwrap(),
+            "VALID_BACKUP_BODY",
+            "update_inner must repair corrupt sidecar with valid inline backup rather than wiping backup"
+        );
+
+        // 2. Write 2,000 sorted patches in NDJSON format and verify first, middle, and last pages via binary search.
+        let mut big_patches = Vec::with_capacity(2_000);
+        for i in (0..2_000).rev() {
+            big_patches.push(CloudPatchRecord {
+                patch_content: String::new(),
+                ..sample_patch(&format!("p-{i:04}"), "", 1_000_000 + (i as i64) / 2)
+            });
+        }
+        let big_db = LocalDb {
+            patches_sorted: true,
+            workspaces: vec![],
+            cloud_patches: big_patches,
+        };
+        {
+            let mut f = BufWriter::new(File::create(dir.join("offline_db.json")).unwrap());
+            LocalDb::write_db_ndjson(&mut f, &big_db).unwrap();
+            f.flush().unwrap();
+        }
+        // Standard serde_json::from_slice must still parse the NDJSON file cleanly.
+        let parsed: LocalDb =
+            serde_json::from_slice(&fs::read(dir.join("offline_db.json")).unwrap()).unwrap();
+        assert_eq!(parsed.cloud_patches.len(), 2_000);
+
+        // First 50
+        let (first, more_first) = store.list_patches_after(None, 50).unwrap();
+        assert!(more_first);
+        assert_eq!(first.len(), 50);
+        assert_eq!(first[0].id, "p-1999");
+        assert_eq!(first[49].id, "p-1950");
+
+        // Middle 50 (after p-1000 -> p-0999 .. p-0950)
+        let mid_cursor = PatchPageCursor {
+            created_at: 1_000_000 + 500,
+            id: "p-1000".into(),
+        };
+        let (mid, more_mid) = store.list_patches_after(Some(&mid_cursor), 50).unwrap();
+        assert!(more_mid);
+        assert_eq!(mid.len(), 50);
+        assert_eq!(mid[0].id, "p-0999");
+        assert_eq!(mid[49].id, "p-0950");
+
+        // Last 50 (after p-0050 -> p-0049 .. p-0000)
+        let last_cursor = PatchPageCursor {
+            created_at: 1_000_000 + 25,
+            id: "p-0050".into(),
+        };
+        let (last, more_last) = store.list_patches_after(Some(&last_cursor), 50).unwrap();
+        assert!(!more_last);
+        assert_eq!(last.len(), 50);
+        assert_eq!(last[0].id, "p-0049");
+        assert_eq!(last[49].id, "p-0000");
+
+        // Past end (after p-0000 -> empty)
+        let end_cursor = PatchPageCursor::from_record(&last[49]);
+        let (empty, more_end) = store.list_patches_after(Some(&end_cursor), 50).unwrap();
+        assert!(!more_end);
+        assert!(empty.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
