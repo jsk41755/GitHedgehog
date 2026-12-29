@@ -1633,4 +1633,92 @@ mod integration_tests {
         std::fs::remove_dir_all(&origin_dir).unwrap();
         std::fs::remove_dir_all(&engine.repo_path).unwrap();
     }
+
+    #[test]
+    fn cherry_pick_revert_stash_checkout_dwim_and_relative_worktree_protect_ignored_files() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "secret.env\n").unwrap();
+        std::fs::write(engine.repo_path.join("base.txt"), "base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("init", false, false).unwrap();
+
+        // 1. cherry_pick must refuse to overwrite ignored `secret.env`.
+        engine.create_branch("cp-src", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("secret.env"), "FROM_CP\n").unwrap();
+        engine.run_git(&["add", "-f", "secret.env"]).unwrap();
+        engine.commit("force add secret", false, false).unwrap();
+        let cp_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // Also prepare a commit that deletes `secret.env` so `revert_commit` would restore it.
+        engine.run_git(&["rm", "secret.env"]).unwrap();
+        engine.commit("delete secret", false, false).unwrap();
+        let del_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("secret.env"), "LOCAL_KEEP\n").unwrap();
+        assert!(engine.cherry_pick(&cp_oid).is_err());
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+            "LOCAL_KEEP\n"
+        );
+
+        // 2. revert_commit must refuse to overwrite ignored `secret.env` when reverting deletion.
+        assert!(engine.revert_commit(&del_oid).is_err());
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+            "LOCAL_KEEP\n"
+        );
+
+        // 3. stash_apply / stash_pop must refuse to overwrite ignored `secret.env` (and list_stashes works with log.showSignature=true).
+        std::fs::remove_file(engine.repo_path.join("secret.env")).unwrap();
+        engine.checkout("cp-src").unwrap();
+        engine.reset(&cp_oid, ResetMode::Hard).unwrap();
+        std::fs::write(engine.repo_path.join("secret.env"), "STASHED_SECRET\n").unwrap();
+        engine.stash_push(Some("stash secret"), false).unwrap();
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("secret.env"), "LOCAL_KEEP\n").unwrap();
+
+        engine.run_git(&["config", "log.showSignature", "true"]).unwrap();
+        let stashes = engine.list_stashes().unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert!(engine.stash_apply(0).is_err());
+        assert!(engine.stash_pop(0).is_err());
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+            "LOCAL_KEEP\n"
+        );
+
+        // 4. checkout() DWIM of short remote branch name must guard ignored `secret.env`.
+        let origin_dir = std::env::temp_dir().join(format!("hedgehog_dwim_origin_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&origin_dir).unwrap();
+        let mut init_bare = std::process::Command::new("git");
+        init_bare.current_dir(&origin_dir).args(["init", "--bare"]);
+        assert!(init_bare.status().unwrap().success());
+        engine.add_remote("origin", origin_dir.to_str().unwrap()).unwrap();
+        engine.push_branch("origin", "main", "main", false).unwrap();
+        engine
+            .run_git(&["push", "origin", &format!("{cp_oid}:refs/heads/remote-secret")])
+            .unwrap();
+        engine.run_git(&["fetch", "origin"]).unwrap();
+        assert!(engine.checkout("remote-secret").is_err());
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+            "LOCAL_KEEP\n"
+        );
+
+        // 5. remove_worktree(force=false) with relative path must still guard ignored files.
+        let wt_rel = std::path::PathBuf::from(format!("../hedgehog_wt_rel_{}", uuid::Uuid::new_v4()));
+        let wt_abs = engine.repo_path.join(&wt_rel);
+        engine.add_worktree(&wt_rel, "wt-rel-br", true).unwrap();
+        std::fs::write(wt_abs.join("secret.env"), "WT_SECRET\n").unwrap();
+        assert!(
+            engine.remove_worktree(&wt_rel, false).is_err(),
+            "relative worktree path containing ignored files must not bypass guard"
+        );
+        assert!(wt_abs.join("secret.env").exists());
+        engine.remove_worktree(&wt_rel, true).unwrap();
+
+        let _ = std::fs::remove_dir_all(&origin_dir);
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
 }

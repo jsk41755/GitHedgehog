@@ -31,41 +31,45 @@ pub struct TerminalSession {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        // Terminate entire descendant process tree first:
-        // - Windows: closing the Job Object handle kills the shell and all child processes atomically.
-        // - Unix: sending SIGKILL to `-pgid` kills the entire PTY process group (shell + grandchildren).
+        // Take child handle BEFORE releasing `master`/`writer` so `pty-reader` waking on EOF
+        // can never race to hold `child` across a blocking `wait()` while `Drop` waits for it.
+        let child = self.child.lock().ok().and_then(|mut guard| guard.take());
+        let writer = self.writer.lock().ok().and_then(|mut w| w.take());
+        let master = self.master.lock().ok().and_then(|mut m| m.take());
         #[cfg(target_os = "windows")]
-        {
-            self.job_object.take();
-        }
+        let job_object = self.job_object.take();
         #[cfg(unix)]
-        if let Some(pid) = self.child_pid
-            && let Ok(pgid) = i32::try_from(pid)
-            && pgid > 1
-        {
-            // SAFETY: POSIX `kill(-pgid, SIGKILL)` terminates the child's own PTY session process group.
-            unsafe {
-                unix_kill(-pgid, 9);
+        let child_pid = self.child_pid;
+
+        // Offload OS process termination, handle closing, and reaping onto a background reaper
+        // thread so dropping a terminal session or closing a repo tab NEVER deadlocks or blocks
+        // the GPUI foreground thread.
+        let reap = move || {
+            #[cfg(target_os = "windows")]
+            drop(job_object);
+            #[cfg(unix)]
+            if let Some(pid) = child_pid
+                && let Ok(pgid) = i32::try_from(pid)
+                && pgid > 1
+            {
+                // SAFETY: POSIX `kill(-pgid, SIGKILL)` terminates the child's own PTY session group.
+                unsafe {
+                    unix_kill(-pgid, 9);
+                }
             }
-        }
-
-        // Release writer/master handles so the background reader thread gets EOF immediately.
-        if let Ok(mut w) = self.writer.lock() {
-            w.take();
-        }
-        if let Ok(mut m) = self.master.lock() {
-            m.take();
-        }
-
-        // Kill and reap the child process on a short background thread so closing a terminal
-        // or repo tab never leaks OS shells or `<defunct>` zombies and never blocks the UI thread.
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
+            drop(writer);
+            drop(master);
+            if let Some(mut c) = child {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        };
+        if thread::Builder::new()
+            .name("pty-reaper".into())
+            .spawn(reap)
+            .is_err()
         {
-            let _ = thread::Builder::new().name("pty-reaper".into()).spawn(move || {
-                let _ = child.kill();
-                let _ = child.wait();
-            });
+            // Extremely unlikely thread-creation failure: handles are already moved out cleanly.
         }
     }
 }
@@ -566,8 +570,7 @@ impl TerminalSession {
         #[cfg(target_os = "windows")]
         let job_object = child_pid_opt.and_then(|pid| {
             let job = win_job::create_kill_on_close_job()?;
-            let _ = win_job::assign_pid(&job, pid);
-            Some(job)
+            win_job::assign_pid(&job, pid).then_some(job)
         });
 
         let mut reader = pair.master.try_clone_reader()?;
@@ -597,10 +600,10 @@ impl TerminalSession {
             }
             bg_exited.store(true, Ordering::Release);
             bg_ver.fetch_add(1, Ordering::Release);
-            // Reap exited child promptly on EOF so normal `exit` leaves zero zombies.
-            if let Ok(mut guard) = bg_child.lock()
-                && let Some(mut c) = guard.take()
-            {
+            // Release the `bg_child` mutex BEFORE calling blocking `wait()` so `Drop` can never
+            // stall or deadlock waiting on this lock.
+            let child_to_reap = bg_child.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(mut c) = child_to_reap {
                 let _ = c.wait();
             }
         })?;
@@ -720,27 +723,43 @@ where
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_windows_shell_path() -> PathBuf {
+fn resolve_windows_shell_path() -> (PathBuf, bool) {
     if let Some(paths) = std::env::var_os("PATH") {
         let dirs: Vec<PathBuf> = std::env::split_paths(&paths).collect();
         if let Some(pwsh) = resolve_windows_exe_in_paths("pwsh.exe", &dirs) {
-            return pwsh;
+            return (pwsh, true);
         }
         if let Some(ps) = resolve_windows_exe_in_paths("powershell.exe", &dirs) {
-            return ps;
+            return (ps, true);
         }
     }
     if let Some(sys_root) = std::env::var_os("SystemRoot") {
-        let win_ps = PathBuf::from(sys_root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        if win_ps.is_file() {
-            return win_ps;
+        let root = PathBuf::from(sys_root);
+        if root.is_absolute() {
+            let win_ps = root
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            if win_ps.is_file() {
+                return (win_ps, true);
+            }
+            let win_cmd = root.join("System32").join("cmd.exe");
+            if win_cmd.is_file() {
+                return (win_cmd, false);
+            }
         }
     }
-    PathBuf::from("powershell.exe")
+    if let Some(comspec) = std::env::var_os("ComSpec") {
+        let p = PathBuf::from(comspec);
+        if p.is_absolute() && p.is_file() {
+            let is_ps = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.eq_ignore_ascii_case("pwsh.exe") || n.eq_ignore_ascii_case("powershell.exe")
+            });
+            return (p, is_ps);
+        }
+    }
+    (PathBuf::from(r"C:\Windows\System32\cmd.exe"), false)
 }
 
 /// Git repository-override variables that must never bleed into the embedded terminal
@@ -764,24 +783,29 @@ fn default_shell_command() -> CommandBuilder {
     let mut cmd = {
         // Resolve the exact absolute executable path up front so `portable-pty` launches
         // the exact binary checked (avoiding directory/PATHEXT `.bat`/`.cmd` mismatches).
-        let shell = resolve_windows_shell_path();
+        let (shell, is_powershell) = resolve_windows_shell_path();
         let mut c = CommandBuilder::new(shell);
-        c.args([
-            "-NoLogo",
-            "-NoExit",
-            "-Command",
-            "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding",
-        ]);
+        if is_powershell {
+            c.args([
+                "-NoLogo",
+                "-NoExit",
+                "-Command",
+                "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding",
+            ]);
+        }
         c
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = {
         let shell = std::env::var("SHELL")
             .ok()
-            .filter(|s| !s.trim().is_empty() && std::path::Path::new(s).exists())
+            .filter(|s| {
+                let p = std::path::Path::new(s.trim());
+                !s.trim().is_empty() && p.is_absolute() && p.is_file()
+            })
             .or_else(|| {
                 std::path::Path::new("/bin/bash")
-                    .exists()
+                    .is_file()
                     .then(|| "/bin/bash".into())
             })
             .unwrap_or_else(|| "/bin/sh".into());
@@ -891,7 +915,7 @@ mod tests {
         assert_eq!(resolved, Some(real_exe));
         let _ = std::fs::remove_dir_all(&base);
 
-        let actual = resolve_windows_shell_path();
+        let (actual, _) = resolve_windows_shell_path();
         assert!(
             actual.is_absolute(),
             "resolved shell must be an absolute path: {actual:?}"

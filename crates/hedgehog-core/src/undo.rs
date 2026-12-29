@@ -393,8 +393,18 @@ impl UndoActionKind {
                         } else {
                             verify_index(engine, target_oid)?;
                             if let Some(tree) = prev_index_tree {
+                                let tree_oid = tree.trim();
+                                // Verify the unreferenced index tree snapshot STILL exists before
+                                // moving HEAD so a pruned object never desynchronizes HEAD & index.
+                                engine
+                                    .run_git(&["cat-file", "-e", &format!("{tree_oid}^{{tree}}")])
+                                    .map_err(|_| {
+                                        HedgehogError::InvalidOperation(
+                                            "Previous staged index snapshot is no longer available in the Git object store.".into(),
+                                        )
+                                    })?;
                                 engine.reset(prev_oid, ResetMode::Soft)?;
-                                engine.run_git(&["read-tree", tree.trim()])?;
+                                engine.run_git(&["read-tree", tree_oid])?;
                             } else {
                                 engine.reset(prev_oid, ResetMode::Mixed)?;
                             }

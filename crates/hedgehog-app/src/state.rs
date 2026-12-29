@@ -384,11 +384,13 @@ pub struct OpenRepoTab {
 
     pub active_conflict: Option<ConflictFile>,
     conflict_drafts: std::collections::HashMap<String, ConflictFile>,
+    conflict_request: uuid::Uuid,
     pub conflict_output_lines: Arc<Vec<String>>,
     pub rebase_onto: String,
     pub rebase_branch: Option<String>,
     pub rebase_head_oid: String,
     pub rebase_items: Vec<RebaseTodoItem>,
+    rebase_request: uuid::Uuid,
 
     // Virtualized reference-based sidebar cache (rebuilt only on repo/section mutation, never per frame)
     pub sidebar_scroll_handle: UniformListScrollHandle,
@@ -700,11 +702,13 @@ impl OpenRepoTab {
             diff_request: uuid::Uuid::nil(),
             active_conflict: None,
             conflict_drafts: std::collections::HashMap::new(),
+            conflict_request: uuid::Uuid::nil(),
             conflict_output_lines: Arc::new(Vec::new()),
             rebase_onto: String::new(),
             rebase_branch: None,
             rebase_head_oid: String::new(),
             rebase_items: Vec::new(),
+            rebase_request: uuid::Uuid::nil(),
             sidebar_scroll_handle: UniformListScrollHandle::new(),
             sidebar_rows: Arc::from([]),
             sidebar_counts: SidebarCounts::default(),
@@ -2636,21 +2640,27 @@ impl GitHedgehogApp {
             "k" if !mods.shift => {
                 self.open_command_palette(window, cx);
             }
-            "`" if !mods.shift && self.modal == ModalKind::None && self.active_repo().is_some() => {
+            "`" if !mods.shift
+                && self.modal == ModalKind::None
+                && self.active_main_tab == MainTab::Repository
+                && self.active_repo().is_some() =>
+            {
                 self.toggle_terminal(cx);
             }
             "enter"
                 if !mods.shift
                     && self.modal == ModalKind::None
                     && self.active_main_tab == MainTab::Repository
-                    && self
-                        .active_repo()
-                        .is_some_and(|r| r.workspace_view == WorkspaceView::FileStatus) =>
+                    && !self.terminal_input.focus_handle(cx).is_focused(window)
+                    && self.active_repo().is_some_and(|r| {
+                        r.workspace_view == WorkspaceView::FileStatus && r.diff_mode != DiffViewMode::Editor
+                    }) =>
             {
                 self.commit_changes(window, cx);
             }
             "z" if !mods.shift
                 && self.modal == ModalKind::None
+                && self.active_main_tab == MainTab::Repository
                 && self.active_repo().is_some()
                 && !self.any_text_input_focused(window, cx) =>
             {
@@ -2658,6 +2668,7 @@ impl GitHedgehogApp {
             }
             "z" if mods.shift
                 && self.modal == ModalKind::None
+                && self.active_main_tab == MainTab::Repository
                 && self.active_repo().is_some()
                 && !self.any_text_input_focused(window, cx) =>
             {
@@ -2665,6 +2676,7 @@ impl GitHedgehogApp {
             }
             "y" if !mods.shift
                 && self.modal == ModalKind::None
+                && self.active_main_tab == MainTab::Repository
                 && self.active_repo().is_some()
                 && !self.any_text_input_focused(window, cx) =>
             {
@@ -2842,13 +2854,24 @@ impl GitHedgehogApp {
             self.notify_toast(
                 ToastKind::Error,
                 self.language.t(
-                    "Please enter a repository folder path",
-                    "저장소 폴더 경로를 입력해 주세요",
+                    "Please enter an absolute repository folder path (or ~/...)",
+                    "저장소 폴더의 절대 경로(또는 ~/...)를 입력해 주세요",
                 ),
                 cx,
             );
             return;
         };
+        if !path.is_dir() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "The specified directory does not exist.",
+                    "입력한 폴더 경로가 존재하지 않습니다.",
+                ),
+                cx,
+            );
+            return;
+        }
         self.modal = ModalKind::None;
         self.open_repo_path(path, window, cx);
     }
@@ -2895,12 +2918,25 @@ impl GitHedgehogApp {
         let Some(path) = expand_user_path(raw) else {
             self.notify_toast(
                 ToastKind::Error,
-                self.language
-                    .t("Please enter a folder path", "폴더 경로를 입력해 주세요"),
+                self.language.t(
+                    "Please enter an absolute folder path (or ~/...)",
+                    "초기화할 폴더의 절대 경로(또는 ~/...)를 입력해 주세요",
+                ),
                 cx,
             );
             return;
         };
+        if !path.is_dir() && !path.parent().is_some_and(|p| p.is_dir()) {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "The parent directory does not exist. Check the path and try again.",
+                    "상위 폴더가 존재하지 않습니다. 경로를 확인한 뒤 다시 입력해 주세요.",
+                ),
+                cx,
+            );
+            return;
+        }
         self.init_and_open_path(path, window, cx);
     }
 
@@ -3129,13 +3165,24 @@ impl GitHedgehogApp {
             self.notify_toast(
                 ToastKind::Error,
                 self.language.t(
-                    "Please enter a destination folder path",
-                    "대상 폴더 경로를 입력해 주세요",
+                    "Please enter an absolute destination folder path (or ~/...)",
+                    "대상 폴더의 절대 경로(또는 ~/...)를 입력해 주세요",
                 ),
                 cx,
             );
             return;
         };
+        if !parent.is_dir() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "The destination parent directory does not exist.",
+                    "대상 상위 폴더가 존재하지 않습니다.",
+                ),
+                cx,
+            );
+            return;
+        }
         self.clone_repository_into_parent(url, parent, window, cx);
     }
 
@@ -5264,6 +5311,7 @@ impl GitHedgehogApp {
                 match res {
                     Ok(Ok(_)) => {
                         if let Some(r) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                            r.conflict_request = uuid::Uuid::new_v4();
                             r.active_conflict = None;
                             r.conflict_drafts.clear();
                             r.conflict_output_lines = Arc::new(Vec::new());
@@ -6036,6 +6084,7 @@ impl GitHedgehogApp {
         };
         // Fast path: returning to the already-open conflict file preserves all unsaved edits.
         if repo.active_conflict.as_ref().is_some_and(|cf| cf.path == path) {
+            repo.conflict_request = uuid::Uuid::new_v4();
             repo.workspace_view = WorkspaceView::MergeConflict;
             cx.notify();
             return;
@@ -6046,9 +6095,13 @@ impl GitHedgehogApp {
         {
             repo.conflict_drafts.insert(prev.path.clone(), prev);
         }
-        let saved_draft = repo.conflict_drafts.remove(path);
+        // Clone saved draft instead of removing it prematurely so a failed disk read never drops it.
+        let saved_draft = repo.conflict_drafts.get(path).cloned();
+        let req_id = uuid::Uuid::new_v4();
+        repo.conflict_request = req_id;
         let repo_root = repo.engine.repo_path.clone();
         let path_owned = path.to_string();
+        let path_for_apply = path_owned.clone();
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let root_read = repo_root.clone();
@@ -6068,8 +6121,9 @@ impl GitHedgehogApp {
                     if let Some(repo) = app
                         .open_repos
                         .iter_mut()
-                        .find(|r| r.engine.repo_path == repo_root)
+                        .find(|r| r.engine.repo_path == repo_root && r.conflict_request == req_id)
                     {
+                        repo.conflict_drafts.remove(&path_for_apply);
                         repo.active_conflict = Some(cf);
                         repo.rebuild_conflict_preview();
                         repo.workspace_view = WorkspaceView::MergeConflict;
@@ -6077,7 +6131,13 @@ impl GitHedgehogApp {
                     cx.notify();
                 }
                 Ok(Err(e)) => {
-                    app.notify_toast(ToastKind::Error, format!("Cannot open conflict file: {e}"), cx)
+                    if app
+                        .open_repos
+                        .iter()
+                        .any(|r| r.engine.repo_path == repo_root && r.conflict_request == req_id)
+                    {
+                        app.notify_toast(ToastKind::Error, format!("Cannot open conflict file: {e}"), cx);
+                    }
                 }
                 Err(e) => app.notify_toast(ToastKind::Error, format!("Conflict task error: {e}"), cx),
             });
@@ -6226,9 +6286,11 @@ impl GitHedgehogApp {
     // --- Interactive Rebase ---
 
     pub fn open_interactive_rebase(&mut self, onto_oid: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo() else {
+        let Some(repo) = self.active_repo_mut() else {
             return;
         };
+        let req_id = uuid::Uuid::new_v4();
+        repo.rebase_request = req_id;
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
         let onto_owned = onto_oid.to_string();
@@ -6249,9 +6311,20 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
+                let is_current = app
+                    .open_repos
+                    .iter()
+                    .any(|r| r.engine.repo_path == root && r.rebase_request == req_id);
+                if !is_current {
+                    return;
+                }
                 match res {
                     Ok(Ok((branch, head_oid, items))) if !items.is_empty() => {
-                        if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                        if let Some(repo) = app
+                            .open_repos
+                            .iter_mut()
+                            .find(|r| r.engine.repo_path == root && r.rebase_request == req_id)
+                        {
                             repo.rebase_onto = onto_owned;
                             repo.rebase_branch = branch;
                             repo.rebase_head_oid = head_oid;
@@ -6739,7 +6812,8 @@ impl GitHedgehogApp {
 
     pub fn add_worktree(&mut self, branch: &str, window: &mut Window, cx: &mut Context<Self>) {
         let branch = branch.trim().to_string();
-        if branch.is_empty() || branch.contains("..") {
+        let sanitized_dir = sanitize_worktree_dir_name(&branch);
+        if branch.is_empty() || branch.starts_with('-') || branch.contains("..") || sanitized_dir.is_none() {
             self.notify_toast(
                 ToastKind::Error,
                 self.language.t(
@@ -6753,11 +6827,18 @@ impl GitHedgehogApp {
         let Some(origin_root) = self.active_repo().map(|r| r.engine.repo_path.clone()) else {
             return;
         };
+        let prompt = self
+            .language
+            .t(
+                "Choose Directory for New Git Worktree",
+                "새 Git 작업 트리를 만들 상위 폴더 선택",
+            )
+            .into();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose Directory for New Git Worktree".into()),
+            prompt: Some(prompt),
         });
         cx.spawn_in(window, async move |this, cx| match rx.await {
             Ok(Ok(Some(mut paths))) => {
@@ -6809,13 +6890,24 @@ impl GitHedgehogApp {
             self.notify_toast(
                 ToastKind::Error,
                 self.language.t(
-                    "Please enter a destination folder path",
-                    "대상 폴더 경로를 입력해 주세요",
+                    "Please enter an absolute destination folder path (or ~/...)",
+                    "대상 폴더의 절대 경로(또는 ~/...)를 입력해 주세요",
                 ),
                 cx,
             );
             return;
         };
+        if !folder.is_dir() {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "The destination parent directory does not exist.",
+                    "대상 상위 폴더가 존재하지 않습니다.",
+                ),
+                cx,
+            );
+            return;
+        }
         self.create_worktree_in_folder(origin_root, branch, folder, cx);
     }
 
@@ -6826,20 +6918,33 @@ impl GitHedgehogApp {
         folder: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let safe_dir_name: String = branch
-            .chars()
-            .map(|c| match c {
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
-                _ => c,
-            })
-            .collect();
-        let wt_dir = folder.join(safe_dir_name.trim_matches('.'));
+        let Some(dir_name) = sanitize_worktree_dir_name(&branch) else {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter a valid branch name",
+                    "올바른 브랜치 이름을 입력해 주세요",
+                ),
+                cx,
+            );
+            return;
+        };
+        let wt_dir = folder.join(dir_name);
         let Some(engine) = self
             .open_repos
             .iter()
             .find(|r| r.engine.repo_path == origin_root)
             .map(|r| r.engine.clone())
         else {
+            self.modal = ModalKind::None;
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "The source repository tab was closed before creating the worktree.",
+                    "작업 트리를 생성하기 전에 원본 저장소 탭이 닫혔습니다.",
+                ),
+                cx,
+            );
             return;
         };
         self.modal = ModalKind::None;
@@ -7995,20 +8100,52 @@ fn default_folder_hint() -> String {
         .unwrap_or_default()
 }
 
+fn sanitize_worktree_dir_name(branch: &str) -> Option<String> {
+    let safe: String = branch
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            _ => c,
+        })
+        .collect();
+    let trimmed = safe.trim_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn expand_user_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim().trim_matches('"');
+    let mut trimmed = raw.trim();
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed == "~" {
-        return user_home_dir().or_else(|| Some(PathBuf::from(trimmed)));
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\"))
-        && let Some(home) = user_home_dir()
-    {
-        return Some(home.join(rest));
-    }
-    Some(PathBuf::from(trimmed))
+    let expanded = if trimmed == "~" {
+        user_home_dir()?
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        let home = user_home_dir()?;
+        // Strip repeated leading separators so `~//repo` or `~\\repo` never drops `home` to `/`!
+        let rel = rest.trim_start_matches(['/', '\\']);
+        if rel.is_empty() {
+            home
+        } else {
+            let rel_path = PathBuf::from(rel);
+            if rel_path.is_absolute() {
+                return None;
+            }
+            home.join(rel_path)
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
+    expanded.is_absolute().then_some(expanded)
 }
 
 fn next_active_terminal_after_close(active: usize, closed: usize, remaining_len: usize) -> usize {
@@ -8323,5 +8460,31 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_saved);
         let _ = std::fs::remove_dir_all(&dir_cli);
+    }
+
+    #[test]
+    fn expand_user_path_handles_double_slashes_quotes_and_rejects_relative_paths() {
+        use super::{expand_user_path, sanitize_worktree_dir_name, user_home_dir};
+
+        assert!(expand_user_path("").is_none());
+        assert!(expand_user_path("   ").is_none());
+        assert!(expand_user_path("\"   \"").is_none());
+        assert!(expand_user_path("'   '").is_none());
+        assert!(expand_user_path("relative/path").is_none());
+        assert!(expand_user_path(".").is_none());
+
+        if let Some(home) = user_home_dir() {
+            assert_eq!(expand_user_path("~"), Some(home.clone()));
+            assert_eq!(expand_user_path("~//my-repo"), Some(home.join("my-repo")));
+            assert_eq!(expand_user_path("'~/quoted'"), Some(home.join("quoted")));
+            assert_eq!(expand_user_path("\"  ~/spaced  \""), Some(home.join("spaced")));
+        }
+
+        assert_eq!(sanitize_worktree_dir_name("."), None);
+        assert_eq!(sanitize_worktree_dir_name("..."), None);
+        assert_eq!(
+            sanitize_worktree_dir_name("feat/login"),
+            Some("feat-login".into())
+        );
     }
 }

@@ -787,13 +787,14 @@ impl GitEngine {
         Ok(Some((subject, body)))
     }
 
-    /// Lazily verifies whether a single commit has a valid cryptographic signature.
+    /// Lazily verifies whether a single commit has a valid trusted cryptographic signature (`%G? == G`).
+    /// Rejects bad (`B`), unknown-validity (`U`), expired (`X`/`Y`), and revoked (`R`) signatures.
     pub fn check_commit_signed(&self, oid: &str) -> bool {
         if validate_non_flag(oid, "commit OID").is_err() {
             return false;
         }
         self.run_git(&["log", "-n", "1", "--format=%G?", oid, "--"])
-            .map(|s| matches!(s.trim(), "G" | "U" | "X" | "Y" | "R"))
+            .map(|s| s.trim() == "G")
             .unwrap_or(false)
     }
 
@@ -1692,11 +1693,62 @@ impl GitEngine {
                 return Ok(());
             }
         }
-        self.check_ignored_file_conflicts(target)?;
-        // Without the final separator Git may restore a same-named working
-        // file if a branch disappeared after the sidebar was populated.
-        self.run_git(&["checkout", target, "--"])?;
+        let target_resolves = self
+            .run_git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{target}^{{commit}}"),
+            ])
+            .is_ok();
+        if target_resolves {
+            self.check_ignored_file_conflicts(target)?;
+            // Without `--no-guess` and `--`, Git may DWIM-create a remote branch or restore a file.
+            self.run_git(&["checkout", "--no-guess", target, "--"])?;
+            return Ok(());
+        }
+        // Short remote branch DWIM (e.g. `checkout("feature-env")` when only `origin/feature-env`
+        // exists): resolve the exact remote-tracking ref that Git would guess and guard ignored
+        // local files BEFORE letting `git checkout` run.
+        if !target.starts_with("refs/")
+            && let Some(dwim_ref) = self.resolve_dwim_remote_branch(target)
+        {
+            self.check_ignored_file_conflicts(&dwim_ref)?;
+            self.run_git(&["checkout", target, "--"])?;
+            return Ok(());
+        }
+        self.run_git(&["checkout", "--no-guess", target, "--"])?;
         Ok(())
+    }
+
+    fn resolve_dwim_remote_branch(&self, short_name: &str) -> Option<String> {
+        if let Ok(default_remote) = self.run_git(&["config", "--get", "checkout.defaultRemote"]) {
+            let remote = default_remote.trim();
+            if !remote.is_empty() {
+                let candidate = format!("refs/remotes/{remote}/{short_name}");
+                if self
+                    .run_git(&["show-ref", "--verify", "--quiet", &candidate])
+                    .is_ok()
+                {
+                    return Some(candidate);
+                }
+            }
+        }
+        let pattern = format!("refs/remotes/*/{short_name}");
+        let matches: Vec<String> = self
+            .run_git(&["for-each-ref", "--format=%(refname)", "--", &pattern])
+            .ok()?
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.ends_with("/HEAD"))
+            .map(str::to_string)
+            .collect();
+        if matches.len() == 1 {
+            matches.into_iter().next()
+        } else {
+            None
+        }
     }
 
     pub fn create_branch(&self, name: &str, start_point: Option<&str>, checkout: bool) -> Result<()> {
@@ -1862,6 +1914,7 @@ impl GitEngine {
 
     pub fn cherry_pick(&self, oid: &str) -> Result<String> {
         validate_non_flag(oid, "commit OID")?;
+        self.check_commit_delta_ignored_file_conflicts(oid, false)?;
         self.run_git(&["cherry-pick", oid])
     }
 
@@ -1876,6 +1929,8 @@ impl GitEngine {
 
     pub fn revert_commit(&self, oid: &str) -> Result<String> {
         validate_non_flag(oid, "commit OID")?;
+        // Reverting a commit that deleted a file restores that path; guard deleted paths too.
+        self.check_commit_delta_ignored_file_conflicts(oid, true)?;
         self.run_git(&["revert", "--no-edit", oid])
     }
 
@@ -2117,6 +2172,7 @@ impl GitEngine {
         let range = format!("{range_base}..HEAD");
         let raw = self.run_git(&[
             "log",
+            "--no-show-signature",
             "--format=",
             "--name-only",
             "--diff-filter=ACMRT",
@@ -2129,6 +2185,78 @@ impl GitEngine {
                 .map(|p| p.trim_start_matches(['\n', '\r']))
                 .filter(|p| !p.is_empty()),
         )
+    }
+
+    /// Guards `cherry-pick` and `revert` against silently overwriting ignored/untracked local files.
+    fn check_commit_delta_ignored_file_conflicts(&self, rev: &str, include_deleted: bool) -> Result<()> {
+        let Ok(oid_raw) = self.run_git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ]) else {
+            return Ok(());
+        };
+        let oid = oid_raw.trim();
+        let filter = if include_deleted {
+            "--diff-filter=ACMRTD"
+        } else {
+            "--diff-filter=ACMRT"
+        };
+        let raw = self.run_git(&[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--root",
+            filter,
+            "-z",
+            oid,
+            "--",
+        ])?;
+        self.check_untracked_conflicts_for_paths(raw.split('\0').filter(|p| !p.is_empty()))
+    }
+
+    /// Guards `stash apply` and `stash pop` against silently overwriting ignored/untracked local
+    /// files from either the stashed tracked tree (`stash^1..stash`) or stashed untracked tree (`stash^3`).
+    fn check_stash_ignored_file_conflicts(&self, stash_ref: &str) -> Result<()> {
+        let Ok(stash_oid_raw) = self.run_git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{stash_ref}^{{commit}}"),
+        ]) else {
+            return Ok(());
+        };
+        let stash_oid = stash_oid_raw.trim();
+        let base_ref = format!("{stash_oid}^1");
+        let mut combined = String::new();
+        if let Ok(tracked) = self.run_git(&[
+            "diff",
+            "--name-only",
+            "--diff-filter=ACMRT",
+            "-z",
+            &base_ref,
+            stash_oid,
+            "--",
+        ]) {
+            combined.push_str(&tracked);
+        }
+        let untracked_parent = format!("{stash_oid}^3");
+        if self
+            .run_git(&["rev-parse", "--verify", "--quiet", &untracked_parent])
+            .is_ok()
+            && let Ok(untracked) =
+                self.run_git(&["ls-tree", "-r", "--name-only", "-z", &untracked_parent, "--"])
+        {
+            if !combined.is_empty() && !combined.ends_with('\0') {
+                combined.push('\0');
+            }
+            combined.push_str(&untracked);
+        }
+        self.check_untracked_conflicts_for_paths(combined.split('\0').filter(|p| !p.is_empty()))
     }
 
     fn check_untracked_conflicts_for_paths<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Result<()> {
@@ -2497,7 +2625,12 @@ impl GitEngine {
     // --- Stashes ---
 
     pub fn list_stashes(&self) -> Result<Vec<StashEntry>> {
-        let out = self.run_git(&["stash", "list", "--format=%gd%x1f%H%x1f%ct%x1f%gs"])?;
+        let out = self.run_git(&[
+            "stash",
+            "list",
+            "--no-show-signature",
+            "--format=%gd%x1f%H%x1f%ct%x1f%gs",
+        ])?;
         let mut list = Vec::new();
         for (idx, line) in out.lines().enumerate() {
             let parts: Vec<&str> = line.split('\x1f').collect();
@@ -2546,21 +2679,25 @@ impl GitEngine {
 
     pub fn stash_pop(&self, index: usize) -> Result<String> {
         let r = format!("stash@{{{index}}}");
+        self.check_stash_ignored_file_conflicts(&r)?;
         self.run_git(&["stash", "pop", &r])
     }
 
     pub fn stash_pop_checked(&self, index: usize, expected_oid: &str) -> Result<String> {
         let r = self.verify_stash_oid(index, expected_oid)?;
+        self.check_stash_ignored_file_conflicts(&r)?;
         self.run_git(&["stash", "pop", &r])
     }
 
     pub fn stash_apply(&self, index: usize) -> Result<String> {
         let r = format!("stash@{{{index}}}");
+        self.check_stash_ignored_file_conflicts(&r)?;
         self.run_git(&["stash", "apply", &r])
     }
 
     pub fn stash_apply_checked(&self, index: usize, expected_oid: &str) -> Result<String> {
         let r = self.verify_stash_oid(index, expected_oid)?;
+        self.check_stash_ignored_file_conflicts(&r)?;
         self.run_git(&["stash", "apply", &r])
     }
 
@@ -2708,34 +2845,46 @@ impl GitEngine {
         if force {
             self.run_git(&["worktree", "remove", "--force", "--", &p])
         } else {
-            // `git worktree remove` without `--force` treats a worktree with ONLY `.gitignore`d
-            // untracked files as clean and permanently deletes those local files. Guard them!
-            if path.is_dir() {
+            // Resolve relative paths against `self.repo_path` (matching `git worktree remove`
+            // semantics) and fail CLOSED if inspecting ignored files fails.
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                self.repo_path.join(path)
+            };
+            if resolved.is_dir() {
                 let mut cmd = base_command(&self.git_binary);
-                cmd.current_dir(path).env("GIT_TERMINAL_PROMPT", "0").args([
+                cmd.current_dir(&resolved).env("GIT_TERMINAL_PROMPT", "0").args([
                     "ls-files",
                     "--others",
                     "--ignored",
                     "--exclude-standard",
                     "-z",
                 ]);
-                if let Ok(output) = cmd.output()
-                    && output.status.success()
-                {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let ignored: Vec<&str> = stdout.split('\0').filter(|s| !s.is_empty()).collect();
-                    if !ignored.is_empty() {
-                        let shown: Vec<&str> = ignored.iter().copied().take(5).collect();
-                        let suffix = if ignored.len() > 5 {
-                            format!(" (+{} more)", ignored.len() - 5)
-                        } else {
-                            String::new()
-                        };
-                        return Err(HedgehogError::InvalidOperation(format!(
-                            "Worktree contains ignored local file(s) that would be permanently deleted: {}{suffix}. Back them up or use --force to remove anyway.",
-                            shown.join(", ")
-                        )));
-                    }
+                let output = cmd.output().map_err(|e| {
+                    HedgehogError::InvalidOperation(format!(
+                        "Cannot verify ignored local files in worktree before removing: {e}. Use --force to remove anyway."
+                    ))
+                })?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    return Err(HedgehogError::InvalidOperation(format!(
+                        "Cannot verify ignored local files in worktree before removing ({stderr}). Use --force to remove anyway."
+                    )));
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let ignored: Vec<&str> = stdout.split('\0').filter(|s| !s.is_empty()).collect();
+                if !ignored.is_empty() {
+                    let shown: Vec<&str> = ignored.iter().copied().take(5).collect();
+                    let suffix = if ignored.len() > 5 {
+                        format!(" (+{} more)", ignored.len() - 5)
+                    } else {
+                        String::new()
+                    };
+                    return Err(HedgehogError::InvalidOperation(format!(
+                        "Worktree contains ignored local file(s) that would be permanently deleted: {}{suffix}. Back them up or use --force to remove anyway.",
+                        shown.join(", ")
+                    )));
                 }
             }
             self.run_git(&["worktree", "remove", "--", &p])
