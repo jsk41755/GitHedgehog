@@ -700,19 +700,71 @@ impl TerminalSession {
 }
 
 #[cfg(target_os = "windows")]
-fn find_in_path(exe: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(exe).is_file()))
+fn resolve_windows_exe_in_paths<I, P>(exe: &str, dirs: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    for dir in dirs {
+        let dir = dir.as_ref();
+        // Ignore empty or relative PATH entries so a file inside the repo/cwd is never chosen.
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_shell_path() -> PathBuf {
+    if let Some(paths) = std::env::var_os("PATH") {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&paths).collect();
+        if let Some(pwsh) = resolve_windows_exe_in_paths("pwsh.exe", &dirs) {
+            return pwsh;
+        }
+        if let Some(ps) = resolve_windows_exe_in_paths("powershell.exe", &dirs) {
+            return ps;
+        }
+    }
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        let win_ps = PathBuf::from(sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if win_ps.is_file() {
+            return win_ps;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+/// Git repository-override variables that must never bleed into the embedded terminal
+/// from an outer shell, IDE, or Git hook.
+const SCRUBBED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
 
 fn default_shell_command() -> CommandBuilder {
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let shell = if find_in_path("pwsh.exe") {
-            "pwsh.exe"
-        } else {
-            "powershell.exe"
-        };
+        // Resolve the exact absolute executable path up front so `portable-pty` launches
+        // the exact binary checked (avoiding directory/PATHEXT `.bat`/`.cmd` mismatches).
+        let shell = resolve_windows_shell_path();
         let mut c = CommandBuilder::new(shell);
         c.args([
             "-NoLogo",
@@ -735,6 +787,9 @@ fn default_shell_command() -> CommandBuilder {
             .unwrap_or_else(|| "/bin/sh".into());
         CommandBuilder::new(shell)
     };
+    for var in SCRUBBED_GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
     // Prevent interactive pagers (`less`/`more`) from hanging the scrollback view,
     // and standardize UTF-8 output.
     cmd.env("TERM", "xterm-256color");
@@ -804,5 +859,46 @@ mod tests {
     fn creates_windows_kill_on_close_job_object() {
         let job = win_job::create_kill_on_close_job();
         assert!(job.is_some(), "Windows Job Object setup must succeed");
+    }
+
+    #[test]
+    fn default_shell_command_scrubs_git_override_env_vars() {
+        let cmd = default_shell_command();
+        for var in SCRUBBED_GIT_ENV_VARS {
+            assert!(
+                cmd.get_env(var).is_none(),
+                "terminal shell must not inherit {var}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_shell_resolution_skips_dirs_and_relative_entries_and_resolves_full_path() {
+        let base = std::env::temp_dir().join(format!("hedgehog_shell_res_{}", std::process::id()));
+        let dir_trap = base.join("trap");
+        let dir_real = base.join("real");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(dir_trap.join("pwsh.exe")).unwrap(); // directory trap!
+        std::fs::create_dir_all(&dir_real).unwrap();
+        let real_exe = dir_real.join("pwsh.exe");
+        std::fs::write(&real_exe, b"fake").unwrap();
+
+        let resolved = resolve_windows_exe_in_paths(
+            "pwsh.exe",
+            [PathBuf::from(""), PathBuf::from("."), dir_trap, dir_real],
+        );
+        assert_eq!(resolved, Some(real_exe));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let actual = resolve_windows_shell_path();
+        assert!(
+            actual.is_absolute(),
+            "resolved shell must be an absolute path: {actual:?}"
+        );
+        assert!(
+            actual.is_file(),
+            "resolved shell must be an existing file: {actual:?}"
+        );
     }
 }
