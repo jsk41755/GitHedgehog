@@ -189,6 +189,7 @@ pub enum ModalKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushTagEntry {
     pub full_ref: String,
+    pub full_ref_lower: String,
     pub name: String,
     pub name_lower: String,
     pub oid: String,
@@ -197,10 +198,12 @@ pub struct PushTagEntry {
 
 impl PushTagEntry {
     pub fn new(full_ref: String, name: String, oid: String) -> Self {
+        let full_ref_lower = full_ref.to_lowercase();
         let name_lower = name.to_lowercase();
         let short_oid = oid[..oid.len().min(7)].to_string();
         Self {
             full_ref,
+            full_ref_lower,
             name,
             name_lower,
             oid,
@@ -320,15 +323,110 @@ impl Default for SidebarSections {
 // of the textarea so an external edit can never be mistaken for our draft.
 struct EditorDraft {
     original: String,
+    preserve_crlf: bool,
+    crlf_count: usize,
+    edit_version: u64,
+    saved_version: u64,
+    cached_dirty: std::cell::Cell<Option<(u64, bool)>>,
     input: Entity<TextareaState>,
+    _subscription: Subscription,
+}
+
+impl EditorDraft {
+    fn is_dirty(&self, cx: &App) -> bool {
+        if self.edit_version == self.saved_version {
+            return false;
+        }
+        if let Some((ver, dirty)) = self.cached_dirty.get()
+            && ver == self.edit_version
+        {
+            return dirty;
+        }
+        let text = self.input.read(cx).value();
+        let dirty = !edited_matches_original(&self.original, self.preserve_crlf, self.crlf_count, &text);
+        self.cached_dirty.set(Some((self.edit_version, dirty)));
+        dirty
+    }
+}
+
+fn analyze_crlf(s: &str) -> (bool, usize) {
+    let bytes = s.as_bytes();
+    let mut crlf_count = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if i > 0 && bytes[i - 1] == b'\r' {
+                crlf_count += 1;
+            } else {
+                return (false, 0);
+            }
+        }
+    }
+    (crlf_count > 0, crlf_count)
+}
+
+/// Zero-allocation check comparing `edited` against `original` under pure-CRLF normalization.
+fn edited_matches_original(original: &str, preserve_crlf: bool, crlf_count: usize, edited: &str) -> bool {
+    if !preserve_crlf {
+        return edited == original;
+    }
+    let orig_bytes = original.as_bytes();
+    let edit_bytes = edited.as_bytes();
+    if edit_bytes.len() > orig_bytes.len() || edit_bytes.len().saturating_add(crlf_count) < orig_bytes.len() {
+        return false;
+    }
+    let mut oi = 0usize;
+    let mut ei = 0usize;
+    while ei < edit_bytes.len() {
+        let eb = edit_bytes[ei];
+        if eb == b'\n' {
+            if oi + 1 >= orig_bytes.len() || orig_bytes[oi] != b'\r' || orig_bytes[oi + 1] != b'\n' {
+                return false;
+            }
+            oi += 2;
+            ei += 1;
+        } else if eb == b'\r' && ei + 1 < edit_bytes.len() && edit_bytes[ei + 1] == b'\n' {
+            if oi + 1 >= orig_bytes.len() || orig_bytes[oi] != b'\r' || orig_bytes[oi + 1] != b'\n' {
+                return false;
+            }
+            oi += 2;
+            ei += 2;
+        } else {
+            if oi >= orig_bytes.len() || orig_bytes[oi] != eb {
+                return false;
+            }
+            oi += 1;
+            ei += 1;
+        }
+    }
+    oi == orig_bytes.len()
+}
+
+fn normalize_to_crlf(edited: &str) -> String {
+    let bytes = edited.as_bytes();
+    let extra = bytes
+        .iter()
+        .enumerate()
+        .filter(|&(i, &b)| b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+        .count();
+    let mut out = String::with_capacity(edited.len() + extra);
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
+            out.push_str(&edited[start..i]);
+            out.push_str("\r\n");
+            start = i + 1;
+        }
+    }
+    out.push_str(&edited[start..]);
+    out
 }
 
 fn editor_content(original: &str, disk: &str, edited: &str) -> Option<String> {
     if disk != original || disk.contains('\0') || edited.contains('\0') {
         return None;
     }
-    if original.contains("\r\n") && !original.replace("\r\n", "").contains('\n') {
-        return Some(edited.replace("\r\n", "\n").replace('\n', "\r\n"));
+    if analyze_crlf(original).0 {
+        return Some(normalize_to_crlf(edited));
     }
     Some(edited.to_owned())
 }
@@ -347,7 +445,7 @@ pub struct OpenRepoTab {
     pub history_query: String,
     pub history_anchor_rev: Option<String>,
     pub loading_history: bool,
-    history_search_pending: bool,
+    pending_search_request: Option<uuid::Uuid>,
     history_request: uuid::Uuid,
     refresh_request: uuid::Uuid,
     status_request: uuid::Uuid,
@@ -671,7 +769,7 @@ impl OpenRepoTab {
             history_query: String::new(),
             history_anchor_rev: None,
             loading_history: false,
-            history_search_pending: false,
+            pending_search_request: None,
             history_request: uuid::Uuid::nil(),
             refresh_request: uuid::Uuid::nil(),
             status_request: uuid::Uuid::nil(),
@@ -838,15 +936,12 @@ impl OpenRepoTab {
         commit.is_signed || self.verified_signed_oids.contains(&commit.oid)
     }
 
+    fn is_search_debounce_active(&self) -> bool {
+        self.pending_search_request == Some(self.history_request)
+    }
+
     pub fn unsaved_editor_count(&self, cx: &App) -> usize {
-        let dirty_drafts = self
-            .drafts
-            .values()
-            .filter(|draft| {
-                let text = draft.input.read(cx).value();
-                editor_content(&draft.original, &draft.original, &text).as_ref() != Some(&draft.original)
-            })
-            .count();
+        let dirty_drafts = self.drafts.values().filter(|draft| draft.is_dirty(cx)).count();
         let mut dirty_conflicts: std::collections::HashSet<&str> = self
             .conflict_drafts
             .iter()
@@ -1139,10 +1234,7 @@ impl OpenRepoTab {
     }
 
     fn retain_unsaved_drafts(&mut self, cx: &App) {
-        self.drafts.retain(|_, draft| {
-            let text = draft.input.read(cx).value();
-            editor_content(&draft.original, &draft.original, &text).as_ref() != Some(&draft.original)
-        });
+        self.drafts.retain(|_, draft| draft.is_dirty(cx));
     }
 
     pub fn selected_commit(&self) -> Option<&Arc<CommitNode>> {
@@ -1701,8 +1793,14 @@ impl GitHedgehogApp {
             let req = if idx.is_none() {
                 let r = uuid::Uuid::new_v4();
                 repo.history_request = r;
+                repo.pending_search_request = None;
                 r
             } else {
+                if repo.is_search_debounce_active() {
+                    repo.history_request = uuid::Uuid::new_v4();
+                    repo.pending_search_request = None;
+                    repo.loading_history = false;
+                }
                 uuid::Uuid::nil()
             };
             (
@@ -1816,6 +1914,7 @@ impl GitHedgehogApp {
                         repo.scroll_handle
                             .scroll_to_item_strict(idx, ScrollStrategy::Center);
                     } else {
+                        repo.loading_history = false;
                         let msg = match app.language {
                             crate::i18n::AppLanguage::En => {
                                 format!("Commit for '{label_owned}' not found in recent history")
@@ -2939,13 +3038,13 @@ impl GitHedgehogApp {
             Ok(Ok(None)) => {}
             Ok(Err(_)) | Err(_) => {
                 let _ = this.update_in(cx, |app, window, cx| {
-                    let default_dir = default_folder_hint();
-                    app.open_input_modal(ModalKind::InitRepoPath, &default_dir, "", window, cx);
+                    // Never pre-fill the user's home directory so pressing Enter can never run `git init ~`.
+                    app.open_input_modal(ModalKind::InitRepoPath, "", "", window, cx);
                     app.notify_toast(
                         ToastKind::Info,
                         app.language.t(
-                            "System folder picker is unavailable. Enter the folder path manually.",
-                            "시스템 폴더 선택기를 사용할 수 없습니다. 초기화할 폴더 경로를 직접 입력해 주세요.",
+                            "System folder picker is unavailable. Enter a project subfolder path manually.",
+                            "시스템 폴더 선택기를 사용할 수 없습니다. 초기화할 프로젝트 하위 폴더 경로를 직접 입력해 주세요.",
                         ),
                         cx,
                     );
@@ -2967,6 +3066,17 @@ impl GitHedgehogApp {
             );
             return;
         };
+        if is_unsafe_init_directory(&path) {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Cannot initialize your home directory or filesystem root as a Git repository. Choose a project subfolder.",
+                    "홈 디렉터리나 루트 디렉터리는 Git 저장소로 초기화할 수 없습니다. 하위 프로젝트 폴더를 지정해 주세요.",
+                ),
+                cx,
+            );
+            return;
+        }
         if !path.is_dir() && !path.parent().is_some_and(|p| p.is_dir()) {
             self.notify_toast(
                 ToastKind::Error,
@@ -3381,8 +3491,9 @@ impl GitHedgehogApp {
         let request = uuid::Uuid::new_v4();
         repo.refresh_request = request;
         repo.status_request = request;
-        if !repo.history_search_pending {
+        if !repo.is_search_debounce_active() {
             repo.history_request = request;
+            repo.pending_search_request = None;
             repo.loading_history = false;
         }
         let watched_seq = repo.watcher.as_ref().map(|w| w.current_seq());
@@ -3468,8 +3579,9 @@ impl GitHedgehogApp {
         let request = uuid::Uuid::new_v4();
         repo.refresh_request = request;
         repo.status_request = request;
-        if !repo.history_search_pending {
+        if !repo.is_search_debounce_active() {
             repo.history_request = request;
+            repo.pending_search_request = None;
             repo.loading_history = false;
         }
         let watched_seq = repo.watcher.as_ref().map(|w| w.current_seq());
@@ -3659,7 +3771,7 @@ impl GitHedgehogApp {
         let request = uuid::Uuid::new_v4();
         repo.history_request = request;
         repo.history_query.clone_from(&query);
-        repo.history_search_pending = debounce;
+        repo.pending_search_request = debounce.then_some(request);
         if !append {
             repo.history_anchor_rev = None;
         }
@@ -3685,7 +3797,9 @@ impl GitHedgehogApp {
                 if !this
                     .update(cx, |app, _| {
                         if let Some(r) = app.open_repos.iter_mut().find(|r| r.history_request == request) {
-                            r.history_search_pending = false;
+                            if r.pending_search_request == Some(request) {
+                                r.pending_search_request = None;
+                            }
                             true
                         } else {
                             false
@@ -3849,6 +3963,43 @@ impl GitHedgehogApp {
         .detach();
     }
 
+    fn make_editor_draft(
+        &self,
+        root: &std::path::Path,
+        path: &str,
+        original: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> EditorDraft {
+        let (preserve_crlf, crlf_count) = analyze_crlf(&original);
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(22)
+                .default_value(original.clone())
+        });
+        let sub_root = root.to_path_buf();
+        let sub_path = path.to_string();
+        let subscription = cx.subscribe(&input, move |app, _state, ev: &InputEvent, _cx| {
+            if matches!(ev, InputEvent::Change)
+                && let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == sub_root)
+                && let Some(draft) = repo.drafts.get_mut(&sub_path)
+            {
+                draft.edit_version = draft.edit_version.wrapping_add(1);
+                draft.cached_dirty.set(None);
+            }
+        });
+        EditorDraft {
+            original,
+            preserve_crlf,
+            crlf_count,
+            edit_version: 0,
+            saved_version: 0,
+            cached_dirty: std::cell::Cell::new(Some((0, false))),
+            input,
+            _subscription: subscription,
+        }
+    }
+
     pub fn set_diff_mode(&mut self, target: DiffViewMode, window: &mut Window, cx: &mut Context<Self>) {
         let l = self.language;
         let Some(repo) = self.active_repo_mut() else {
@@ -3882,25 +4033,25 @@ impl GitHedgehogApp {
                     .await;
                 let _ = this.update_in(cx, |app, window, cx| match res {
                     Ok(Ok(original)) => {
-                        let still_current = app.open_repos.iter().any(|r| {
-                            r.engine.repo_path == root
+                        let needs_draft = app.open_repos.iter().find_map(|r| {
+                            (r.engine.repo_path == root
                                 && r.editor_load_request == req
-                                && r.active_file_diff.as_ref().is_some_and(|d| d.path == path)
+                                && r.active_file_diff.as_ref().is_some_and(|d| d.path == path))
+                            .then(|| !r.drafts.contains_key(&path))
                         });
-                        if !still_current {
+                        let Some(should_create) = needs_draft else {
                             return;
-                        }
-                        let input = cx.new(|cx| {
-                            TextareaState::new(window, cx)
-                                .rows(22)
-                                .default_value(original.clone())
-                        });
+                        };
+                        let new_draft =
+                            should_create.then(|| app.make_editor_draft(&root, &path, original, window, cx));
                         if let Some(repo) = app
                             .open_repos
                             .iter_mut()
                             .find(|r| r.engine.repo_path == root && r.editor_load_request == req)
                         {
-                            repo.drafts.entry(path).or_insert(EditorDraft { original, input });
+                            if let Some(draft) = new_draft {
+                                repo.drafts.entry(path).or_insert(draft);
+                            }
                             repo.diff_mode = DiffViewMode::Editor;
                         }
                         cx.notify();
@@ -3920,7 +4071,7 @@ impl GitHedgehogApp {
     }
 
     pub fn save_editor_file(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repo() else {
+        let Some(repo) = self.active_repo_mut() else {
             return;
         };
         let Some(diff) = repo.active_file_diff.as_ref().filter(|d| !d.is_binary) else {
@@ -3931,7 +4082,10 @@ impl GitHedgehogApp {
             return;
         };
         let original = draft.original.clone();
+        let save_version = draft.edit_version;
         let edited = draft.input.read(cx).value().to_string();
+        // Cancel any in-flight disk reload so it cannot overwrite the file being saved.
+        repo.editor_load_request = uuid::Uuid::new_v4();
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
         let untracked = repo.active_diff_untracked;
@@ -3964,7 +4118,12 @@ impl GitHedgehogApp {
                     Ok(Ok((content, updated_diff))) => {
                         if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
                             if let Some(draft) = repo.drafts.get_mut(&path) {
+                                let (preserve_crlf, crlf_count) = analyze_crlf(&content);
                                 draft.original = content;
+                                draft.preserve_crlf = preserve_crlf;
+                                draft.crlf_count = crlf_count;
+                                draft.saved_version = save_version;
+                                draft.cached_dirty.set(None);
                             }
                             repo.file_request = uuid::Uuid::new_v4();
                             repo.loading_file = false;
@@ -4015,6 +4174,7 @@ impl GitHedgehogApp {
         let root = repo.engine.repo_path.clone();
         let engine = repo.engine.clone();
         let path = diff.path.clone();
+        let before_version = repo.drafts.get(&path).map(|d| d.edit_version);
         let path_read = path.clone();
         let rt = Arc::clone(&self.runtime);
         cx.spawn_in(window, async move |this, cx| {
@@ -4025,30 +4185,35 @@ impl GitHedgehogApp {
                 let l = app.language;
                 match res {
                     Ok(Ok(disk)) => {
-                        let still_current = app
-                            .open_repos
-                            .iter()
-                            .any(|r| r.engine.repo_path == root && r.editor_load_request == req);
-                        if !still_current {
+                        let check = app.open_repos.iter().find_map(|r| {
+                            (r.engine.repo_path == root
+                                && r.editor_load_request == req
+                                && r.active_file_diff.as_ref().is_some_and(|d| d.path == path))
+                            .then(|| r.drafts.get(&path).map(|d| d.edit_version))
+                        });
+                        let Some(current_version) = check else {
+                            return;
+                        };
+                        // If the user typed new edits while the background disk read was in-flight,
+                        // keep their edits intact instead of silently overwriting the buffer.
+                        if current_version != before_version {
+                            app.notify_toast(
+                                ToastKind::Info,
+                                l.t(
+                                    "Reload skipped because you edited the file while loading.",
+                                    "다시 불러오는 중 편집이 발생하여 현재 편집 내용을 유지했습니다.",
+                                ),
+                                cx,
+                            );
                             return;
                         }
-                        let input = cx.new(|cx| {
-                            TextareaState::new(window, cx)
-                                .rows(22)
-                                .default_value(disk.clone())
-                        });
+                        let new_draft = app.make_editor_draft(&root, &path, disk, window, cx);
                         if let Some(repo) = app
                             .open_repos
                             .iter_mut()
                             .find(|r| r.engine.repo_path == root && r.editor_load_request == req)
                         {
-                            repo.drafts.insert(
-                                path.clone(),
-                                EditorDraft {
-                                    original: disk,
-                                    input,
-                                },
-                            );
+                            repo.drafts.insert(path.clone(), new_draft);
                             repo.invalidate_blame();
                         }
                         app.notify_toast(
@@ -7715,45 +7880,48 @@ impl GitHedgehogApp {
             cx,
         );
 
+        let total = paths.len();
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
-            let count = rt
+            let outcome = rt
                 .spawn_blocking(move || {
                     let mut ok = 0usize;
+                    let mut failed = 0usize;
+                    let mut first_err: Option<String> = None;
                     for p in paths {
-                        if let Ok(eng) = GitEngine::open(&p)
-                            && eng.fetch_all().is_ok()
-                        {
-                            ok += 1;
+                        match GitEngine::open(&p).and_then(|eng| eng.fetch_all()) {
+                            Ok(_) => ok += 1,
+                            Err(e) => {
+                                failed += 1;
+                                if first_err.is_none() {
+                                    first_err = Some(format!("{p}: {e}"));
+                                }
+                            }
                         }
                     }
-                    ok
+                    (ok, failed, first_err)
                 })
                 .await
-                .unwrap_or(0);
+                .unwrap_or_else(|e| (0, total, Some(e.to_string())));
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                let mut refreshed_any = false;
-                for p in &paths_for_refresh {
-                    let root = PathBuf::from(p);
-                    if app.open_repos.iter().any(|r| r.engine.repo_path == root) {
-                        app.refresh_repo_by_path(&root, cx);
-                        refreshed_any = true;
+                let (ok, failed, first_err) = outcome;
+                if ok > 0 {
+                    let mut refreshed_any = false;
+                    for p in &paths_for_refresh {
+                        let root = PathBuf::from(p);
+                        if app.open_repos.iter().any(|r| r.engine.repo_path == root) {
+                            app.refresh_repo_by_path(&root, cx);
+                            refreshed_any = true;
+                        }
+                    }
+                    if !refreshed_any {
+                        app.refresh_active_repo(cx);
                     }
                 }
-                if !refreshed_any {
-                    app.refresh_active_repo(cx);
-                }
-                app.notify_toast(
-                    ToastKind::Success,
-                    match app.language {
-                        crate::i18n::AppLanguage::En => format!("Batch fetched {count} repositories"),
-                        crate::i18n::AppLanguage::Ko => {
-                            format!("저장소 {count}개 일괄 Fetch 완료")
-                        }
-                    },
-                    cx,
-                );
+                let (kind, message) =
+                    format_batch_fetch_outcome(ok, failed, total, first_err.as_deref(), app.language);
+                app.notify_toast(kind, message, cx);
             });
         })
         .detach();
@@ -8246,6 +8414,82 @@ fn default_folder_hint() -> String {
         .unwrap_or_default()
 }
 
+fn is_unsafe_init_directory(path: &std::path::Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let Some(home) = user_home_dir() else {
+        return false;
+    };
+    let norm = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let p_norm = norm(path);
+    let h_norm = norm(&home);
+    #[cfg(target_os = "windows")]
+    {
+        p_norm
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(h_norm.to_string_lossy().trim_end_matches(['\\', '/']))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        p_norm == h_norm
+    }
+}
+
+fn format_batch_fetch_outcome(
+    ok: usize,
+    failed: usize,
+    total: usize,
+    first_err: Option<&str>,
+    lang: crate::i18n::AppLanguage,
+) -> (ToastKind, String) {
+    if total == 0 {
+        return (
+            ToastKind::Info,
+            lang.t(
+                "Workspace has no repositories to fetch.",
+                "워크스페이스에 Fetch할 저장소가 없습니다.",
+            )
+            .to_string(),
+        );
+    }
+    if ok == 0 {
+        let detail = first_err.map(|e| format!(" ({e})")).unwrap_or_default();
+        return (
+            ToastKind::Error,
+            match lang {
+                crate::i18n::AppLanguage::En => {
+                    format!("Batch fetch failed for all {failed} repositories{detail}")
+                }
+                crate::i18n::AppLanguage::Ko => {
+                    format!("저장소 {failed}개 일괄 Fetch 모두 실패{detail}")
+                }
+            },
+        );
+    }
+    if failed > 0 {
+        return (
+            ToastKind::Error,
+            match lang {
+                crate::i18n::AppLanguage::En => {
+                    format!("Batch fetched {ok}/{total} repositories ({failed} failed)")
+                }
+                crate::i18n::AppLanguage::Ko => {
+                    format!("저장소 {ok}/{total}개 Fetch 완료 ({failed}개 실패)")
+                }
+            },
+        );
+    }
+    (
+        ToastKind::Success,
+        match lang {
+            crate::i18n::AppLanguage::En => format!("Batch fetched {ok} repositories"),
+            crate::i18n::AppLanguage::Ko => format!("저장소 {ok}개 일괄 Fetch 완료"),
+        },
+    )
+}
+
 fn sanitize_worktree_dir_name(branch: &str) -> Option<String> {
     let safe: String = branch
         .trim()
@@ -8339,13 +8583,15 @@ fn filter_push_tag_indices(tags: &[PushTagEntry], query_lower: &str) -> Option<A
     if query_lower.is_empty() {
         return None;
     }
-    let query_is_ascii = query_lower.is_ascii();
+    let match_full_ref = query_lower.starts_with("refs/tags/");
+    let match_oid = query_lower.len() >= 4 && query_lower.bytes().all(|b| b.is_ascii_hexdigit());
     let indices: Arc<[usize]> = tags
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
             entry.name_lower.contains(query_lower)
-                || (query_is_ascii
+                || (match_full_ref && entry.full_ref_lower.contains(query_lower))
+                || (match_oid
                     && entry.oid.len() >= query_lower.len()
                     && entry.oid[..query_lower.len()].eq_ignore_ascii_case(query_lower))
         })
@@ -8384,13 +8630,20 @@ fn resolve_push_tag_enter_selection(
             if query_lower.is_empty() {
                 return None;
             }
-            // Prefer an exact case-sensitive `full_ref` or `name` match before falling back
-            // to case-insensitive matching so `v1.0` and `V1.0` can be disambiguated cleanly.
+            // Prefer exact case-sensitive `full_ref`, then case-insensitive `full_ref`,
+            // then exact case-sensitive `name`, then case-insensitive `name`.
             let mut exact_ref = indices
                 .iter()
                 .copied()
                 .filter(|&i| tags.get(i).is_some_and(|t| t.full_ref == raw_query));
             if let (Some(idx), None) = (exact_ref.next(), exact_ref.next()) {
+                return Some(idx);
+            }
+            let mut exact_ref_lower = indices
+                .iter()
+                .copied()
+                .filter(|&i| tags.get(i).is_some_and(|t| t.full_ref_lower == query_lower));
+            if let (Some(idx), None) = (exact_ref_lower.next(), exact_ref_lower.next()) {
                 return Some(idx);
             }
             let mut exact_case = indices
@@ -8528,6 +8781,27 @@ mod tests {
             resolve_push_tag_enter_selection(&tricky, Some(&f_v1), "v1", "v1"),
             Some(1)
         );
+        // Searching full ref `refs/tags/v1` MUST include `refs/tags/v1` and select index 1,
+        // NOT hijack onto index 0 (`refs/tags/refs/tags/v1`).
+        let f_full = filter_push_tag_indices(&tricky, "refs/tags/v1").unwrap();
+        assert!(f_full.contains(&1));
+        assert_eq!(
+            resolve_push_tag_enter_selection(&tricky, Some(&f_full), "refs/tags/v1", "refs/tags/v1"),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_push_tag_enter_selection(&tricky, Some(&f_full), "refs/tags/V1", "refs/tags/v1"),
+            Some(2)
+        );
+        // Short 1-3 char hex queries must NOT falsely match unrelated tags by commit OID prefix.
+        let oid_tricky = vec![
+            PushTagEntry::new("refs/tags/release".into(), "release".into(), "abcdef12".into()),
+            PushTagEntry::new("refs/tags/stable".into(), "stable".into(), "99999999".into()),
+        ];
+        let f_short_hex = filter_push_tag_indices(&oid_tricky, "abc").unwrap();
+        assert!(f_short_hex.is_empty());
+        let f_oid4 = filter_push_tag_indices(&oid_tricky, "abcd").unwrap();
+        assert_eq!(&*f_oid4, &[0]);
     }
 
     #[test]
@@ -8632,5 +8906,54 @@ mod tests {
             sanitize_worktree_dir_name("feat/login"),
             Some("feat-login".into())
         );
+    }
+
+    #[test]
+    fn unsafe_init_directory_blocks_home_and_root_and_batch_fetch_reports_failures() {
+        use super::{
+            ToastKind, analyze_crlf, edited_matches_original, format_batch_fetch_outcome,
+            is_unsafe_init_directory, user_home_dir,
+        };
+        use crate::i18n::AppLanguage;
+
+        if let Some(home) = user_home_dir() {
+            assert!(is_unsafe_init_directory(&home));
+            assert!(!is_unsafe_init_directory(&home.join("projects").join("demo")));
+        }
+        #[cfg(target_os = "windows")]
+        assert!(is_unsafe_init_directory(std::path::Path::new("C:\\")));
+        #[cfg(not(target_os = "windows"))]
+        assert!(is_unsafe_init_directory(std::path::Path::new("/")));
+
+        let (k_empty, _) = format_batch_fetch_outcome(0, 0, 0, None, AppLanguage::En);
+        assert_eq!(k_empty, ToastKind::Info);
+        let (k_all_fail, msg_fail) = format_batch_fetch_outcome(0, 3, 3, Some("net error"), AppLanguage::En);
+        assert_eq!(k_all_fail, ToastKind::Error);
+        assert!(msg_fail.contains("3"));
+        let (k_partial, msg_part) = format_batch_fetch_outcome(1, 2, 3, Some("err"), AppLanguage::En);
+        assert_eq!(k_partial, ToastKind::Error);
+        assert!(msg_part.contains("1/3"));
+        let (k_ok, _) = format_batch_fetch_outcome(2, 0, 2, None, AppLanguage::En);
+        assert_eq!(k_ok, ToastKind::Success);
+
+        // Zero-allocation CRLF matching check.
+        let crlf = "line1\r\nline2\r\nline3\r\n";
+        let (is_crlf, cnt) = analyze_crlf(crlf);
+        assert!(is_crlf);
+        assert_eq!(cnt, 3);
+        assert!(edited_matches_original(
+            crlf,
+            is_crlf,
+            cnt,
+            "line1\nline2\nline3\n"
+        ));
+        assert!(edited_matches_original(crlf, is_crlf, cnt, crlf));
+        assert!(!edited_matches_original(
+            crlf,
+            is_crlf,
+            cnt,
+            "line1\nlineX\nline3\n"
+        ));
+        assert!(!edited_matches_original(crlf, is_crlf, cnt, "line1\nline2\n"));
     }
 }

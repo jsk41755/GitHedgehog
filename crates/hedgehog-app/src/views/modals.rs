@@ -808,8 +808,10 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
         ModalKind::InitRepoPath => render_simple_input_modal(
             app.language
                 .t("Initialize Repository by Path", "경로로 새 저장소 초기화"),
-            app.language
-                .t("Folder path to initialize", "Git 저장소로 초기화할 폴더 경로"),
+            app.language.t(
+                "Project subfolder path (e.g. ~/projects/my-repo)",
+                "초기화할 프로젝트 하위 폴더 경로 (예: ~/projects/my-repo)",
+            ),
             app.language.t("Initialize", "초기화"),
             app,
             cx,
