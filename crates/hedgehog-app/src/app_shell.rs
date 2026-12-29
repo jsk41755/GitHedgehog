@@ -2,9 +2,7 @@ use crate::assets::HEDGEHOG_LOGO_PNG;
 use crate::state::{GitHedgehogApp, MainTab, ModalKind, ToastKind, WorkspaceView};
 use crate::views::{
     commit_graph::render_history_view,
-    devex_views::{
-        render_cloud_patches_view, render_launchpad_view, render_settings_view, render_workspaces_view,
-    },
+    devex_views::{render_cloud_patches_view, render_settings_view, render_workspaces_view},
     left_sidebar::render_left_sidebar,
     merge_editor::render_merge_editor,
     modals::render_modal_overlay,
@@ -37,7 +35,7 @@ impl Render for GitHedgehogApp {
                 style.border_2().border_color(accent_blue).bg(drop_tint)
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if this.show_startup_splash || this.is_signing_in || this.modal == ModalKind::LoginGate {
+                if this.show_startup_splash {
                     return;
                 }
                 this.handle_dropped_paths(paths.paths(), window, cx);
@@ -68,7 +66,6 @@ impl Render for GitHedgehogApp {
                                     self.render_repository_workspace(cx).into_any_element()
                                 }
                                 MainTab::Workspaces => render_workspaces_view(self, cx).into_any_element(),
-                                MainTab::Launchpad => render_launchpad_view(self, cx).into_any_element(),
                                 MainTab::CloudPatches => {
                                     render_cloud_patches_view(self, cx).into_any_element()
                                 }
@@ -83,8 +80,6 @@ impl Render for GitHedgehogApp {
                     .children(self.render_loading_overlay())
                     // 8. Modal Layer
                     .children(render_modal_overlay(self, cx))
-                    // 9. Blocking GitHub OAuth Sign-In Overlay (prevents interactions during callback/exchange)
-                    .children(self.render_auth_loading_overlay(cx))
             })
     }
 }
@@ -123,11 +118,6 @@ impl GitHedgehogApp {
     fn render_top_tab_and_nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let l = self.language;
-        let user_label = match &self.auth_session {
-            Some(s) if !s.is_offline_local => format!("@{}", s.github_username),
-            Some(_) => l.t("Local Mode", "로컬 모드").into(),
-            None => l.t("Sign in with GitHub", "GitHub 로그인").into(),
-        };
 
         h_flex()
             .h(px(36.))
@@ -302,14 +292,6 @@ impl GitHedgehogApp {
                         cx,
                     ))
                     .child(nav_menu_item(
-                        "nav-lp",
-                        l.t("PR & Issues", "PR & 이슈"),
-                        self.active_main_tab == MainTab::Launchpad,
-                        MainTab::Launchpad,
-                        p,
-                        cx,
-                    ))
-                    .child(nav_menu_item(
                         "nav-cp",
                         l.t("Saved Patches", "저장된 패치"),
                         self.active_main_tab == MainTab::CloudPatches,
@@ -372,23 +354,6 @@ impl GitHedgehogApp {
                                         l.t("Dark", "다크")
                                     }),
                             ),
-                    )
-                    .child(
-                        Button::new("tb-auth")
-                            .secondary()
-                            .xsmall()
-                            .label(user_label)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.backend_config.is_backend_configured()
-                                    && (this.auth_session.is_none()
-                                        || this.auth_session.as_ref().is_some_and(|s| s.is_offline_local))
-                                {
-                                    this.modal = ModalKind::LoginGate;
-                                } else {
-                                    this.active_main_tab = MainTab::Settings;
-                                }
-                                cx.notify();
-                            })),
                     ),
             )
     }
@@ -768,82 +733,6 @@ impl GitHedgehogApp {
         )
     }
 
-    fn render_auth_loading_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.is_signing_in {
-            return None;
-        }
-        let p = self.palette;
-        let l = self.language;
-
-        Some(
-            div()
-                .id("auth-loading-overlay")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x0A1222A6))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(
-                    v_flex()
-                        .w(px(380.))
-                        .px_6()
-                        .py_5()
-                        .gap_3()
-                        .items_center()
-                        .rounded_xl()
-                        .bg(p.bg_panel)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow_lg()
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .items_center()
-                                .child(img(HEDGEHOG_LOGO_PNG).size(px(40.)).rounded(px(10.)))
-                                .child(self.auth_spinner.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.text_primary)
-                                .text_center()
-                                .child(l.t(
-                                    "Completing GitHub Sign-In...",
-                                    "GitHub 계정 연결 중...",
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .text_center()
-                                .child(l.t(
-                                    "Finish authentication in your browser. GitHedgehog will sync your account and unlock automatically.",
-                                    "브라우저에서 로그인을 완료하면 계정과 저장소 정보를 동기화한 뒤 자동으로 활성화됩니다.",
-                                )),
-                        )
-                        .child(
-                            div().pt_1().child(
-                                Button::new("auth-overlay-cancel")
-                                    .secondary()
-                                    .xsmall()
-                                    .label(l.t("Cancel Sign-In", "로그인 취소"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_github_sign_in(cx);
-                                    })),
-                            ),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
-
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let l = self.language;
@@ -901,37 +790,28 @@ impl GitHedgehogApp {
                                     .child("GitHedgehog"),
                             ),
                     )
-                    .when(
-                        self.is_busy && !self.is_signing_in && self.current_overlay_loading().is_none(),
-                        |row| {
-                            row.child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(self.status_spinner.clone())
-                                    .child(div().text_color(p.accent_blue).child(
-                                        if self.busy_label.is_empty() {
-                                            l.t("Working...", "작업 중...").to_string()
-                                        } else {
-                                            self.busy_label.clone()
-                                        },
-                                    )),
-                            )
-                        },
-                    )
+                    .when(self.is_busy && self.current_overlay_loading().is_none(), |row| {
+                        row.child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(self.status_spinner.clone())
+                                .child(div().text_color(p.accent_blue).child(
+                                    if self.busy_label.is_empty() {
+                                        l.t("Working...", "작업 중...").to_string()
+                                    } else {
+                                        self.busy_label.clone()
+                                    },
+                                )),
+                        )
+                    })
                     .children(toast_el),
             )
             .child(
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().child(match &self.auth_session {
-                        Some(s) if !s.is_offline_local => {
-                            format!("GitHub: @{} (Private ✓)", s.github_username)
-                        }
-                        Some(_) => l.t("Local Mode", "로컬 모드").into(),
-                        None => l.t("Signed Out", "로그아웃됨").into(),
-                    }))
+                    .child(div().child(l.t("Local Mode", "로컬 모드")))
                     .child(div().child(format!("Rust + GPUI ({})", std::env::consts::OS))),
             )
     }

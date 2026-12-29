@@ -1,4 +1,3 @@
-use crate::assets::HEDGEHOG_LOGO_PNG;
 use crate::state::{DestructiveAction, GitHedgehogApp, ModalKind};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
@@ -631,7 +630,6 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             },
         )
         .into_any_element(),
-        ModalKind::LoginGate => render_login_gate(app, cx).into_any_element(),
         ModalKind::CloneRepo => render_clone_modal(app, cx).into_any_element(),
         ModalKind::MergeBranchPicker => render_merge_picker_modal(app, cx).into_any_element(),
         ModalKind::CreateBranch { from_ref } => render_simple_input_modal(
@@ -772,18 +770,6 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             },
         )
         .into_any_element(),
-        ModalKind::CreatePullRequest => render_two_input_modal(
-            app.language
-                .t("Create GitHub Pull Request", "GitHub Pull Request 생성"),
-            app.language.t("Pull Request Title", "Pull Request 제목"),
-            app.language
-                .t("Base branch (default: main)", "대상 브랜치 (기본값: main)"),
-            app.language.t("Create Pull Request", "Pull Request 생성"),
-            app,
-            cx,
-            |this, title, base, cx| this.create_github_pr(title, base, cx),
-        )
-        .into_any_element(),
         ModalKind::GitFlowMenu => render_gitflow_modal(app, cx).into_any_element(),
         ModalKind::AddWorktree => render_simple_input_modal(
             app.language.t("Add New Git Worktree", "새 Git 작업 트리 추가"),
@@ -846,12 +832,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
         )
         .into_any_element(),
         ModalKind::CreateCloudPatch => render_two_input_modal(
-            if app.auth_session.as_ref().is_some_and(|s| s.is_offline_local) {
-                app.language.t("Save Patch on This Device", "이 기기에 패치 저장")
-            } else {
-                app.language
-                    .t("Save Private Patch to Account", "계정에 비공개 패치 저장")
-            },
+            app.language.t("Save Patch on This Device", "이 기기에 패치 저장"),
             app.language.t(
                 "Title for all tracked changes",
                 "추적 중인 파일의 전체 변경 사항 제목",
@@ -973,10 +954,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                if this.modal != ModalKind::LoginGate && !this.is_signing_in {
-                    this.modal = ModalKind::None;
-                    cx.notify();
-                }
+                this.close_active_modal(cx);
             }))
             .child(
                 div()
@@ -987,174 +965,6 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             )
             .into_any_element(),
     )
-}
-
-fn render_login_gate(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
-    let p = app.palette;
-    let l = app.language;
-    let is_signing_in = app.is_signing_in;
-    let error_msg = app.toast.as_ref().and_then(|t| {
-        if t.kind == crate::state::ToastKind::Error {
-            Some(t.text.clone())
-        } else {
-            None
-        }
-    });
-
-    v_flex()
-        .w(px(440.))
-        .p_6()
-        .gap_4()
-        .rounded_xl()
-        .bg(p.bg_panel)
-        .border_1()
-        .border_color(p.border)
-        .items_center()
-        .child(
-            h_flex()
-                .w_full()
-                .justify_end()
-                .gap_1()
-                .child(
-                    div()
-                        .id("login-lang-en")
-                        .px_2()
-                        .py(px(3.))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(if l == crate::i18n::AppLanguage::En {
-                            p.accent_blue
-                        } else {
-                            p.bg_surface
-                        })
-                        .border_1()
-                        .border_color(if l == crate::i18n::AppLanguage::En {
-                            p.accent_blue
-                        } else {
-                            p.border
-                        })
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if l == crate::i18n::AppLanguage::En {
-                            rgb(0xFFFFFF).into()
-                        } else {
-                            p.text_secondary
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_language(crate::i18n::AppLanguage::En, window, cx);
-                        }))
-                        .child("English"),
-                )
-                .child(
-                    div()
-                        .id("login-lang-ko")
-                        .px_2()
-                        .py(px(3.))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(if l == crate::i18n::AppLanguage::Ko {
-                            p.accent_blue
-                        } else {
-                            p.bg_surface
-                        })
-                        .border_1()
-                        .border_color(if l == crate::i18n::AppLanguage::Ko {
-                            p.accent_blue
-                        } else {
-                            p.border
-                        })
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if l == crate::i18n::AppLanguage::Ko {
-                            rgb(0xFFFFFF).into()
-                        } else {
-                            p.text_secondary
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_language(crate::i18n::AppLanguage::Ko, window, cx);
-                        }))
-                        .child("한국어"),
-                ),
-        )
-        .child(img(HEDGEHOG_LOGO_PNG).size(px(76.)).rounded(px(16.)))
-        .child(
-            div()
-                .text_xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(p.text_primary)
-                .child(l.t("Sign in to GitHedgehog", "GitHedgehog 로그인")),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_center()
-                .text_color(p.text_muted)
-                .child(l.t(
-                    "Sign in once with GitHub to unlock Private Repositories, PRs & Issues,\nMulti-Repo Workspaces, and Saved Patches.",
-                    "GitHub 계정으로 로그인하면 Private 레포지토리 접근, PR/이슈 관리,\n워크스페이스 및 저장된 패치 동기화가 한 번에 활성화됩니다.",
-                )),
-        )
-        .when(is_signing_in, |col| {
-            col.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(p.bg_selected)
-                    .text_xs()
-                    .text_center()
-                    .text_color(p.accent_blue)
-                    .child(l.t(
-                        "Waiting for GitHub sign-in in your browser...",
-                        "브라우저에서 GitHub 로그인 완료를 기다리는 중입니다...",
-                    )),
-            )
-        })
-        .when_some(error_msg, |col, err| {
-            col.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(p.diff_del_bg)
-                    .border_1()
-                    .border_color(p.accent_red)
-                    .text_xs()
-                    .text_color(p.accent_red)
-                    .child(err),
-            )
-        })
-        .child(
-            v_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    Button::new("login-github-only")
-                        .primary()
-                        .label(if is_signing_in {
-                            l.t("Waiting for Browser...", "브라우저 로그인 대기 중...")
-                        } else {
-                            l.t("Continue with GitHub", "GitHub로 계속하기")
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.is_signing_in {
-                                this.sign_in_with_github(cx);
-                            }
-                        })),
-                )
-                .when(app.backend_config.allow_offline_local, |col| {
-                    col.child(
-                        Button::new("login-offline")
-                            .secondary()
-                            .label(l.t("Continue in Local / Offline Mode", "로컬 / 오프라인 모드로 시작"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.enter_offline_local_mode(cx);
-                            })),
-                    )
-                }),
-        )
 }
 
 fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
@@ -1271,62 +1081,9 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
 fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
-    let total_repos = app.github_repos.len();
-    let gh_connected = app.github_token.is_some();
-
-    let primary_val = app.modal_primary_input.read(cx).value().trim().to_string();
-    let search_val = app.clone_search_input.read(cx).value().trim().to_string();
-    // Filter using the dedicated repository search box, or fall back to the URL field if the user
-    // typed a plain search keyword (not a full URL) there.
-    let active_filter = if !search_val.is_empty() {
-        search_val.to_lowercase()
-    } else if !primary_val.is_empty() && !primary_val.contains("://") && !primary_val.starts_with("git@") {
-        primary_val.to_lowercase()
-    } else {
-        String::new()
-    };
-
-    let filtered_repos: Vec<_> = app
-        .github_repos
-        .iter()
-        .filter(|repo| {
-            if active_filter.is_empty() {
-                return true;
-            }
-            let visibility = if repo.private { "private" } else { "public" };
-            repo.full_name.to_lowercase().contains(&active_filter)
-                || repo.name.to_lowercase().contains(&active_filter)
-                || repo.clone_url.to_lowercase().contains(&active_filter)
-                || repo
-                    .description
-                    .as_deref()
-                    .is_some_and(|d| d.to_lowercase().contains(&active_filter))
-                || visibility.contains(&active_filter)
-        })
-        .cloned()
-        .collect();
-
-    let repo_header_label = if active_filter.is_empty() {
-        match l {
-            crate::i18n::AppLanguage::En => format!("YOUR GITHUB REPOSITORIES ({total_repos})"),
-            crate::i18n::AppLanguage::Ko => format!("내 GitHub 저장소 ({total_repos})"),
-        }
-    } else {
-        match l {
-            crate::i18n::AppLanguage::En => {
-                format!(
-                    "YOUR GITHUB REPOSITORIES ({} / {total_repos})",
-                    filtered_repos.len()
-                )
-            }
-            crate::i18n::AppLanguage::Ko => {
-                format!("내 GitHub 저장소 ({} / {total_repos})", filtered_repos.len())
-            }
-        }
-    };
 
     v_flex()
-        .w(px(560.))
+        .w(px(520.))
         .p_5()
         .gap_3()
         .rounded_xl()
@@ -1342,10 +1099,7 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                         .text_base()
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.text_primary)
-                        .child(l.t(
-                            "Clone Repository (Public & GitHub Private)",
-                            "저장소 클론 (공개 및 GitHub 비공개)",
-                        )),
+                        .child(l.t("Clone Repository", "저장소 클론")),
                 )
                 .child(
                     Button::new("clone-close")
@@ -1353,8 +1107,7 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                         .xsmall()
                         .label("×")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.modal = ModalKind::None;
-                            cx.notify();
+                            this.close_active_modal(cx);
                         })),
                 ),
         )
@@ -1374,38 +1127,11 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
             h_flex()
                 .justify_between()
                 .items_center()
-                .child(if gh_connected {
-                    Button::new("clone-gh-auth")
-                        .secondary()
-                        .xsmall()
-                        .disabled(true)
-                        .label(l.t(
-                            "GitHub Connected ✓ (Private Repos Ready)",
-                            "GitHub 연결됨 ✓ (Private 저장소 사용 가능)",
-                        ))
-                        .into_any_element()
-                } else if app.backend_config.is_backend_configured() {
-                    Button::new("clone-gh-auth")
-                        .secondary()
-                        .xsmall()
-                        .label(l.t(
-                            "Sign in with GitHub for Private Repos",
-                            "Private 저장소 접근을 위해 GitHub 로그인",
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sign_in_with_github(cx);
-                        }))
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(l.t(
-                            "Private repos use SSH keys or Git Credential Manager",
-                            "비공개 저장소는 SSH 키 또는 Git 자격 증명 관리자를 사용합니다",
-                        ))
-                        .into_any_element()
-                })
+                .gap_3()
+                .child(div().flex_1().text_xs().text_color(p.text_muted).child(l.t(
+                    "Private repos authenticate via SSH keys or Git Credential Manager.",
+                    "비공개 저장소는 SSH 키 또는 Git 자격 증명 관리자로 인증합니다.",
+                )))
                 .child(
                     Button::new("clone-submit")
                         .primary()
@@ -1417,159 +1143,6 @@ fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                         })),
                 ),
         )
-        .when(gh_connected || total_repos > 0, |el| {
-            let empty_msg = if total_repos == 0 {
-                l.t(
-                    "Loading GitHub repositories...",
-                    "GitHub 저장소 목록을 불러오는 중입니다...",
-                )
-                .to_string()
-            } else {
-                match l {
-                    crate::i18n::AppLanguage::En => {
-                        format!("No repositories match '{active_filter}'.")
-                    }
-                    crate::i18n::AppLanguage::Ko => {
-                        format!("'{active_filter}'와 일치하는 저장소가 없습니다.")
-                    }
-                }
-            };
-            let selected_url = primary_val.clone();
-
-            el.child(
-                v_flex()
-                    .mt_1()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_muted)
-                                    .child(repo_header_label),
-                            )
-                            .child(
-                                Button::new("clone-gh-refresh")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("↻")
-                                    .tooltip(l.t("Refresh GitHub repositories", "GitHub 저장소 새로고침"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_github_repos(cx);
-                                    })),
-                            ),
-                    )
-                    .child(Input::new(&app.clone_search_input).xsmall().cleanable(true))
-                    .child(
-                        div()
-                            .id("clone-gh-repos-scroll")
-                            .w_full()
-                            .h(px(210.))
-                            .overflow_y_scroll()
-                            .child({
-                                let filtered_total = filtered_repos.len();
-                                v_flex()
-                                    .w_full()
-                                    .gap_1()
-                                    .when(filtered_repos.is_empty(), |col| {
-                                        col.child(
-                                            div()
-                                                .w_full()
-                                                .py_6()
-                                                .text_center()
-                                                .text_xs()
-                                                .text_color(p.text_muted)
-                                                .child(empty_msg),
-                                        )
-                                    })
-                                    .children(filtered_repos.into_iter().take(150).enumerate().map(
-                                        |(i, repo)| {
-                                            let clone_url = repo.clone_url.clone();
-                                            let is_selected = selected_url == clone_url;
-                                            h_flex()
-                                                .id(("gh-repo-pick", i))
-                                                .w_full()
-                                                .flex_shrink_0()
-                                                .h(px(30.))
-                                                .px_2()
-                                                .rounded_md()
-                                                .bg(if is_selected { p.bg_selected } else { p.bg_surface })
-                                                .border_1()
-                                                .border_color(if is_selected {
-                                                    p.accent_blue
-                                                } else {
-                                                    gpui_kit::transparent_black()
-                                                })
-                                                .hover(|s| s.bg(p.bg_hover))
-                                                .items_center()
-                                                .justify_between()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.modal_primary_input.update(cx, |s, cx| {
-                                                        s.set_value(clone_url.clone(), window, cx)
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    h_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .gap_2()
-                                                        .items_center()
-                                                        .overflow_hidden()
-                                                        .child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .text_xs()
-                                                                .text_color(if repo.private {
-                                                                    p.accent_coral
-                                                                } else {
-                                                                    p.accent_blue
-                                                                })
-                                                                .child(if repo.private {
-                                                                    "🔒 PRIVATE"
-                                                                } else {
-                                                                    "PUBLIC"
-                                                                }),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .overflow_hidden()
-                                                                .whitespace_nowrap()
-                                                                .truncate()
-                                                                .text_xs()
-                                                                .text_color(p.text_primary)
-                                                                .child(repo.full_name),
-                                                        ),
-                                                )
-                                        },
-                                    ))
-                                    .when(filtered_total > 150, |col| {
-                                        col.child(
-                                            div()
-                                                .py_1()
-                                                .text_center()
-                                                .text_xs()
-                                                .text_color(p.text_muted)
-                                                .child(match l {
-                                                    crate::i18n::AppLanguage::En => format!(
-                                                        "Showing first 150 of {filtered_total} — type to filter"
-                                                    ),
-                                                    crate::i18n::AppLanguage::Ko => format!(
-                                                        "전체 {filtered_total}개 중 상위 150개 표시 — 검색어로 좁혀 보세요"
-                                                    ),
-                                                }),
-                                        )
-                                    })
-                            }),
-                    ),
-            )
-        })
 }
 
 fn render_gitflow_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {

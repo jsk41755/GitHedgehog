@@ -25,14 +25,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6"
-dotenvy = "0.15"
 
-# HTTP, OAuth2, Crypto, Keyring
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "charset", "http2", "system-proxy"] }
+# Hashing, Randomness & OS Open
 sha2 = "0.10"
-base64 = "0.22"
 rand = "0.9"
-url = "2"
 open = "5.4"
 
 # Filesystem & Terminal

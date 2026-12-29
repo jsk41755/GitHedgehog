@@ -1,4 +1,3 @@
-mod credentials;
 pub mod diff;
 pub mod error;
 pub mod git_exec;
@@ -309,7 +308,7 @@ mod integration_tests {
         // Simulate a collaborator pushing a new commit to origin/main, AND our background fetch
         // updating local refs/remotes/origin/main AFTER the user opened the Push dialog!
         let peer_dir = std::env::temp_dir().join(format!("hedgehog_peer_{}", uuid::Uuid::new_v4()));
-        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir, None).unwrap();
+        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir).unwrap();
         let peer = GitEngine::open(&peer_dir).unwrap();
         peer.run_git(&["config", "user.name", "Peer"]).unwrap();
         peer.run_git(&["config", "user.email", "peer@example.com"])
@@ -553,7 +552,7 @@ mod integration_tests {
         engine.push_branch("origin", "main", "main", true).unwrap();
 
         let peer_dir = std::env::temp_dir().join(format!("hedgehog_pull_{}", uuid::Uuid::new_v4()));
-        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir, None).unwrap();
+        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir).unwrap();
         let peer = GitEngine::open(&peer_dir).unwrap();
         peer.run_git(&["config", "user.name", "Peer"]).unwrap();
         peer.run_git(&["config", "user.email", "peer@example.com"])
@@ -679,7 +678,7 @@ mod integration_tests {
         engine.push_branch("origin", "main", "main", true).unwrap();
 
         let peer_dir = std::env::temp_dir().join(format!("hedgehog_pr_safe_{}", uuid::Uuid::new_v4()));
-        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir, None).unwrap();
+        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir).unwrap();
         let peer = GitEngine::open(&peer_dir).unwrap();
         peer.run_git(&["config", "user.name", "Peer"]).unwrap();
         peer.run_git(&["config", "user.email", "peer@example.com"])
@@ -972,8 +971,7 @@ mod integration_tests {
         src.stage_all().unwrap();
         src.commit("Initial commit", false, false).unwrap();
 
-        let cloned =
-            GitEngine::clone_repo(&upstream.to_string_lossy(), &clone_dir, None).expect("clone repo");
+        let cloned = GitEngine::clone_repo(&upstream.to_string_lossy(), &clone_dir).expect("clone repo");
         // Ensure origin/HEAD symbolic ref exists just like a standard GitHub clone
         let _ = cloned.run_git(&["remote", "set-head", "origin", "main"]);
 
@@ -1147,7 +1145,7 @@ mod integration_tests {
         engine.push_branch("origin", "main", "main", true).unwrap();
 
         // Peer creates a PR commit that force-adds `.env` (which is ignored locally in `engine`)
-        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir, None).unwrap();
+        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir).unwrap();
         let peer = GitEngine::open(&peer_dir).unwrap();
         peer.run_git(&["config", "user.name", "Peer"]).unwrap();
         peer.run_git(&["config", "user.email", "peer@git-hedgehog.app"])
@@ -1270,7 +1268,7 @@ mod integration_tests {
             .add_remote("origin", origin_path.to_str().unwrap())
             .unwrap();
         engine.push_branch("origin", "main", "main", true).unwrap();
-        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir, None).unwrap();
+        GitEngine::clone_repo(origin_path.to_str().unwrap(), &peer_dir).unwrap();
         let peer = GitEngine::open(&peer_dir).unwrap();
         peer.run_git(&["config", "user.name", "Peer"]).unwrap();
         peer.run_git(&["config", "user.email", "peer@git-hedgehog.app"])
@@ -1440,7 +1438,7 @@ mod integration_tests {
 
         // Peer pushes a commit on `main` that force-adds `ignored.local`.
         let peer_dir = std::env::temp_dir().join(format!("hedgehog_peer_{}", uuid::Uuid::new_v4()));
-        GitEngine::clone_repo(origin_dir.to_str().unwrap(), &peer_dir, None).unwrap();
+        GitEngine::clone_repo(origin_dir.to_str().unwrap(), &peer_dir).unwrap();
         let peer = GitEngine::open(&peer_dir).unwrap();
         peer.run_git(&["config", "user.name", "Peer"]).unwrap();
         peer.run_git(&["config", "user.email", "peer@example.com"])
@@ -1557,7 +1555,7 @@ mod integration_tests {
         engine.push_branch("origin", "main", "main", true).unwrap();
 
         let peer_dir = std::env::temp_dir().join(format!("hedgehog_peer2_{}", uuid::Uuid::new_v4()));
-        GitEngine::clone_repo(origin_dir.to_str().unwrap(), &peer_dir, None).unwrap();
+        GitEngine::clone_repo(origin_dir.to_str().unwrap(), &peer_dir).unwrap();
         let peer = GitEngine::open(&peer_dir).unwrap();
         for (k, v) in [
             ("user.name", "Peer"),

@@ -52,16 +52,14 @@ pub struct DeletedBranchInfo {
 }
 
 /// Core Git executable engine.
-/// Runs native `git` commands with zero console flash on Windows,
-/// machine-readable plumbing/porcelain flags, and optional ephemeral OAuth credentials.
+/// Runs native `git` commands with zero console flash on Windows and
+/// machine-readable plumbing/porcelain flags (authenticating remotes via native SSH / GCM).
 #[derive(Debug, Clone)]
 pub struct GitEngine {
     pub repo_path: PathBuf,
     git_dir: PathBuf,
     git_common_dir: PathBuf,
     git_binary: PathBuf,
-    auth_token: Option<String>,
-    auth_username: Option<String>,
 }
 
 impl GitEngine {
@@ -117,8 +115,6 @@ impl GitEngine {
             git_dir,
             git_common_dir,
             git_binary,
-            auth_token: None,
-            auth_username: None,
         })
     }
 
@@ -134,17 +130,6 @@ impl GitEngine {
         &self.git_binary
     }
 
-    pub fn with_github_token(mut self, username: impl Into<String>, token: impl Into<String>) -> Self {
-        self.auth_username = Some(username.into());
-        self.auth_token = Some(token.into());
-        self
-    }
-
-    pub fn set_github_token(&mut self, username: Option<String>, token: Option<String>) {
-        self.auth_username = username;
-        self.auth_token = token;
-    }
-
     pub fn init_repo<P: AsRef<Path>>(path: P, default_branch: &str) -> Result<Self> {
         let git_binary = detect_git_binary()?;
         std::fs::create_dir_all(path.as_ref())?;
@@ -155,19 +140,14 @@ impl GitEngine {
         Self::open(path)
     }
 
-    /// Clones a public or private Git repository (supports GitHub OAuth token injection
-    /// via a GitHub HTTPS credential helper without ever storing secrets in `.git/config`).
-    pub fn clone_repo<P: AsRef<Path>>(url: &str, dest: P, github_token: Option<&str>) -> Result<Self> {
+    /// Clones a public or private Git repository using the system's native Git
+    /// authentication (SSH keys or Git Credential Manager).
+    pub fn clone_repo<P: AsRef<Path>>(url: &str, dest: P) -> Result<Self> {
         let git_binary = detect_git_binary()?;
         if let Some(parent) = dest.as_ref().parent() {
             std::fs::create_dir_all(parent)?;
         }
         let mut cmd = base_command(&git_binary);
-        if let Some(token) = github_token
-            && is_github_https_url(url)
-        {
-            crate::credentials::configure_github(&mut cmd, "x-access-token", token);
-        }
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .args(["clone", "--progress", "--", url])
             .arg(dest.as_ref());
@@ -177,81 +157,15 @@ impl GitEngine {
 
     /// Runs a git command in `self.repo_path` and returns UTF-8 stdout.
     pub fn run_git(&self, args: &[&str]) -> Result<String> {
-        self.run_git_with_auth(args, false)
-    }
-
-    pub fn run_git_network(&self, args: &[&str]) -> Result<String> {
-        self.run_git_network_for(args, self.has_github_https_remote())
-    }
-
-    fn run_git_network_for(&self, args: &[&str], inject_github_auth: bool) -> Result<String> {
-        self.run_git_with_auth(args, inject_github_auth)
-    }
-
-    fn remote_uses_github_https(&self, remote: &str, for_push: bool) -> bool {
-        let args: &[&str] = if for_push {
-            &["remote", "get-url", "--push", "--", remote]
-        } else {
-            &["remote", "get-url", "--", remote]
-        };
-        self.run_git(args)
-            .map(|out| out.lines().any(is_github_https_url))
-            .unwrap_or(false)
-    }
-
-    fn has_github_https_remote(&self) -> bool {
-        self.list_remotes()
-            .map(|remotes| {
-                remotes.iter().any(|r| {
-                    is_github_https_url(&r.fetch_url)
-                        || is_github_https_url(&r.push_url)
-                        || self.remote_uses_github_https(&r.name, false)
-                        || self.remote_uses_github_https(&r.name, true)
-                })
-            })
-            .unwrap_or(false)
-    }
-
-    fn has_github_https_submodule(&self) -> bool {
-        self.run_git(&[
-            "config",
-            "--file",
-            ".gitmodules",
-            "--get-regexp",
-            "^submodule\\..*\\.url$",
-        ])
-        .map(|out| {
-            out.lines().any(|line| {
-                line.split_once(' ')
-                    .map(|(_, url)| is_github_https_url(url))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
-    }
-
-    fn has_github_https_lfs(&self) -> bool {
-        let cfg_url = self
-            .run_git(&["config", "--get", "lfs.url"])
-            .ok()
-            .is_some_and(|u| is_github_https_url(&u));
-        let file_url = self
-            .run_git(&["config", "--file", ".lfsconfig", "--get", "lfs.url"])
-            .ok()
-            .is_some_and(|u| is_github_https_url(&u));
-        cfg_url || file_url
-    }
-
-    fn run_git_with_auth(&self, args: &[&str], use_auth: bool) -> Result<String> {
         let mut cmd = base_command(&self.git_binary);
-        if use_auth && let Some(token) = &self.auth_token {
-            let user = self.auth_username.as_deref().unwrap_or("x-access-token");
-            crate::credentials::configure_github(&mut cmd, user, token);
-        }
         cmd.current_dir(&self.repo_path)
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(args);
         exec_checked(cmd, &format!("git {}", args.join(" ")))
+    }
+
+    pub fn run_git_network(&self, args: &[&str]) -> Result<String> {
+        self.run_git(args)
     }
 
     fn run_git_noninteractive_editor(&self, args: &[&str]) -> Result<String> {
@@ -2033,12 +1947,11 @@ impl GitEngine {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let use_github_auth = self.remote_uses_github_https(&tracking_remote, false);
         // Fetch the EXACT configured upstream ref (`branch.<name>.merge`). If the remote branch
         // was deleted on the server, this fails immediately instead of fast-forwarding to a
         // stale local `refs/remotes/...` commit, while still opportunistically updating the
         // remote-tracking ref and its reflog when the branch exists.
-        self.run_git_network_for(&["fetch", "--", &tracking_remote, &merge_ref], use_github_auth)?;
+        self.run_git_network(&["fetch", "--", &tracking_remote, &merge_ref])?;
         let target_oid = self
             .run_git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?
             .trim()
@@ -2359,8 +2272,7 @@ impl GitEngine {
             ));
         }
         let remote_ref = format!("refs/pull/{pr_number}/head");
-        let use_github_auth = self.remote_uses_github_https(remote, false);
-        self.run_git_network_for(&["fetch", "--", remote, &remote_ref], use_github_auth)?;
+        self.run_git_network(&["fetch", "--", remote, &remote_ref])?;
         let fetched_oid = self
             .run_git(&["rev-parse", "--verify", "FETCH_HEAD"])?
             .trim()
@@ -2487,8 +2399,7 @@ impl GitEngine {
             args.push("--set-upstream");
         }
         args.extend(["--", remote, &spec]);
-        let use_github_auth = self.remote_uses_github_https(remote, true);
-        self.run_git_network_for(&args, use_github_auth)
+        self.run_git_network(&args)
     }
 
     pub fn push(
@@ -2519,8 +2430,7 @@ impl GitEngine {
         if let Some(b) = branch {
             args.push(b);
         }
-        let use_github_auth = self.remote_uses_github_https(remote, true);
-        self.run_git_network_for(&args, use_github_auth)
+        self.run_git_network(&args)
     }
 
     /// Explicitly push a single local tag to a chosen remote. Normal branch pushes always pass
@@ -2581,11 +2491,7 @@ impl GitEngine {
         // Push the verified object OID directly to `refs/tags/<name>` so concurrent local tag
         // updates between check and push can never substitute another commit/tag object.
         let spec = format!("{expected}:{full_ref}");
-        let use_github_auth = self.remote_uses_github_https(remote, true);
-        self.run_git_network_for(
-            &["push", "--no-follow-tags", "--", remote, &spec],
-            use_github_auth,
-        )
+        self.run_git_network(&["push", "--no-follow-tags", "--", remote, &spec])
     }
 
     // --- Stashes ---
@@ -2739,8 +2645,7 @@ impl GitEngine {
     }
 
     pub fn submodule_update_init(&self) -> Result<String> {
-        let use_auth = self.has_github_https_remote() || self.has_github_https_submodule();
-        self.run_git_network_for(&["submodule", "update", "--init", "--recursive"], use_auth)
+        self.run_git_network(&["submodule", "update", "--init", "--recursive"])
     }
 
     pub fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>> {
@@ -2901,8 +2806,7 @@ impl GitEngine {
     }
 
     pub fn lfs_pull(&self) -> Result<String> {
-        let use_auth = self.has_github_https_remote() || self.has_github_https_lfs();
-        self.run_git_network_for(&["lfs", "pull"], use_auth)
+        self.run_git_network(&["lfs", "pull"])
     }
 
     pub fn lfs_track(&self, pattern: &str) -> Result<String> {
@@ -3379,31 +3283,6 @@ fn validate_non_flag(value: &str, label: &str) -> Result<()> {
         return Err(HedgehogError::InvalidOperation(format!("Invalid {label}")));
     }
     Ok(())
-}
-
-fn is_github_https_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let Some(rest) = trimmed
-        .get(..8)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
-        .map(|_| &trimmed[8..])
-    else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = if let Some((userinfo, hp)) = authority.rsplit_once('@') {
-        if userinfo.is_empty() || userinfo.contains(':') {
-            return false;
-        }
-        hp
-    } else {
-        authority
-    };
-    let (host, port) = match host_port.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (host_port, None),
-    };
-    host.eq_ignore_ascii_case("github.com") && matches!(port, None | Some("443"))
 }
 
 fn is_git_lfs_installed(git_binary: &Path) -> bool {

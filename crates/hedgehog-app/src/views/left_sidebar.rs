@@ -1,6 +1,6 @@
 use crate::state::{GitHedgehogApp, ModalKind, SidebarRow, SidebarSectionKind, WorkspaceView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -156,24 +156,6 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                         };
                         let selected_oid = repo.selected_commit().map(|c| c.oid.as_str());
                         let counts = repo.sidebar_counts;
-                        let pr_disabled_reason = if !app_ref.backend_config.is_backend_configured() {
-                            Some(l.t(
-                                "Unavailable in local-only mode (requires GitHub sign-in)",
-                                "로컬 전용 모드에서는 사용할 수 없습니다 (GitHub 로그인 필요)",
-                            ))
-                        } else if app_ref.github_token.is_none() {
-                            Some(l.t(
-                                "Sign in with GitHub to use Pull Requests",
-                                "Pull Request 기능을 사용하려면 GitHub에 로그인하세요",
-                            ))
-                        } else if repo.github_owner_repo().is_none() {
-                            Some(l.t(
-                                "No GitHub remote configured for this repository",
-                                "이 저장소에 GitHub 원격 저장소가 연결되어 있지 않습니다",
-                            ))
-                        } else {
-                            None
-                        };
 
                         range
                             .filter_map(|row_idx| {
@@ -185,7 +167,6 @@ pub fn render_left_sidebar(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     sec,
                                     counts,
                                     selected_oid,
-                                    pr_disabled_reason,
                                     p,
                                     l,
                                     &view,
@@ -208,7 +189,6 @@ fn render_sidebar_row(
     sec: &crate::state::SidebarSections,
     counts: crate::state::SidebarCounts,
     selected_oid: Option<&str>,
-    pr_disabled_reason: Option<&'static str>,
     p: crate::theme::HedgehogPalette,
     l: crate::i18n::AppLanguage,
     view: &Entity<GitHedgehogApp>,
@@ -246,12 +226,6 @@ fn render_sidebar_row(
                     l.t("SUBMODULES", "서브모듈"),
                     counts.submodules,
                     sec.submodules,
-                ),
-                SidebarSectionKind::PullRequests => (
-                    "sec-prs",
-                    l.t("PULL REQUESTS", "Pull Request"),
-                    counts.pull_requests,
-                    sec.pull_requests,
                 ),
                 SidebarSectionKind::LfsHooks => (
                     "sec-lfs",
@@ -929,87 +903,6 @@ fn render_sidebar_row(
                         .text_xs()
                         .text_color(p.text_secondary)
                         .child(format!("📦 {}", sm.path)),
-                )
-                .into_any_element()
-        }
-        SidebarRow::PrActionsRow => {
-            let v_new = view.clone();
-            let v_sync = view.clone();
-            let pr_disabled = pr_disabled_reason.is_some();
-            let create_tip = pr_disabled_reason
-                .unwrap_or_else(|| l.t("Create a GitHub Pull Request", "GitHub Pull Request 생성"));
-            let sync_tip = pr_disabled_reason
-                .unwrap_or_else(|| l.t("Sync GitHub Pull Requests", "GitHub Pull Request 동기화"));
-            h_flex()
-                .w_full()
-                .h(px(SIDEBAR_ROW_H))
-                .pl_3()
-                .pr_1()
-                .items_center()
-                .justify_between()
-                .child(
-                    Button::new("st-new-pr")
-                        .ghost()
-                        .xsmall()
-                        .disabled(pr_disabled)
-                        .label(l.t("+ Create PR", "+ PR 생성"))
-                        .tooltip(create_tip)
-                        .on_click(move |_, window, cx| {
-                            v_new.update(cx, |this, cx| {
-                                this.open_input_modal(ModalKind::CreatePullRequest, "", "main", window, cx);
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("st-sync-pr")
-                        .ghost()
-                        .xsmall()
-                        .disabled(pr_disabled)
-                        .label("↻")
-                        .tooltip(sync_tip)
-                        .on_click(move |_, _, cx| {
-                            v_sync.update(cx, |this, cx| this.refresh_repo_github_prs(cx));
-                        }),
-                )
-                .into_any_element()
-        }
-        SidebarRow::PullRequest(pr_idx) => {
-            let Some(pr) = repo.repo_prs.get(pr_idx) else {
-                return div().h(px(SIDEBAR_ROW_H)).into_any_element();
-            };
-            let pr_number = pr.number.clone();
-            let branch = pr.head_branch.clone();
-            let url = pr.web_url.clone();
-            let v = view.clone();
-            h_flex()
-                .id(("st-pr", row_idx))
-                .w_full()
-                .h(px(SIDEBAR_ROW_H))
-                .pl_3()
-                .pr_2()
-                .rounded_md()
-                .items_center()
-                .hover(|s| s.bg(p.bg_hover))
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    if !pr_number.is_empty() {
-                        v.update(cx, |this, cx| {
-                            this.checkout_pull_request_for_repo(&pr_number, branch.as_deref(), cx)
-                        });
-                    } else if let Some(ref br) = branch {
-                        v.update(cx, |this, cx| this.checkout_ref(br, cx));
-                    } else {
-                        let _ = open::that(&url);
-                    }
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(p.accent_green)
-                        .child(format!("{} {}", pr.number, pr.title)),
                 )
                 .into_any_element()
         }

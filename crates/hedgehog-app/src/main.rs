@@ -67,10 +67,8 @@ fn run_self_check() -> Result<(), String> {
         return Err("localization self-check failed".into());
     }
 
-    // 3. Backend config and lazy HTTP client construction (must NEVER panic even without OS CA certs).
-    let cfg = hedgehog_auth::AppBackendConfig::load_from_code();
-    let _cloud = hedgehog_auth::CloudClient::new(cfg);
-    let _gh = hedgehog_auth::GitHubClient::new();
+    // 3. Local on-device store path resolution.
+    let _store = hedgehog_auth::LocalStore::new();
 
     // 4. Async Tokio worker runtime initialization (same configuration as GUI startup).
     let rt = tokio::runtime::Builder::new_multi_thread()

@@ -1,9 +1,50 @@
-use hedgehog_auth::AppBackendConfig;
+use hedgehog_auth::LocalStore;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock, mpsc};
 
 static PREFS_LOCK: Mutex<()> = Mutex::new(());
+type PrefsUpdateFn = Box<dyn FnOnce(&mut UserPreferences) + Send + 'static>;
+static PREFS_WRITER: OnceLock<mpsc::Sender<PrefsUpdateFn>> = OnceLock::new();
+
+/// Snapshot of user preferences loaded ONCE at startup to avoid repeated synchronous disk I/O.
+#[derive(Debug, Clone)]
+pub struct StartupPreferences {
+    pub language: AppLanguage,
+    pub dark_mode: bool,
+    pub open_repo_paths: Option<Vec<PathBuf>>,
+    pub active_repo_idx: usize,
+}
+
+impl StartupPreferences {
+    pub fn load() -> Self {
+        let _guard = PREFS_LOCK.lock().ok();
+        let prefs = load_prefs_from(&prefs_path());
+        let language = if let Ok(env_lang) = std::env::var("HEDGEHOG_LANG") {
+            let lower = env_lang.trim().to_ascii_lowercase();
+            if lower.starts_with("en") {
+                AppLanguage::En
+            } else if lower.starts_with("ko") {
+                AppLanguage::Ko
+            } else {
+                prefs.language.unwrap_or_else(AppLanguage::detect_system)
+            }
+        } else {
+            prefs.language.unwrap_or_else(AppLanguage::detect_system)
+        };
+        let dark_mode = prefs.dark_mode.unwrap_or(false);
+        let open_repo_paths = prefs
+            .open_repo_paths
+            .map(|list| list.into_iter().map(PathBuf::from).collect());
+        let active_repo_idx = prefs.active_repo_idx.unwrap_or(0);
+        Self {
+            language,
+            dark_mode,
+            open_repo_paths,
+            active_repo_idx,
+        }
+    }
+}
 
 /// UI language supported by GitHedgehog (`English` and `한국어`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -44,50 +85,16 @@ impl AppLanguage {
         }
     }
 
-    /// Loads saved language preference, with `HEDGEHOG_LANG` override and OS locale fallback.
-    pub fn load_or_detect() -> Self {
-        if let Ok(env_lang) = std::env::var("HEDGEHOG_LANG") {
-            let lower = env_lang.trim().to_ascii_lowercase();
-            if lower.starts_with("en") {
-                return Self::En;
-            }
-            if lower.starts_with("ko") {
-                return Self::Ko;
-            }
-        }
-
-        if let Some(saved) = load_prefs_from(&prefs_path()).language {
-            return saved;
-        }
-
-        Self::detect_system()
-    }
-
     pub fn save(self) {
         update_prefs_async(move |prefs| {
             prefs.language = Some(self);
         });
     }
 
-    pub fn load_dark_mode() -> bool {
-        let _guard = PREFS_LOCK.lock().ok();
-        load_prefs_from(&prefs_path()).dark_mode.unwrap_or(false)
-    }
-
     pub fn save_dark_mode(is_dark: bool) {
         update_prefs_async(move |prefs| {
             prefs.dark_mode = Some(is_dark);
         });
-    }
-
-    pub fn load_open_repos() -> (Option<Vec<PathBuf>>, usize) {
-        let _guard = PREFS_LOCK.lock().ok();
-        let prefs = load_prefs_from(&prefs_path());
-        let paths = prefs
-            .open_repo_paths
-            .map(|list| list.into_iter().map(PathBuf::from).collect());
-        let active_idx = prefs.active_repo_idx.unwrap_or(0);
-        (paths, active_idx)
     }
 
     pub fn save_open_repos(paths: &[PathBuf], active_idx: usize) {
@@ -167,20 +174,33 @@ impl AppLanguage {
 }
 
 fn prefs_path() -> PathBuf {
-    AppBackendConfig::data_dir().join("preferences.json")
+    LocalStore::default_data_dir().join("preferences.json")
 }
 
-/// Serializes read-modify-write preferences persistence off the UI thread so `sync_all()` never stalls rendering.
+/// Serializes read-modify-write preferences persistence in strict FIFO order on a single
+/// dedicated worker thread so rapid tab/theme updates can never clobber newer state out of order
+/// and `sync_all()` never stalls rendering.
 fn update_prefs_async(mutate: impl FnOnce(&mut UserPreferences) + Send + 'static) {
-    let path = prefs_path();
-    let _ = std::thread::Builder::new()
-        .name("prefs-writer".into())
-        .spawn(move || {
-            let _guard = PREFS_LOCK.lock().ok();
-            let mut prefs = load_prefs_from(&path);
-            mutate(&mut prefs);
-            save_prefs_to(&path, &prefs);
-        });
+    let tx = PREFS_WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PrefsUpdateFn>();
+        let _ = std::thread::Builder::new()
+            .name("prefs-writer".into())
+            .spawn(move || {
+                let path = prefs_path();
+                while let Ok(first) = rx.recv() {
+                    let _guard = PREFS_LOCK.lock().ok();
+                    let mut prefs = load_prefs_from(&path);
+                    first(&mut prefs);
+                    // Drain any coalesced queued updates in strict FIFO order before writing once.
+                    while let Ok(next) = rx.try_recv() {
+                        next(&mut prefs);
+                    }
+                    save_prefs_to(&path, &prefs);
+                }
+            });
+        tx
+    });
+    let _ = tx.send(Box::new(mutate));
 }
 
 fn load_prefs_from(path: &Path) -> UserPreferences {

@@ -2,10 +2,7 @@ use crate::theme::HedgehogPalette;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
-use hedgehog_auth::{
-    AppBackendConfig, AuthSession, CloudClient, CloudPatchRecord, GitHubClient, GitHubRepo, LaunchpadItem,
-    ProviderKind, WorkspaceRecord, parse_github_owner_repo,
-};
+use hedgehog_auth::{CloudPatchRecord, LOCAL_USER_ID, LocalStore, PatchPageCursor, WorkspaceRecord};
 use hedgehog_core::merge::load_conflict_file;
 use hedgehog_core::rebase::{
     current_head_ref_and_oid, execute_interactive_rebase_for_head, plan_interactive_rebase, rebase_abort,
@@ -28,7 +25,6 @@ pub const COMMIT_PAGE_SIZE: usize = 500;
 pub enum MainTab {
     Repository,
     Workspaces,
-    Launchpad,
     CloudPatches,
     Settings,
 }
@@ -102,7 +98,6 @@ pub enum DestructiveAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalKind {
     None,
-    LoginGate,
     CloneRepo,
     EditIdentity {
         root: PathBuf,
@@ -165,7 +160,6 @@ pub enum ModalKind {
         target_oid: String,
     },
     CreateStash,
-    CreatePullRequest,
     GitFlowMenu,
     AddWorktree,
     AddWorktreePath {
@@ -258,7 +252,6 @@ pub enum SidebarSectionKind {
     Stashes,
     Worktrees,
     Submodules,
-    PullRequests,
     LfsHooks,
 }
 
@@ -280,8 +273,6 @@ pub enum SidebarRow {
     Worktree(usize),
     SubmoduleUpdateButton,
     Submodule(usize),
-    PrActionsRow,
-    PullRequest(usize),
     LfsStatusRow,
     LfsFile(usize),
     HooksHeaderRow,
@@ -296,7 +287,6 @@ pub struct SidebarCounts {
     pub stashes: usize,
     pub worktrees: usize,
     pub submodules: usize,
-    pub pull_requests: usize,
     pub lfs_hooks: usize,
     pub enabled_hooks: usize,
 }
@@ -309,7 +299,6 @@ pub struct SidebarSections {
     pub stashes: bool,
     pub worktrees: bool,
     pub submodules: bool,
-    pub pull_requests: bool,
     pub lfs_hooks: bool,
 }
 
@@ -322,7 +311,6 @@ impl Default for SidebarSections {
             stashes: true,
             worktrees: true,
             submodules: false,
-            pull_requests: true,
             lfs_hooks: false,
         }
     }
@@ -368,7 +356,6 @@ pub struct OpenRepoTab {
     pub worktrees: Vec<WorktreeInfo>,
     pub lfs_files: Vec<LfsFileInfo>,
     pub hooks: Vec<HookInfo>,
-    pub repo_prs: Vec<LaunchpadItem>,
     pub undo: UndoManager,
     pub watcher: Option<RepoWatcher>,
 
@@ -505,14 +492,6 @@ fn conflict_has_unsaved_edits(cf: &ConflictFile) -> bool {
                 if h.choice != hedgehog_core::ConflictChoice::Unresolved
         )
     })
-}
-
-fn parse_pr_number(raw: &str) -> Option<u64> {
-    raw.trim()
-        .trim_start_matches('#')
-        .parse::<u64>()
-        .ok()
-        .filter(|&n| n > 0)
 }
 
 struct ApplyRefreshOutcome {
@@ -697,7 +676,6 @@ impl OpenRepoTab {
             worktrees: data.worktrees,
             lfs_files: data.lfs_files,
             hooks: data.hooks,
-            repo_prs: Vec::new(),
             undo: UndoManager::new(),
             watcher: data.watcher,
             workspace_view: data.workspace_view,
@@ -936,7 +914,6 @@ impl OpenRepoTab {
         counts.stashes = self.stashes.len();
         counts.worktrees = self.worktrees.len();
         counts.submodules = self.submodules.len();
-        counts.pull_requests = self.repo_prs.len();
         counts.enabled_hooks = self.hooks.iter().filter(|h| h.enabled).count();
         counts.lfs_hooks = self.lfs_files.len() + counts.enabled_hooks;
 
@@ -1003,12 +980,6 @@ impl OpenRepoTab {
         if sec.submodules {
             rows.push(SidebarRow::SubmoduleUpdateButton);
             rows.extend((0..self.submodules.len()).map(SidebarRow::Submodule));
-        }
-
-        rows.push(SidebarRow::SectionHeader(SidebarSectionKind::PullRequests));
-        if sec.pull_requests {
-            rows.push(SidebarRow::PrActionsRow);
-            rows.extend((0..self.repo_prs.len()).map(SidebarRow::PullRequest));
         }
 
         rows.push(SidebarRow::SectionHeader(SidebarSectionKind::LfsHooks));
@@ -1166,19 +1137,6 @@ impl OpenRepoTab {
         });
     }
 
-    pub fn github_owner_repo(&self) -> Option<(String, String)> {
-        self.remotes
-            .iter()
-            .find_map(|r| parse_github_owner_repo(&r.fetch_url))
-    }
-
-    pub fn github_remote_name(&self) -> Option<String> {
-        self.remotes
-            .iter()
-            .find(|r| parse_github_owner_repo(&r.fetch_url).is_some())
-            .map(|r| r.name.clone())
-    }
-
     pub fn selected_commit(&self) -> Option<&Arc<CommitNode>> {
         self.selected_commit_idx
             .and_then(|idx| self.commits.get_commit(idx))
@@ -1196,22 +1154,15 @@ pub struct CloudPatchPreviewState {
 
 pub struct GitHedgehogApp {
     pub runtime: Arc<tokio::runtime::Runtime>,
-    /// Loaded purely from in-code configuration (`supabase_config.rs` / build env) — never edited in Settings UI.
-    pub backend_config: AppBackendConfig,
-    pub auth_session: Option<AuthSession>,
-    pub github_token: Option<String>,
-    pub github_username: Option<String>,
-    pub github_repos: Vec<GitHubRepo>,
+    pub local_store: LocalStore,
     pub workspaces: Vec<WorkspaceRecord>,
     pub cloud_patches: Vec<CloudPatchRecord>,
-    pub cloud_patches_cursor: Option<hedgehog_auth::PatchPageCursor>,
+    pub cloud_patches_cursor: Option<PatchPageCursor>,
     pub cloud_patches_has_more: bool,
     pub loading_more_patches: bool,
     pub expanded_patch_id: Option<String>,
     pub expanded_patch_preview: Option<CloudPatchPreviewState>,
     patch_preview_request: uuid::Uuid,
-    pub launchpad_items: Vec<LaunchpadItem>,
-    pub launchpad_filter: Option<ProviderKind>,
 
     pub palette: HedgehogPalette,
     pub language: crate::i18n::AppLanguage,
@@ -1232,7 +1183,6 @@ pub struct GitHedgehogApp {
     toast_seq: u64,
     pub is_busy: bool,
     pub busy_count: usize,
-    pub is_signing_in: bool,
     pub busy_label: String,
     overlay_loading_seq: u64,
     overlay_loading_stack: Vec<(u64, String)>,
@@ -1241,13 +1191,11 @@ pub struct GitHedgehogApp {
     pub startup_status: String,
     pub status_spinner: Entity<crate::app_shell::ArcSpinnerView>,
     pub overlay_spinner: Entity<crate::app_shell::ArcSpinnerView>,
-    pub auth_spinner: Entity<crate::app_shell::ArcSpinnerView>,
     pub diff_spinner: Entity<crate::app_shell::ArcSpinnerView>,
     pub splash_progress: Entity<crate::app_shell::SplashProgressView>,
-    pub auth_attempt_id: u64,
     pub focus_handle: FocusHandle,
 
-    // Shared GPUI Kit Input / Textarea states (NO credential input fields!)
+    // Shared GPUI Kit Input / Textarea states
     pub search_input: Entity<InputState>,
     pub displayed_search: String,
     pub commit_summary_input: Entity<InputState>,
@@ -1256,7 +1204,6 @@ pub struct GitHedgehogApp {
     pub modal_primary_input: Entity<InputState>,
     pub modal_secondary_input: Entity<InputState>,
     pub conflict_custom_input: Entity<TextareaState>,
-    pub clone_search_input: Entity<InputState>,
     pub command_palette_input: Entity<InputState>,
 
     pub _subscriptions: Vec<Subscription>,
@@ -1272,34 +1219,12 @@ impl GitHedgehogApp {
                 .expect("Failed to create Tokio runtime"),
         );
 
-        let backend_config = AppBackendConfig::load_from_code();
-        let backend_configured = backend_config.is_backend_configured();
-        // Synchronously read cached OS Keyring session before first frame when a sync backend is
-        // configured; otherwise default directly to local offline mode without a blocking login gate.
-        let cached_session = if backend_configured {
-            CloudClient::new(backend_config.clone())
-                .load_persisted_session()
-                .filter(|s| s.is_offline_local || s.provider == "github")
-        } else if backend_config.allow_offline_local {
-            Some(AuthSession::offline_local())
-        } else {
-            None
-        };
-        let has_cached_session = cached_session.is_some();
-        let github_token: Option<String> = cached_session
-            .as_ref()
-            .and_then(|s| s.github_provider_token.clone());
-        let github_username: Option<String> = cached_session
-            .as_ref()
-            .filter(|s| !s.github_username.is_empty())
-            .map(|s| s.github_username.clone());
-        let initial_modal = if has_cached_session || !backend_configured {
-            ModalKind::None
-        } else {
-            ModalKind::LoginGate
-        };
-
-        let initial_lang = crate::i18n::AppLanguage::load_or_detect();
+        let local_store = LocalStore::new();
+        let startup_prefs = crate::i18n::StartupPreferences::load();
+        let initial_lang = startup_prefs.language;
+        let initial_dark = startup_prefs.dark_mode;
+        let saved_repo_paths = startup_prefs.open_repo_paths;
+        let saved_active_idx = startup_prefs.active_repo_idx;
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
                 initial_lang.t("Message, SHA or author:name", "커밋 메시지, SHA 또는 author:이름"),
@@ -1337,12 +1262,6 @@ impl GitHedgehogApp {
                 ))
                 .rows(14)
         });
-        let clone_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(initial_lang.t(
-                "Search your GitHub repositories (name, owner)...",
-                "GitHub 저장소 검색 (이름, 소유자)...",
-            ))
-        });
         let command_palette_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(initial_lang.t(
                 "Type command (fetch, pull, push, branch, stash, terminal, theme)...",
@@ -1377,16 +1296,6 @@ impl GitHedgehogApp {
                     }
                     this.displayed_search.clone_from(&query);
                     this.request_history(query, false, matches!(event, InputEvent::Change), cx);
-                }
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
-            &clone_search_input,
-            window,
-            |_this, _state, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    cx.notify();
                 }
             },
         ));
@@ -1450,7 +1359,6 @@ impl GitHedgehogApp {
         // Background initial repository restoration + optional CLI repo open in ONE coordinated
         // sequence so restoring previous tabs and opening a CLI path never race, steal focus,
         // duplicate tabs, or clobber persisted open-tab state.
-        let (saved_repo_paths, saved_active_idx) = crate::i18n::AppLanguage::load_open_repos();
         let rt_cwd = Arc::clone(&runtime);
         cx.spawn_in(window, async move |this, cx| {
             let had_saved_state = saved_repo_paths.is_some();
@@ -1487,7 +1395,6 @@ impl GitHedgehogApp {
                     app.show_new_tab = false;
                     app.active_main_tab = MainTab::Repository;
                     app.restore_active_tab_inputs(window, cx);
-                    app.refresh_repo_github_prs(cx);
                 } else if !app.open_repos.is_empty() && !user_already_opened_tab {
                     app.active_repo_idx = app
                         .open_repos
@@ -1495,7 +1402,6 @@ impl GitHedgehogApp {
                         .position(|r| Some(&r.engine.repo_path) == active_root.as_ref())
                         .unwrap_or_else(|| saved_active_idx.min(app.open_repos.len() - 1));
                     app.restore_active_tab_inputs(window, cx);
-                    app.refresh_repo_github_prs(cx);
                 } else if app.open_repos.is_empty() {
                     app.active_repo_idx = 0;
                 }
@@ -1562,80 +1468,32 @@ impl GitHedgehogApp {
         })
         .detach();
 
-        // Restore persisted unified GitHub OAuth session from OS Keyring
+        // Load locally saved Workspaces and Saved Patches metadata off the UI thread.
         let rt_boot = Arc::clone(&runtime);
-        let cfg_boot = backend_config.clone();
+        let store_boot = local_store.clone();
         cx.spawn(async move |this, cx| {
-            let restored = rt_boot
-                .spawn(async move {
-                    let cloud = CloudClient::new(cfg_boot);
-                    let session = cloud.restore_session().await;
-                    let (ws, patches, has_more_patches, gh_repos) = if let Some(ref s) = session {
-                        let w = cloud.list_workspaces(s).await.unwrap_or_default();
-                        let (p, more) = cloud
-                            .list_cloud_patches_after(s, 50, None)
-                            .await
-                            .unwrap_or_default();
-                        let repos = if let Some(ref tok) = s.github_provider_token {
-                            GitHubClient::new()
-                                .list_repositories(tok)
-                                .await
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        (w, p, more, repos)
-                    } else {
-                        (Vec::new(), Vec::new(), false, Vec::new())
-                    };
-                    (session, ws, patches, has_more_patches, gh_repos)
+            let loaded = rt_boot
+                .spawn_blocking(move || {
+                    let ws = store_boot.load_workspaces().unwrap_or_default();
+                    let (patches, has_more) = store_boot.list_patches_after(None, 50).unwrap_or_default();
+                    (ws, patches, has_more)
                 })
                 .await
                 .ok();
 
-            if let Some((session, ws, patches, has_more_patches, gh_repos)) = restored {
+            if let Some((ws, patches, has_more_patches)) = loaded {
                 let _ = this.update(cx, |app, cx| {
-                    if app.auth_attempt_id != 0 {
-                        return;
-                    }
-                    if let Some(s) = session {
-                        let gh_tok = s.github_provider_token.clone();
-                        let gh_user = if s.github_username.is_empty() {
-                            None
-                        } else {
-                            Some(s.github_username.clone())
-                        };
-                        app.github_token = gh_tok.clone();
-                        app.github_username = gh_user.clone();
-                        for r in &mut app.open_repos {
-                            r.engine.set_github_token(gh_user.clone(), gh_tok.clone());
-                        }
-                        app.auth_session = Some(s);
-                        app.workspaces = ws;
-                        app.cloud_patches_cursor =
-                            patches.last().map(hedgehog_auth::PatchPageCursor::from_record);
-                        app.cloud_patches = patches;
-                        app.cloud_patches_has_more = has_more_patches;
-                        app.loading_more_patches = false;
-                        app.github_repos = gh_repos;
-                        if app.modal == ModalKind::LoginGate {
-                            app.modal = ModalKind::None;
-                        }
-                        app.refresh_repo_github_prs(cx);
-                    } else if has_cached_session
-                        && app.auth_session.as_ref().is_some_and(|cur| !cur.is_offline_local)
-                    {
-                        // Persisted token expired and could not be refreshed; prompt sign-in.
-                        app.clear_account();
-                        app.modal = ModalKind::LoginGate;
-                    }
+                    app.workspaces = ws;
+                    app.cloud_patches_cursor = patches.last().map(PatchPageCursor::from_record);
+                    app.cloud_patches = patches;
+                    app.cloud_patches_has_more = has_more_patches;
+                    app.loading_more_patches = false;
                     cx.notify();
                 });
             }
         })
         .detach();
 
-        let initial_dark = crate::i18n::AppLanguage::load_dark_mode();
         if initial_dark {
             Theme::change(ThemeMode::Dark, Some(window), cx);
         }
@@ -1644,17 +1502,12 @@ impl GitHedgehogApp {
         let anim_epoch = std::time::Instant::now();
         let status_spinner = cx.new(|_| crate::app_shell::ArcSpinnerView::new(13.0, 2.0, anim_epoch));
         let overlay_spinner = cx.new(|_| crate::app_shell::ArcSpinnerView::new(26.0, 3.0, anim_epoch));
-        let auth_spinner = cx.new(|_| crate::app_shell::ArcSpinnerView::new(28.0, 3.0, anim_epoch));
         let diff_spinner = cx.new(|_| crate::app_shell::ArcSpinnerView::new(22.0, 2.5, anim_epoch));
         let splash_progress = cx.new(|_| crate::app_shell::SplashProgressView::new(188.0, 64.0, anim_epoch));
 
         Self {
             runtime,
-            backend_config,
-            auth_session: cached_session,
-            github_token,
-            github_username,
-            github_repos: Vec::new(),
+            local_store,
             workspaces: Vec::new(),
             cloud_patches: Vec::new(),
             cloud_patches_cursor: None,
@@ -1663,8 +1516,6 @@ impl GitHedgehogApp {
             expanded_patch_id: None,
             expanded_patch_preview: None,
             patch_preview_request: uuid::Uuid::nil(),
-            launchpad_items: Vec::new(),
-            launchpad_filter: None,
             palette: if initial_dark {
                 HedgehogPalette::dark()
             } else {
@@ -1677,7 +1528,7 @@ impl GitHedgehogApp {
             active_repo_idx: 0,
             show_new_tab: false,
             show_terminal: false,
-            modal: initial_modal,
+            modal: ModalKind::None,
             push_tag_scroll_handle: UniformListScrollHandle::new(),
             push_tag_filter_query: String::new(),
             push_tag_filtered_indices: None,
@@ -1688,7 +1539,6 @@ impl GitHedgehogApp {
             toast_seq: 0,
             is_busy: false,
             busy_count: 0,
-            is_signing_in: false,
             busy_label: String::new(),
             overlay_loading_seq: 0,
             overlay_loading_stack: Vec::new(),
@@ -1697,10 +1547,8 @@ impl GitHedgehogApp {
             startup_status: initial_startup_status,
             status_spinner,
             overlay_spinner,
-            auth_spinner,
             diff_spinner,
             splash_progress,
-            auth_attempt_id: 0,
             focus_handle: cx.focus_handle(),
             search_input,
             displayed_search: String::new(),
@@ -1710,7 +1558,6 @@ impl GitHedgehogApp {
             modal_primary_input,
             modal_secondary_input,
             conflict_custom_input,
-            clone_search_input,
             command_palette_input,
             _subscriptions: subscriptions,
         }
@@ -2039,7 +1886,6 @@ impl GitHedgehogApp {
         }
         self.save_open_repos();
         self.ensure_active_terminal_if_visible(cx);
-        self.refresh_repo_github_prs(cx);
         cx.notify();
     }
 
@@ -2101,11 +1947,16 @@ impl GitHedgehogApp {
         }
         if closing_slot || self.open_repos.is_empty() {
             self.restore_active_tab_inputs(window, cx);
-            if !self.open_repos.is_empty() && !self.show_new_tab {
-                self.refresh_repo_github_prs(cx);
-            }
         }
         self.save_open_repos();
+        cx.notify();
+    }
+
+    pub fn close_active_modal(&mut self, cx: &mut Context<Self>) {
+        self.modal = ModalKind::None;
+        self.clear_push_tag_filter_cache();
+        self.stash_preview = None;
+        self.command_palette_selected_idx = 0;
         cx.notify();
     }
 
@@ -2204,16 +2055,6 @@ impl GitHedgehogApp {
                 cx,
             );
         });
-        self.clone_search_input.update(cx, |s, cx| {
-            s.set_placeholder(
-                l.t(
-                    "Search your GitHub repositories (name, owner)...",
-                    "GitHub 저장소 검색 (이름, 소유자)...",
-                ),
-                window,
-                cx,
-            );
-        });
         self.command_palette_input.update(cx, |s, cx| {
             s.set_placeholder(
                 l.t(
@@ -2234,21 +2075,6 @@ impl GitHedgehogApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(modal, ModalKind::CreatePullRequest) && self.github_token.is_none() {
-            let msg = if !self.backend_config.is_backend_configured() {
-                self.language.t(
-                    "Creating GitHub Pull Requests is unavailable in local-only mode.",
-                    "로컬 전용 모드에서는 GitHub Pull Request 생성을 사용할 수 없습니다.",
-                )
-            } else {
-                self.language.t(
-                    "Sign in with GitHub first to create a Pull Request.",
-                    "Pull Request를 생성하려면 먼저 GitHub에 로그인하세요.",
-                )
-            };
-            self.notify_toast(ToastKind::Info, msg, cx);
-            return;
-        }
         let l = self.language;
         let (p1, p2) = match &modal {
             ModalKind::CloneRepo => (
@@ -2339,10 +2165,6 @@ impl GitHedgehogApp {
                 l.t("New commit subject", "새 커밋 제목"),
                 l.t("Optional details...", "추가 정보 (선택 사항)..."),
             ),
-            ModalKind::CreatePullRequest => (
-                l.t("Pull request title", "Pull Request 제목"),
-                l.t("main", "main"),
-            ),
             ModalKind::CreateCloudPatch => (
                 l.t("Patch title", "패치 제목"),
                 l.t("Description (optional)", "설명 (선택 사항)"),
@@ -2391,7 +2213,7 @@ impl GitHedgehogApp {
     pub fn filtered_command_palette_entries(&self, cx: &App) -> Vec<(&'static str, &'static str, bool)> {
         let l = self.language;
         let query = self.command_palette_input.read(cx).value().trim().to_lowercase();
-        let commands: [(&'static str, &'static str, bool); 22] = [
+        let commands: [(&'static str, &'static str, bool); 21] = [
             (
                 "fetch",
                 l.t("Git: Fetch All Remotes", "Git: 모든 원격 Fetch"),
@@ -2491,20 +2313,11 @@ impl GitHedgehogApp {
                 false,
             ),
             (
-                "launchpad",
-                l.t("Navigate: PR & Issues", "이동: PR & 이슈"),
-                false,
-            ),
-            (
                 "patches",
                 l.t("Navigate: Saved Patches", "이동: 저장된 패치"),
                 false,
             ),
-            (
-                "settings",
-                l.t("Navigate: Settings & Accounts", "이동: 설정 및 계정"),
-                false,
-            ),
+            ("settings", l.t("Navigate: Settings", "이동: 설정"), false),
             (
                 "theme",
                 l.t(
@@ -2634,7 +2447,6 @@ impl GitHedgehogApp {
             "open" => self.open_repo_dialog(window, cx),
             "clone" => self.open_clone_modal(window, cx),
             "workspaces" => self.active_main_tab = MainTab::Workspaces,
-            "launchpad" => self.active_main_tab = MainTab::Launchpad,
             "patches" => self.active_main_tab = MainTab::CloudPatches,
             "settings" => self.active_main_tab = MainTab::Settings,
             "theme" => self.toggle_theme(window, cx),
@@ -2742,7 +2554,6 @@ impl GitHedgehogApp {
                 cx,
             ),
             ModalKind::Reword { index } => self.apply_reword(index, &v1, cx),
-            ModalKind::CreatePullRequest => self.create_github_pr(v1, v2, cx),
             ModalKind::CreateCloudPatch => self.publish_cloud_patch(v1, v2, cx),
             ModalKind::CreateWorkspace => self.create_workspace(v1, v2, cx),
             ModalKind::CommandPalette => self.execute_top_command_palette_item(window, cx),
@@ -2758,7 +2569,6 @@ impl GitHedgehogApp {
             || self.modal_primary_input.focus_handle(cx).is_focused(window)
             || self.modal_secondary_input.focus_handle(cx).is_focused(window)
             || self.conflict_custom_input.focus_handle(cx).is_focused(window)
-            || self.clone_search_input.focus_handle(cx).is_focused(window)
             || self.command_palette_input.focus_handle(cx).is_focused(window);
         if shared {
             return true;
@@ -2776,7 +2586,7 @@ impl GitHedgehogApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.show_startup_splash || self.is_signing_in {
+        if self.show_startup_splash {
             return;
         }
         let key = ev.keystroke.key.as_str();
@@ -2788,11 +2598,8 @@ impl GitHedgehogApp {
                 cx.notify();
                 return;
             }
-            if self.modal != ModalKind::None && self.modal != ModalKind::LoginGate {
-                self.modal = ModalKind::None;
-                self.clear_push_tag_filter_cache();
-                self.command_palette_selected_idx = 0;
-                cx.notify();
+            if self.modal != ModalKind::None {
+                self.close_active_modal(cx);
                 return;
             }
             return;
@@ -2826,7 +2633,7 @@ impl GitHedgehogApp {
         }
 
         match key {
-            "k" if !mods.shift && self.modal != ModalKind::LoginGate => {
+            "k" if !mods.shift => {
                 self.open_command_palette(window, cx);
             }
             "`" if !mods.shift && self.modal == ModalKind::None && self.active_repo().is_some() => {
@@ -2870,35 +2677,7 @@ impl GitHedgehogApp {
     // --- Repository Opening / Cloning / Refreshing ---
 
     pub fn open_clone_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clone_search_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
         self.open_input_modal(ModalKind::CloneRepo, "", "", window, cx);
-        if self.github_token.is_some() && self.github_repos.is_empty() {
-            self.refresh_github_repos(cx);
-        }
-    }
-
-    pub fn refresh_github_repos(&mut self, cx: &mut Context<Self>) {
-        let Some(token) = self.github_token.clone() else {
-            return;
-        };
-        let attempt_id = self.auth_attempt_id;
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move { GitHubClient::new().list_repositories(&token).await })
-                .await;
-            if let Ok(Ok(repos)) = res {
-                let _ = this.update(cx, |app, cx| {
-                    if app.auth_attempt_id != attempt_id {
-                        return;
-                    }
-                    app.github_repos = repos;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
     }
 
     pub fn save_open_repos(&self) {
@@ -2910,9 +2689,7 @@ impl GitHedgehogApp {
         crate::i18n::AppLanguage::save_open_repos(&paths, self.active_repo_idx);
     }
 
-    fn add_loaded_tab(&mut self, mut data: LoadedRepoData) {
-        data.engine
-            .set_github_token(self.github_username.clone(), self.github_token.clone());
+    fn add_loaded_tab(&mut self, data: LoadedRepoData) {
         let mut tab = OpenRepoTab::from_loaded(data);
         tab.rebuild_sidebar_rows(&self.sidebar_sections);
         self.open_repos.push(tab);
@@ -2929,9 +2706,6 @@ impl GitHedgehogApp {
             }
             SidebarSectionKind::Submodules => {
                 self.sidebar_sections.submodules = !self.sidebar_sections.submodules
-            }
-            SidebarSectionKind::PullRequests => {
-                self.sidebar_sections.pull_requests = !self.sidebar_sections.pull_requests
             }
             SidebarSectionKind::LfsHooks => {
                 self.sidebar_sections.lfs_hooks = !self.sidebar_sections.lfs_hooks
@@ -2995,7 +2769,6 @@ impl GitHedgehogApp {
                         app.active_main_tab = MainTab::Repository;
                         app.restore_active_tab_inputs(window, cx);
                         app.save_open_repos();
-                        app.refresh_repo_github_prs(cx);
                         app.notify_toast(
                             ToastKind::Success,
                             match app.language {
@@ -3259,7 +3032,6 @@ impl GitHedgehogApp {
                     app.active_main_tab = MainTab::Repository;
                     app.restore_active_tab_inputs(window, cx);
                     app.save_open_repos();
-                    app.refresh_repo_github_prs(cx);
                     let msg = if opened_count > 1 {
                         match app.language {
                             crate::i18n::AppLanguage::En => {
@@ -3399,12 +3171,11 @@ impl GitHedgehogApp {
         self.modal = ModalKind::None;
         self.begin_busy(label, cx);
 
-        let token = self.github_token.clone();
         let rt = Arc::clone(&self.runtime);
         let dest_c = dest.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = rt
-                .spawn_blocking(move || GitEngine::clone_repo(&url, &dest_c, token.as_deref()))
+                .spawn_blocking(move || GitEngine::clone_repo(&url, &dest_c))
                 .await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.end_busy();
@@ -7545,465 +7316,7 @@ impl GitHedgehogApp {
         cx.notify();
     }
 
-    // --- Unified GitHub OAuth Sign-In (App Auth + Cloud Sync + Private Repos) ---
-
-    pub fn cancel_github_sign_in(&mut self, cx: &mut Context<Self>) {
-        self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
-        let cancel_gen = CloudClient::bump_oauth_generation();
-        self.is_signing_in = false;
-        let cfg = self.backend_config.clone();
-        if let Some(ref mut cur) = self.auth_session {
-            cur.session_gen = Some(cancel_gen);
-        }
-        let restore_session = self.auth_session.clone();
-        let rt_cancel = Arc::clone(&self.runtime);
-        rt_cancel.spawn(async move {
-            CloudClient::new(cfg)
-                .cancel_oauth_and_sync_keyring(cancel_gen, restore_session)
-                .await;
-        });
-        self.notify_toast(
-            ToastKind::Info,
-            self.language
-                .t("GitHub sign-in cancelled", "GitHub 로그인이 취소되었습니다"),
-            cx,
-        );
-    }
-
-    pub fn sign_in_with_github(&mut self, cx: &mut Context<Self>) {
-        if self.is_signing_in {
-            return;
-        }
-        if !self.backend_config.is_backend_configured() {
-            self.notify_toast(
-                ToastKind::Info,
-                self.language.t(
-                    "Running in local mode (no sync backend configured). Private repos use SSH keys or Git Credential Manager.",
-                    "중앙 동기화 백엔드가 설정되지 않아 로컬 모드로 실행 중입니다. 비공개 저장소는 SSH 키 또는 Git Credential Manager로 사용할 수 있습니다.",
-                ),
-                cx,
-            );
-            return;
-        }
-        self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
-        let attempt_id = self.auth_attempt_id;
-        let cfg = self.backend_config.clone();
-        self.is_signing_in = true;
-        self.toast = None;
-        cx.notify();
-
-        let rt = Arc::clone(&self.runtime);
-        let ui_options = hedgehog_auth::OAuthCallbackUiOptions {
-            is_dark: self.palette.is_dark,
-            is_korean: self.language == crate::i18n::AppLanguage::Ko,
-            logo_png_bytes: Some(crate::assets::HEDGEHOG_LOGO_PNG_BYTES),
-            on_focus: Some(Arc::new(|| {
-                crate::deeplink::focus_existing_app_window();
-            })),
-        };
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    let cloud = CloudClient::new(cfg);
-                    // Defer Keyring persistence until post-login data finishes AND flow_gen is still current.
-                    let (session, flow_gen) = cloud.sign_in_github_only_checked(ui_options).await?;
-                    let ws = cloud.list_workspaces(&session).await.unwrap_or_default();
-                    let (patches, has_more_patches) = cloud
-                        .list_cloud_patches_after(&session, 50, None)
-                        .await
-                        .unwrap_or_default();
-                    let repos = if let Some(ref tok) = session.github_provider_token {
-                        GitHubClient::new()
-                            .list_repositories(tok)
-                            .await
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    if !cloud.commit_oauth_session_if_current(&session, flow_gen).await? {
-                        anyhow::bail!("GitHub sign-in cancelled");
-                    }
-                    anyhow::Ok((session, ws, patches, has_more_patches, repos))
-                })
-                .await;
-
-            let should_focus = this
-                .update(cx, |app, cx| {
-                    // Ignore stale/superseded sign-in attempts cleanly
-                    if app.auth_attempt_id != attempt_id {
-                        return false;
-                    }
-                    app.is_signing_in = false;
-                    match res {
-                        Ok(Ok((session, ws, patches, has_more_patches, repos))) => {
-                            let uname = session.github_username.clone();
-                            let gh_tok = session.github_provider_token.clone();
-                            let gh_user = if uname.is_empty() {
-                                None
-                            } else {
-                                Some(uname.clone())
-                            };
-                            app.clear_account();
-                            app.github_token = gh_tok.clone();
-                            app.github_username = gh_user.clone();
-                            for r in &mut app.open_repos {
-                                r.engine.set_github_token(gh_user.clone(), gh_tok.clone());
-                            }
-                            app.auth_session = Some(session);
-                            app.workspaces = ws;
-                            app.cloud_patches_cursor =
-                                patches.last().map(hedgehog_auth::PatchPageCursor::from_record);
-                            app.cloud_patches = patches;
-                            app.cloud_patches_has_more = has_more_patches;
-                            app.loading_more_patches = false;
-                            app.github_repos = repos;
-                            app.modal = ModalKind::None;
-                            app.refresh_repo_github_prs(cx);
-                            cx.activate(true);
-                            app.notify_toast(
-                                ToastKind::Success,
-                                match app.language {
-                                    crate::i18n::AppLanguage::En => {
-                                        format!("Signed in with GitHub (@{uname})")
-                                    }
-                                    crate::i18n::AppLanguage::Ko => {
-                                        format!("GitHub(@{uname}) 로그인 완료")
-                                    }
-                                },
-                                cx,
-                            );
-                            true
-                        }
-                        Ok(Err(e)) => {
-                            app.notify_toast(
-                                ToastKind::Error,
-                                format!(
-                                    "{}: {e:#}",
-                                    app.language.t("GitHub sign-in failed", "GitHub 로그인 실패")
-                                ),
-                                cx,
-                            );
-                            false
-                        }
-                        Err(e) => {
-                            app.notify_toast(
-                                ToastKind::Error,
-                                format!("{}: {e}", app.language.t("Auth task error", "인증 작업 오류")),
-                                cx,
-                            );
-                            false
-                        }
-                    }
-                })
-                .unwrap_or(false);
-
-            // Surface the OS window AFTER dropping GPUI's mutable AppCell borrow so synchronous
-            // Win32 WM_ACTIVATE / WM_SETFOCUS messages never cause a re-entrant RefCell panic.
-            if should_focus {
-                std::thread::spawn(|| {
-                    crate::deeplink::focus_existing_app_window();
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn clear_account(&mut self) {
-        self.workspaces.clear();
-        self.cloud_patches.clear();
-        self.cloud_patches_cursor = None;
-        self.cloud_patches_has_more = false;
-        self.loading_more_patches = false;
-        self.expanded_patch_id = None;
-        self.expanded_patch_preview = None;
-        self.patch_preview_request = uuid::Uuid::new_v4();
-        self.auth_session = None;
-        self.github_token = None;
-        self.github_username = None;
-        self.github_repos.clear();
-        self.launchpad_items.clear();
-        let sec = self.sidebar_sections.clone();
-        for r in &mut self.open_repos {
-            r.engine.set_github_token(None, None);
-            r.repo_prs.clear();
-            r.rebuild_sidebar_rows(&sec);
-        }
-    }
-
-    pub fn enter_offline_local_mode(&mut self, cx: &mut Context<Self>) {
-        self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
-        let flow_gen = CloudClient::bump_oauth_generation();
-        self.is_signing_in = false;
-
-        self.clear_account();
-        let attempt_id = self.auth_attempt_id;
-        let session = AuthSession::offline_local();
-        let cfg = self.backend_config.clone();
-        let s_clone = session.clone();
-        self.auth_session = Some(session);
-        self.modal = ModalKind::None;
-
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn(async move |this, cx| {
-            let loaded = rt
-                .spawn(async move {
-                    let cloud = CloudClient::new(cfg);
-                    // Sequentially cancel OAuth and persist offline state under the keyring lock
-                    // so a racing login attempt can never overwrite keyring with a cancelled session.
-                    cloud
-                        .cancel_oauth_and_sync_keyring(flow_gen, Some(s_clone.clone()))
-                        .await;
-                    let ws = cloud.list_workspaces(&s_clone).await.unwrap_or_default();
-                    let (patches, has_more_patches) = cloud
-                        .list_cloud_patches_after(&s_clone, 50, None)
-                        .await
-                        .unwrap_or_default();
-                    (ws, patches, has_more_patches)
-                })
-                .await
-                .ok();
-            if let Some((ws, patches, has_more_patches)) = loaded {
-                let _ = this.update(cx, |app, cx| {
-                    if app.auth_attempt_id != attempt_id {
-                        return;
-                    }
-                    app.workspaces = ws;
-                    app.cloud_patches_cursor =
-                        patches.last().map(hedgehog_auth::PatchPageCursor::from_record);
-                    app.cloud_patches = patches;
-                    app.cloud_patches_has_more = has_more_patches;
-                    app.loading_more_patches = false;
-                    app.notify_toast(
-                        ToastKind::Info,
-                        app.language.t(
-                            "Local offline mode active",
-                            "로컬 오프라인 모드가 활성화되었습니다",
-                        ),
-                        cx,
-                    );
-                });
-            }
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
-        self.auth_attempt_id = self.auth_attempt_id.wrapping_add(1);
-        let flow_gen = CloudClient::bump_oauth_generation();
-        self.is_signing_in = false;
-        let cfg = self.backend_config.clone();
-        let fallback_token = self
-            .auth_session
-            .as_ref()
-            .filter(|s| !s.is_offline_local && !s.access_token.is_empty())
-            .map(|s| s.access_token.clone());
-
-        // Perform all OS Keyring reads/deletes and remote revocation off the UI thread,
-        // serialized under `SESSION_PERSIST_LOCK` with `flow_gen` so an immediate re-login
-        // or offline switch can never race.
-        let rt_out = Arc::clone(&self.runtime);
-        rt_out.spawn(async move {
-            let client = CloudClient::new(cfg);
-            client.sign_out_and_revoke_for_gen(flow_gen, fallback_token).await;
-        });
-
-        self.clear_account();
-        if self.backend_config.is_backend_configured() {
-            self.modal = ModalKind::LoginGate;
-        } else {
-            self.auth_session = Some(AuthSession::offline_local());
-            self.modal = ModalKind::None;
-        }
-        self.notify_toast(
-            ToastKind::Info,
-            self.language.t("Signed out", "로그아웃되었습니다"),
-            cx,
-        );
-    }
-
-    pub fn refresh_repo_github_prs(&mut self, cx: &mut Context<Self>) {
-        let Some(token) = self.github_token.clone() else {
-            return;
-        };
-        let Some((target_root, owner, repo_name)) = self.active_repo().and_then(|r| {
-            r.github_owner_repo()
-                .map(|(o, n)| (r.engine.repo_path.clone(), o, n))
-        }) else {
-            return;
-        };
-
-        let attempt_id = self.auth_attempt_id;
-        let rt = Arc::clone(&self.runtime);
-        let full = format!("{owner}/{repo_name}");
-        cx.spawn(async move |this, cx| {
-            let fetched = rt
-                .spawn(async move {
-                    let gh = GitHubClient::new();
-                    let prs = gh
-                        .list_pull_requests(&token, &owner, &repo_name)
-                        .await
-                        .unwrap_or_default();
-                    let issues = gh
-                        .list_issues(&token, &owner, &repo_name)
-                        .await
-                        .unwrap_or_default();
-                    (prs, issues)
-                })
-                .await
-                .ok();
-
-            if let Some((prs, issues)) = fetched {
-                let _ = this.update(cx, |app, cx| {
-                    if app.auth_attempt_id != attempt_id {
-                        return;
-                    }
-                    let mut items = Vec::new();
-                    let mut repo_prs = Vec::new();
-                    for pr in prs {
-                        let item = LaunchpadItem {
-                            id: format!("gh-pr-{}", pr.number),
-                            provider: ProviderKind::GitHub,
-                            is_pr: true,
-                            repo_full_name: full.clone(),
-                            number: format!("#{}", pr.number),
-                            title: pr.title,
-                            author: pr.user.login,
-                            status: if pr.draft.unwrap_or(false) {
-                                "Draft".into()
-                            } else {
-                                pr.state
-                            },
-                            head_branch: Some(pr.head.branch_name),
-                            base_branch: Some(pr.base.branch_name),
-                            web_url: pr.html_url,
-                            updated_at: pr.updated_at,
-                        };
-                        repo_prs.push(item.clone());
-                        items.push(item);
-                    }
-                    for iss in issues {
-                        items.push(LaunchpadItem {
-                            id: format!("gh-issue-{}", iss.number),
-                            provider: ProviderKind::GitHub,
-                            is_pr: false,
-                            repo_full_name: full.clone(),
-                            number: format!("#{}", iss.number),
-                            title: iss.title,
-                            author: iss.user.login,
-                            status: iss.state,
-                            head_branch: None,
-                            base_branch: None,
-                            web_url: iss.html_url,
-                            updated_at: iss.updated_at,
-                        });
-                    }
-                    let sec = app.sidebar_sections.clone();
-                    if let Some(r) = app
-                        .open_repos
-                        .iter_mut()
-                        .find(|r| r.engine.repo_path == target_root)
-                    {
-                        r.repo_prs = repo_prs;
-                        r.rebuild_sidebar_rows(&sec);
-                    }
-                    if app
-                        .active_repo()
-                        .is_some_and(|r| r.engine.repo_path == target_root)
-                    {
-                        app.launchpad_items = items;
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub fn create_github_pr(&mut self, title: String, base: String, cx: &mut Context<Self>) {
-        let Some(token) = self.github_token.clone() else {
-            self.notify_toast(
-                ToastKind::Error,
-                self.language
-                    .t("Connect GitHub first", "먼저 GitHub에 로그인해 주세요"),
-                cx,
-            );
-            return;
-        };
-        let Some(repo) = self.active_repo() else {
-            return;
-        };
-        let Some((owner, repo_name)) = repo.github_owner_repo() else {
-            self.notify_toast(
-                ToastKind::Error,
-                self.language.t(
-                    "Current repository has no GitHub remote",
-                    "현재 저장소에 GitHub 원격 저장소가 없습니다",
-                ),
-                cx,
-            );
-            return;
-        };
-        let head = repo.summary.head_branch.clone().unwrap_or_else(|| "main".into());
-        let base = if base.trim().is_empty() {
-            "main".into()
-        } else {
-            base.trim().to_string()
-        };
-
-        self.modal = ModalKind::None;
-        self.begin_busy(
-            self.language.t(
-                "Creating GitHub Pull Request...",
-                "GitHub Pull Request 생성 중...",
-            ),
-            cx,
-        );
-
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    GitHubClient::new()
-                        .create_pull_request(&token, &owner, &repo_name, &title, "", &head, &base)
-                        .await
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.end_busy();
-                match res {
-                    Ok(Ok(pr)) => {
-                        app.refresh_repo_github_prs(cx);
-                        app.notify_toast(
-                            ToastKind::Success,
-                            match app.language {
-                                crate::i18n::AppLanguage::En => {
-                                    format!("Created PR #{}: {}", pr.number, pr.title)
-                                }
-                                crate::i18n::AppLanguage::Ko => {
-                                    format!("PR #{} 생성 완료: {}", pr.number, pr.title)
-                                }
-                            },
-                            cx,
-                        );
-                    }
-                    Ok(Err(e)) => app.notify_toast(
-                        ToastKind::Error,
-                        format!("{}: {e}", app.language.t("PR error", "PR 생성 오류")),
-                        cx,
-                    ),
-                    Err(e) => app.notify_toast(
-                        ToastKind::Error,
-                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
-                        cx,
-                    ),
-                }
-            });
-        })
-        .detach();
-    }
-
-    // --- Workspaces & Cloud Patches ---
+    // --- Local Workspaces & Saved Patches ---
 
     pub fn create_workspace(&mut self, name: String, desc: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
@@ -8018,10 +7331,6 @@ impl GitHedgehogApp {
             );
             return;
         }
-        let session = self
-            .auth_session
-            .clone()
-            .unwrap_or_else(AuthSession::offline_local);
         let repo_paths: Vec<String> = self
             .open_repos
             .iter()
@@ -8029,50 +7338,42 @@ impl GitHedgehogApp {
             .collect();
         let ws = WorkspaceRecord {
             id: uuid::Uuid::new_v4().to_string(),
-            user_id: session.user_id.clone(),
+            user_id: LOCAL_USER_ID.to_string(),
             name: name.clone(),
             description: desc,
             repo_paths,
             updated_at: chrono::Utc::now().timestamp(),
         };
         self.modal = ModalKind::None;
-        let attempt_id = self.auth_attempt_id;
-        let local = session.is_offline_local;
-        let cfg = self.backend_config.clone();
+        let store = self.local_store.clone();
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move {
-                    let client = CloudClient::new(cfg);
-                    let fresh = client.ensure_fresh_session(&session).await?;
-                    client.save_workspace(&fresh, &ws).await?;
-                    anyhow::Ok((ws, fresh))
+                .spawn_blocking(move || {
+                    store.save_workspace(ws.clone())?;
+                    anyhow::Ok(ws)
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.auth_attempt_id != attempt_id {
-                    return;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(saved)) => {
+                    app.workspaces.insert(0, saved);
+                    app.notify_toast(
+                        ToastKind::Success,
+                        app.language
+                            .t("Workspace saved locally", "이 기기에 워크스페이스를 저장했습니다"),
+                        cx,
+                    );
                 }
-                match res {
-                    Ok(Ok((saved, fresh))) => {
-                        if !local {
-                            app.auth_session = Some(fresh);
-                        }
-                        app.workspaces.insert(0, saved);
-                        let msg = if local {
-                            app.language
-                                .t("Workspace saved locally", "이 기기에 워크스페이스를 저장했습니다")
-                        } else {
-                            app.language.t(
-                                "Workspace saved to your account",
-                                "계정에 워크스페이스를 저장했습니다",
-                            )
-                        };
-                        app.notify_toast(ToastKind::Success, msg, cx);
-                    }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cloud sync error: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
-                }
+                Ok(Err(e)) => app.notify_toast(
+                    ToastKind::Error,
+                    format!("{}: {e}", app.language.t("Save error", "저장 오류")),
+                    cx,
+                ),
+                Err(e) => app.notify_toast(
+                    ToastKind::Error,
+                    format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                    cx,
+                ),
             });
         })
         .detach();
@@ -8111,53 +7412,37 @@ impl GitHedgehogApp {
                 .collect();
         }
         ws.updated_at = chrono::Utc::now().timestamp();
-        let session = self
-            .auth_session
-            .clone()
-            .unwrap_or_else(AuthSession::offline_local);
         self.modal = ModalKind::None;
-        let attempt_id = self.auth_attempt_id;
-        let local = session.is_offline_local;
-        let cfg = self.backend_config.clone();
+        let store = self.local_store.clone();
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move {
-                    let client = CloudClient::new(cfg);
-                    let fresh = client.ensure_fresh_session(&session).await?;
-                    client.save_workspace(&fresh, &ws).await?;
-                    anyhow::Ok((ws, fresh))
+                .spawn_blocking(move || {
+                    store.save_workspace(ws.clone())?;
+                    anyhow::Ok(ws)
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.auth_attempt_id != attempt_id {
-                    return;
-                }
-                match res {
-                    Ok(Ok((saved, fresh))) => {
-                        if !local {
-                            app.auth_session = Some(fresh);
-                        }
-                        if let Some(existing) = app.workspaces.iter_mut().find(|w| w.id == saved.id) {
-                            *existing = saved;
-                        }
-                        app.notify_toast(
-                            ToastKind::Success,
-                            app.language.t("Workspace updated", "워크스페이스를 수정했습니다"),
-                            cx,
-                        );
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(saved)) => {
+                    if let Some(existing) = app.workspaces.iter_mut().find(|w| w.id == saved.id) {
+                        *existing = saved;
                     }
-                    Ok(Err(e)) => app.notify_toast(
-                        ToastKind::Error,
-                        format!("{}: {e}", app.language.t("Cloud sync error", "동기화 오류")),
+                    app.notify_toast(
+                        ToastKind::Success,
+                        app.language.t("Workspace updated", "워크스페이스를 수정했습니다"),
                         cx,
-                    ),
-                    Err(e) => app.notify_toast(
-                        ToastKind::Error,
-                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
-                        cx,
-                    ),
+                    );
                 }
+                Ok(Err(e)) => app.notify_toast(
+                    ToastKind::Error,
+                    format!("{}: {e}", app.language.t("Save error", "저장 오류")),
+                    cx,
+                ),
+                Err(e) => app.notify_toast(
+                    ToastKind::Error,
+                    format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                    cx,
+                ),
             });
         })
         .detach();
@@ -8169,8 +7454,6 @@ impl GitHedgehogApp {
         };
         let paths = ws.repo_paths.clone();
         let paths_for_refresh = paths.clone();
-        let gh_u = self.github_username.clone();
-        let gh_t = self.github_token.clone();
         self.begin_busy(
             match self.language {
                 crate::i18n::AppLanguage::En => format!("Batch fetching {} repos...", paths.len()),
@@ -8187,11 +7470,10 @@ impl GitHedgehogApp {
                 .spawn_blocking(move || {
                     let mut ok = 0usize;
                     for p in paths {
-                        if let Ok(mut eng) = GitEngine::open(&p) {
-                            eng.set_github_token(gh_u.clone(), gh_t.clone());
-                            if eng.fetch_all().is_ok() {
-                                ok += 1;
-                            }
+                        if let Ok(eng) = GitEngine::open(&p)
+                            && eng.fetch_all().is_ok()
+                        {
+                            ok += 1;
                         }
                     }
                     ok
@@ -8242,29 +7524,19 @@ impl GitHedgehogApp {
 
         let id = uuid::Uuid::new_v4().to_string();
         let share_code = format!("HEDGE-{}", id[..8].to_uppercase());
-        let session = self
-            .auth_session
-            .clone()
-            .unwrap_or_else(AuthSession::offline_local);
+        let store = self.local_store.clone();
 
         self.modal = ModalKind::None;
-        let attempt_id = self.auth_attempt_id;
-        let local = session.is_offline_local;
-        let cfg = self.backend_config.clone();
         self.begin_busy(self.language.t("Saving patch...", "패치를 저장하는 중..."), cx);
         let rt = Arc::clone(&self.runtime);
-        let rt_inner = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move {
-                    let patch_content = rt_inner
-                        .spawn_blocking(move || engine.export_wip_patch())
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Export task error: {e}"))??;
+                .spawn_blocking(move || {
+                    let patch_content = engine.export_wip_patch()?;
                     if patch_content.trim().is_empty() {
                         anyhow::bail!("No working-tree diff to save as a patch");
                     }
-                    let record = CloudPatchRecord {
+                    let mut record = CloudPatchRecord {
                         id,
                         share_code,
                         title: if title.trim().is_empty() {
@@ -8275,41 +7547,39 @@ impl GitHedgehogApp {
                         description: desc,
                         repo_name,
                         base_branch,
-                        author_id: session.user_id.clone(),
-                        author_email: session.email.clone(),
+                        author_id: LOCAL_USER_ID.to_string(),
+                        author_email: "local@git-hedgehog.app".into(),
                         patch_content,
                         created_at: chrono::Utc::now().timestamp(),
                     };
-                    let client = CloudClient::new(cfg);
-                    let fresh = client.ensure_fresh_session(&session).await?;
-                    client.create_cloud_patch(&fresh, &record).await?;
-                    anyhow::Ok((record, fresh))
+                    store.save_patch(record.clone())?;
+                    // Keep list state metadata-only so large patch bodies are not pinned in RAM.
+                    record.patch_content.clear();
+                    anyhow::Ok(record)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                if app.auth_attempt_id != attempt_id {
-                    return;
-                }
                 match res {
-                    Ok(Ok((saved, fresh))) => {
-                        if !local {
-                            app.auth_session = Some(fresh);
-                        }
+                    Ok(Ok(saved)) => {
                         app.cloud_patches.insert(0, saved);
-                        let msg = if local {
+                        app.notify_toast(
+                            ToastKind::Success,
                             app.language
-                                .t("Patch saved locally", "이 기기에 패치를 저장했습니다")
-                        } else {
-                            app.language.t(
-                                "Private patch saved to your account",
-                                "계정에 비공개 패치를 저장했습니다",
-                            )
-                        };
-                        app.notify_toast(ToastKind::Success, msg, cx);
+                                .t("Patch saved locally", "이 기기에 패치를 저장했습니다"),
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Cloud sync error: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Save error", "저장 오류")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
@@ -8317,16 +7587,7 @@ impl GitHedgehogApp {
     }
 
     pub fn apply_cloud_patch(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(patch) = self
-            .cloud_patches
-            .get(idx)
-            .filter(|p| {
-                self.auth_session
-                    .as_ref()
-                    .is_some_and(|s| p.author_id == s.user_id)
-            })
-            .cloned()
-        else {
+        let Some(patch) = self.cloud_patches.get(idx).cloned() else {
             return;
         };
         let Some(repo) = self.active_repo() else {
@@ -8346,48 +7607,29 @@ impl GitHedgehogApp {
         let cached_content = patch.patch_content;
         let title = patch.title;
         let code = patch.share_code;
-        let session = self
-            .auth_session
-            .clone()
-            .unwrap_or_else(AuthSession::offline_local);
-        let cfg = self.backend_config.clone();
-        let local = session.is_offline_local;
-        let attempt_id = self.auth_attempt_id;
+        let store = self.local_store.clone();
         self.begin_busy(self.language.t("Applying patch...", "패치 적용 중..."), cx);
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move {
-                    let (content, refreshed_session) = if !cached_content.is_empty() {
-                        (cached_content, None)
+                .spawn_blocking(move || {
+                    let content = if !cached_content.is_empty() {
+                        cached_content
                     } else {
-                        let client = CloudClient::new(cfg);
-                        let fresh = client.ensure_fresh_session(&session).await?;
-                        let fetched = client.get_cloud_patch_content(&fresh, &patch_id).await?;
-                        (fetched, Some(fresh))
+                        store.read_patch_body(&patch_id)?
                     };
-                    tokio::task::spawn_blocking(move || {
-                        engine.apply_patch_for_head(
-                            &content,
-                            expected_branch.as_deref(),
-                            expected_head_oid.as_deref(),
-                        )
-                    })
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Apply task join error: {e}"))??;
-                    anyhow::Ok(refreshed_session)
+                    engine.apply_patch_for_head(
+                        &content,
+                        expected_branch.as_deref(),
+                        expected_head_oid.as_deref(),
+                    )?;
+                    anyhow::Ok(())
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
                 match res {
-                    Ok(Ok(refreshed_session)) => {
-                        if !local
-                            && app.auth_attempt_id == attempt_id
-                            && let Some(fresh) = refreshed_session
-                        {
-                            app.auth_session = Some(fresh);
-                        }
+                    Ok(Ok(())) => {
                         app.refresh_repo_by_path(&root, cx);
                         app.notify_toast(
                             ToastKind::Success,
@@ -8432,193 +7674,6 @@ impl GitHedgehogApp {
         }
     }
 
-    fn resolve_open_repo_for_github(
-        &self,
-        repo_full_name: &str,
-    ) -> std::result::Result<usize, GithubRepoTabMatchError> {
-        let open_names: Vec<Option<String>> = self
-            .open_repos
-            .iter()
-            .map(|r| r.github_owner_repo().map(|(o, n)| format!("{o}/{n}")))
-            .collect();
-        let active_idx = if self.show_new_tab {
-            None
-        } else {
-            Some(self.active_repo_idx)
-        };
-        resolve_github_repo_tab_index(&open_names, active_idx, repo_full_name)
-    }
-
-    pub fn checkout_pull_request_for_repo(
-        &mut self,
-        pr_number_str: &str,
-        fallback_branch: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(repo) = self.active_repo() else {
-            return;
-        };
-        let Some(pr_number) = parse_pr_number(pr_number_str) else {
-            if let Some(br) = fallback_branch {
-                self.checkout_ref(br, cx);
-            }
-            return;
-        };
-        let Some(remote) = repo
-            .github_remote_name()
-            .or_else(|| repo.remotes.first().map(|r| r.name.clone()))
-        else {
-            self.notify_toast(
-                ToastKind::Error,
-                self.language.t(
-                    "No remote configured for this repository.",
-                    "이 저장소에 연결된 원격 저장소가 없습니다.",
-                ),
-                cx,
-            );
-            return;
-        };
-        let engine = repo.engine.clone();
-        let root = repo.engine.repo_path.clone();
-        self.begin_busy(
-            match self.language {
-                crate::i18n::AppLanguage::En => format!("Checking out PR #{pr_number}..."),
-                crate::i18n::AppLanguage::Ko => format!("PR #{pr_number} 체크아웃 중..."),
-            },
-            cx,
-        );
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn_blocking(move || engine.checkout_pull_request(&remote, pr_number))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.end_busy();
-                app.refresh_repo_by_path(&root, cx);
-                match res {
-                    Ok(Ok(local_branch)) => app.notify_toast(
-                        ToastKind::Success,
-                        match app.language {
-                            crate::i18n::AppLanguage::En => {
-                                format!("Checked out PR #{pr_number} onto '{local_branch}'")
-                            }
-                            crate::i18n::AppLanguage::Ko => {
-                                format!("PR #{pr_number}을(를) '{local_branch}' 브랜치로 체크아웃했습니다")
-                            }
-                        },
-                        cx,
-                    ),
-                    Ok(Err(e)) => app.notify_toast(
-                        ToastKind::Error,
-                        format!(
-                            "{}: {e}",
-                            app.language.t("PR checkout failed", "PR 체크아웃 실패")
-                        ),
-                        cx,
-                    ),
-                    Err(e) => app.notify_toast(
-                        ToastKind::Error,
-                        format!(
-                            "{}: {e}",
-                            app.language.t("PR checkout task error", "PR 체크아웃 작업 오류")
-                        ),
-                        cx,
-                    ),
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn launchpad_checkout_pr_branch(
-        &mut self,
-        repo_full_name: &str,
-        pr_number_str: &str,
-        branch: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let idx = match self.resolve_open_repo_for_github(repo_full_name) {
-            Ok(i) => i,
-            Err(GithubRepoTabMatchError::NotOpen) => {
-                self.notify_toast(
-                    ToastKind::Error,
-                    match self.language {
-                        crate::i18n::AppLanguage::En => {
-                            format!("Repository '{repo_full_name}' is not open. Open it in a tab first.")
-                        }
-                        crate::i18n::AppLanguage::Ko => {
-                            format!("'{repo_full_name}' 저장소가 열려 있지 않습니다. 먼저 해당 저장소 탭을 열어 주세요.")
-                        }
-                    },
-                    cx,
-                );
-                return;
-            }
-            Err(GithubRepoTabMatchError::AmbiguousWorktrees(count)) => {
-                self.notify_toast(
-                    ToastKind::Error,
-                    match self.language {
-                        crate::i18n::AppLanguage::En => format!(
-                            "{count} tabs/worktrees are open for '{repo_full_name}'. Select the target worktree tab first."
-                        ),
-                        crate::i18n::AppLanguage::Ko => format!(
-                            "'{repo_full_name}' 저장소의 탭/작업 트리가 {count}개 열려 있습니다. 대상 작업 트리 탭을 먼저 선택하세요."
-                        ),
-                    },
-                    cx,
-                );
-                return;
-            }
-        };
-        self.select_repo_tab(idx, window, cx);
-        self.checkout_pull_request_for_repo(pr_number_str, Some(branch), cx);
-    }
-
-    pub fn launchpad_create_issue_branch(
-        &mut self,
-        repo_full_name: &str,
-        branch: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let idx = match self.resolve_open_repo_for_github(repo_full_name) {
-            Ok(i) => i,
-            Err(GithubRepoTabMatchError::NotOpen) => {
-                self.notify_toast(
-                    ToastKind::Error,
-                    match self.language {
-                        crate::i18n::AppLanguage::En => {
-                            format!("Repository '{repo_full_name}' is not open. Open it in a tab first.")
-                        }
-                        crate::i18n::AppLanguage::Ko => {
-                            format!("'{repo_full_name}' 저장소가 열려 있지 않습니다. 먼저 해당 저장소 탭을 열어 주세요.")
-                        }
-                    },
-                    cx,
-                );
-                return;
-            }
-            Err(GithubRepoTabMatchError::AmbiguousWorktrees(count)) => {
-                self.notify_toast(
-                    ToastKind::Error,
-                    match self.language {
-                        crate::i18n::AppLanguage::En => format!(
-                            "{count} tabs/worktrees are open for '{repo_full_name}'. Select the target worktree tab first."
-                        ),
-                        crate::i18n::AppLanguage::Ko => format!(
-                            "'{repo_full_name}' 저장소의 탭/작업 트리가 {count}개 열려 있습니다. 대상 작업 트리 탭을 먼저 선택하세요."
-                        ),
-                    },
-                    cx,
-                );
-                return;
-            }
-        };
-        self.select_repo_tab(idx, window, cx);
-        self.create_branch(branch, None, cx);
-    }
-
     pub fn toggle_cloud_patch_preview(&mut self, patch_id: String, cx: &mut Context<Self>) {
         if self.expanded_patch_id.as_deref() == Some(patch_id.as_str()) {
             self.expanded_patch_id = None;
@@ -8645,32 +7700,18 @@ impl GitHedgehogApp {
         });
         cx.notify();
 
-        let session = self
-            .auth_session
-            .clone()
-            .unwrap_or_else(AuthSession::offline_local);
-        let cfg = self.backend_config.clone();
-        let local = session.is_offline_local;
-        let attempt_id = self.auth_attempt_id;
+        let store = self.local_store.clone();
         let patch_id_fetch = patch_id.clone();
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move {
-                    let (content, refreshed_session) = if !cached_content.is_empty() {
-                        (cached_content, None)
+                .spawn_blocking(move || {
+                    let content = if !cached_content.is_empty() {
+                        cached_content
                     } else {
-                        let client = CloudClient::new(cfg);
-                        let fresh = client.ensure_fresh_session(&session).await?;
-                        let fetched = client.get_cloud_patch_content(&fresh, &patch_id_fetch).await?;
-                        (fetched, Some(fresh))
+                        store.read_patch_body(&patch_id_fetch)?
                     };
-                    let preview = tokio::task::spawn_blocking(move || {
-                        hedgehog_core::git_exec::build_cloud_patch_preview(&content, 200)
-                    })
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Preview decode join error: {e}"))?;
-                    anyhow::Ok((preview, refreshed_session))
+                    anyhow::Ok(hedgehog_core::git_exec::build_cloud_patch_preview(&content, 200))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -8680,13 +7721,7 @@ impl GitHedgehogApp {
                     return;
                 }
                 match res {
-                    Ok(Ok((p, refreshed_session))) => {
-                        if !local
-                            && app.auth_attempt_id == attempt_id
-                            && let Some(fresh) = refreshed_session
-                        {
-                            app.auth_session = Some(fresh);
-                        }
+                    Ok(Ok(p)) => {
                         let shared_lines: Arc<[SharedString]> =
                             p.lines.iter().cloned().map(SharedString::from).collect();
                         app.expanded_patch_preview = Some(CloudPatchPreviewState {
@@ -8726,46 +7761,25 @@ impl GitHedgehogApp {
         if self.loading_more_patches || !self.cloud_patches_has_more {
             return;
         }
-        let session = self
-            .auth_session
+        let store = self.local_store.clone();
+        let cursor = self
+            .cloud_patches_cursor
             .clone()
-            .unwrap_or_else(AuthSession::offline_local);
-        let local = session.is_offline_local;
-        let cfg = self.backend_config.clone();
-        let attempt_id = self.auth_attempt_id;
-        let cursor = self.cloud_patches_cursor.clone().or_else(|| {
-            self.cloud_patches
-                .last()
-                .map(hedgehog_auth::PatchPageCursor::from_record)
-        });
+            .or_else(|| self.cloud_patches.last().map(PatchPageCursor::from_record));
         self.loading_more_patches = true;
         cx.notify();
 
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move {
-                    let client = CloudClient::new(cfg);
-                    let fresh = client.ensure_fresh_session(&session).await?;
-                    let (page, has_more) = client
-                        .list_cloud_patches_after(&fresh, 50, cursor.as_ref())
-                        .await?;
-                    anyhow::Ok((page, has_more, fresh))
-                })
+                .spawn_blocking(move || store.list_patches_after(cursor.as_ref(), 50))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.auth_attempt_id != attempt_id {
-                    return;
-                }
                 app.loading_more_patches = false;
                 match res {
-                    Ok(Ok((page, has_more, fresh))) => {
-                        if !local {
-                            app.auth_session = Some(fresh);
-                        }
+                    Ok(Ok((page, has_more))) => {
                         if let Some(last) = page.last() {
-                            app.cloud_patches_cursor =
-                                Some(hedgehog_auth::PatchPageCursor::from_record(last));
+                            app.cloud_patches_cursor = Some(PatchPageCursor::from_record(last));
                         }
                         let existing_ids: std::collections::HashSet<String> =
                             app.cloud_patches.iter().map(|p| p.id.clone()).collect();
@@ -8806,39 +7820,25 @@ impl GitHedgehogApp {
 
     pub fn confirm_cloud_delete(&mut self, is_workspace: bool, id: String, cx: &mut Context<Self>) {
         self.modal = ModalKind::None;
-        let session = self
-            .auth_session
-            .clone()
-            .unwrap_or_else(AuthSession::offline_local);
-        let cfg = self.backend_config.clone();
-        let attempt_id = self.auth_attempt_id;
+        let store = self.local_store.clone();
         let id_del = id.clone();
         self.begin_busy(self.language.t("Deleting...", "삭제 중..."), cx);
-        let local = session.is_offline_local;
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move {
-                    let client = CloudClient::new(cfg);
-                    let fresh = client.ensure_fresh_session(&session).await?;
+                .spawn_blocking(move || {
                     if is_workspace {
-                        client.delete_workspace(&fresh, &id_del).await?;
+                        store.delete_workspace(&id_del)?;
                     } else {
-                        client.delete_cloud_patch(&fresh, &id_del).await?;
+                        store.delete_patch(&id_del)?;
                     }
-                    anyhow::Ok(fresh)
+                    anyhow::Ok(())
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                if app.auth_attempt_id != attempt_id {
-                    return;
-                }
                 match res {
-                    Ok(Ok(fresh)) => {
-                        if !local {
-                            app.auth_session = Some(fresh);
-                        }
+                    Ok(Ok(())) => {
                         if is_workspace {
                             app.workspaces.retain(|w| w.id != id);
                             app.notify_toast(
@@ -8860,51 +7860,20 @@ impl GitHedgehogApp {
                             );
                         }
                     }
-                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Delete failed: {e}"), cx),
-                    Err(e) => app.notify_toast(ToastKind::Error, format!("Task error: {e}"), cx),
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Delete failed", "삭제 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    ),
                 }
             });
         })
         .detach();
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GithubRepoTabMatchError {
-    NotOpen,
-    AmbiguousWorktrees(usize),
-}
-
-fn resolve_github_repo_tab_index(
-    open_repo_names: &[Option<String>],
-    active_idx: Option<usize>,
-    repo_full_name: &str,
-) -> std::result::Result<usize, GithubRepoTabMatchError> {
-    let expected = repo_full_name.trim();
-    if expected.is_empty() {
-        return Err(GithubRepoTabMatchError::NotOpen);
-    }
-    if let Some(active) = active_idx
-        && open_repo_names
-            .get(active)
-            .and_then(|name| name.as_deref())
-            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
-    {
-        return Ok(active);
-    }
-    let matches: Vec<usize> = open_repo_names
-        .iter()
-        .enumerate()
-        .filter_map(|(i, name)| {
-            name.as_deref()
-                .filter(|n| n.eq_ignore_ascii_case(expected))
-                .map(|_| i)
-        })
-        .collect();
-    match matches.as_slice() {
-        [] => Err(GithubRepoTabMatchError::NotOpen),
-        [only] => Ok(*only),
-        many => Err(GithubRepoTabMatchError::AmbiguousWorktrees(many.len())),
     }
 }
 
@@ -9328,32 +8297,6 @@ mod tests {
         assert_ne!(
             fp_empty, fp_with_stash,
             "creating a stash must invalidate history_fingerprint so the commit graph refreshes"
-        );
-    }
-
-    #[test]
-    fn github_repo_tab_resolution_respects_active_worktree_and_rejects_ambiguity() {
-        use super::{GithubRepoTabMatchError, resolve_github_repo_tab_index};
-
-        let tabs = vec![
-            Some("acme/other".to_string()),
-            Some("acme/app".to_string()),
-            Some("acme/app".to_string()),
-        ];
-
-        // When worktree tab #2 is active, PR actions target tab #2 (not tab #1).
-        assert_eq!(resolve_github_repo_tab_index(&tabs, Some(2), "acme/app"), Ok(2));
-        // When another repo (#0) is active and 2 worktrees of `acme/app` exist, fail safely instead of guessing.
-        assert_eq!(
-            resolve_github_repo_tab_index(&tabs, Some(0), "acme/app"),
-            Err(GithubRepoTabMatchError::AmbiguousWorktrees(2))
-        );
-        // Unique match resolves even when inactive.
-        assert_eq!(resolve_github_repo_tab_index(&tabs, Some(1), "ACME/OTHER"), Ok(0));
-        // Missing repo returns NotOpen.
-        assert_eq!(
-            resolve_github_repo_tab_index(&tabs, Some(0), "acme/missing"),
-            Err(GithubRepoTabMatchError::NotOpen)
         );
     }
 
