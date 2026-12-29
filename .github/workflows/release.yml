@@ -179,7 +179,7 @@ jobs:
           $verifyFailed = $false
           $uninstallErr = $null
           try {
-            foreach ($expected in @("git-hedgehog.exe", "LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt", "README.md")) {
+            foreach ($expected in @("git-hedgehog.exe", "LICENSE", "NOTICE", "PRIVACY.md", "THIRD-PARTY-LICENSES.txt", "README.md")) {
               if (-not (Test-Path (Join-Path $dest $expected))) {
                 throw "Installed directory is missing $expected"
               }
@@ -288,7 +288,7 @@ jobs:
           cp target/release/git-hedgehog "${STAGE}/bin/"
           cp assets/packaging/linux/git-hedgehog.desktop "${STAGE}/share/applications/"
           cp assets/icons/app-icon.png "${STAGE}/share/icons/hicolor/512x512/apps/git-hedgehog.png"
-          cp LICENSE NOTICE dist/THIRD-PARTY-LICENSES.txt README.md "${STAGE}/"
+          cp LICENSE NOTICE PRIVACY.md dist/THIRD-PARTY-LICENSES.txt README.md "${STAGE}/"
           tar -czf "dist/GitHedgehog-${VER}-${OS_SLUG}-x86_64.tar.gz" -C dist "$(basename "${STAGE}")"
 
           # 2. Native .deb installer
@@ -304,6 +304,7 @@ jobs:
           install -m 0644 assets/icons/app-icon.png "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/git-hedgehog.png"
           install -m 0644 LICENSE "${DEB_ROOT}/usr/share/doc/git-hedgehog/LICENSE"
           install -m 0644 NOTICE "${DEB_ROOT}/usr/share/doc/git-hedgehog/NOTICE"
+          install -m 0644 PRIVACY.md "${DEB_ROOT}/usr/share/doc/git-hedgehog/PRIVACY.md"
           install -m 0644 dist/THIRD-PARTY-LICENSES.txt "${DEB_ROOT}/usr/share/doc/git-hedgehog/THIRD-PARTY-LICENSES.txt"
           cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
           Package: git-hedgehog
@@ -369,8 +370,10 @@ jobs:
           test "$(git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
           # Verify startup resilience even if CA certificates are absent on minimal hosts.
           test "$(SSL_CERT_FILE=/nonexistent/ca.crt SSL_CERT_DIR=/nonexistent git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
+          test -s /usr/share/doc/git-hedgehog/PRIVACY.md
           test -s /usr/share/doc/git-hedgehog/THIRD-PARTY-LICENSES.txt
           tar -xzf GitHedgehog-*-x86_64.tar.gz
+          test -s ./git-hedgehog-*/PRIVACY.md
           test -s ./git-hedgehog-*/THIRD-PARTY-LICENSES.txt
           test "$(./git-hedgehog-*/bin/git-hedgehog --version)" = "git-hedgehog $VERSION"
           test "$(./git-hedgehog-*/bin/git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
@@ -464,7 +467,7 @@ jobs:
             python3 scripts/generate-third-party-licenses.py \
               --filter-platform "${TARGET}" \
               --output "dist/THIRD-PARTY-LICENSES-${ARCH}.txt"
-            cp LICENSE NOTICE "$APP/Contents/Resources/"
+            cp LICENSE NOTICE PRIVACY.md "$APP/Contents/Resources/"
             cp "dist/THIRD-PARTY-LICENSES-${ARCH}.txt" "$APP/Contents/Resources/THIRD-PARTY-LICENSES.txt"
             cp "dist/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
@@ -516,6 +519,7 @@ jobs:
               echo "::error::Invalid CFBundleVersion: '$ACTUAL_BUILD' (expected '$BUILD_NUM', max 3 integer segments)"
               exit 1
             fi
+            test -s "$UNPACKED/Contents/Resources/PRIVACY.md"
             test -s "$UNPACKED/Contents/Resources/THIRD-PARTY-LICENSES.txt"
             codesign --verify --deep --strict "$UNPACKED"
             if [[ "$IS_NOTARIZED" == "true" ]]; then
@@ -566,6 +570,7 @@ jobs:
           ditto -x -k "$ZIP" "$VERIFY_DIR"
           UNPACKED="$VERIFY_DIR/GitHedgehog.app"
           plutil -lint "$UNPACKED/Contents/Info.plist"
+          test -s "$UNPACKED/Contents/Resources/PRIVACY.md"
           test -s "$UNPACKED/Contents/Resources/THIRD-PARTY-LICENSES.txt"
           codesign --verify --deep --strict "$UNPACKED"
           BIN="$UNPACKED/Contents/MacOS/git-hedgehog"

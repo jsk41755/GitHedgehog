@@ -20,22 +20,119 @@ from collections import OrderedDict
 NOTICE_PREFIXES = (
     "license",
     "licence",
+    "unlicense",
     "copying",
     "notice",
+    "patents",
     "thirdpartynotice",
     "third_party_notice",
     "third-party-notice",
     "copyright",
 )
 
+NOTICE_SUFFIXES = (
+    "-license",
+    "_license",
+    ".license",
+    "-copying",
+    "_copying",
+)
 
-def is_license_or_notice_file(path: pathlib.Path) -> bool:
+NOTICE_EXACT_NAMES = {
+    "ftl.txt",
+    "gplv2.txt",
+}
+
+LICENSE_DIR_NAMES = {
+    "licenses",
+    "licences",
+}
+
+SKIP_EXTENSIONS = (
+    ".rs",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".py",
+    ".sh",
+    ".bat",
+    ".ps1",
+    ".js",
+    ".ts",
+    ".json",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".xml",
+    ".html",
+    ".css",
+    ".png",
+    ".svg",
+    ".ico",
+    ".a",
+    ".lib",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".o",
+    ".obj",
+    ".wasm",
+    ".ttf",
+    ".otf",
+    ".woff",
+    ".woff2",
+)
+
+SKIP_DIR_NAMES = {
+    "tests",
+    "test",
+    "examples",
+    "example",
+    "benches",
+    "bench",
+    "html5lib-tests",
+    "xml5lib-tests",
+    "tools",
+}
+
+
+def is_license_or_notice_file(pkg_dir: pathlib.Path, path: pathlib.Path) -> bool:
     if not path.is_file():
         return False
-    low = path.name.lower()
-    if low.endswith((".rs", ".c", ".h", ".py", ".sh", ".json", ".toml", ".png", ".svg")):
+    rel_parts = [p.lower() for p in path.relative_to(pkg_dir).parts[:-1]]
+    if any(part in SKIP_DIR_NAMES for part in rel_parts):
         return False
-    return any(low.startswith(prefix) for prefix in NOTICE_PREFIXES)
+    low = path.name.lower()
+    if low.endswith(SKIP_EXTENSIONS):
+        return False
+    if any(part in LICENSE_DIR_NAMES for part in rel_parts):
+        return True
+    if low in NOTICE_EXACT_NAMES:
+        return True
+    stem = path.stem.lower()
+    return any(low.startswith(prefix) for prefix in NOTICE_PREFIXES) or any(
+        low.endswith(suffix) or stem.endswith(suffix) for suffix in NOTICE_SUFFIXES
+    )
+
+
+def find_crate_license_files(pkg: dict, pkg_dir: pathlib.Path) -> list[pathlib.Path]:
+    found: dict[str, pathlib.Path] = {}
+    explicit = pkg.get("license_file")
+    if explicit:
+        explicit_path = (pkg_dir / explicit).resolve()
+        try:
+            rel = explicit_path.relative_to(pkg_dir.resolve()).as_posix().lower()
+        except ValueError:
+            rel = explicit_path.as_posix().lower()
+        if explicit_path.is_file():
+            found[rel] = explicit_path
+    for p in pkg_dir.rglob("*"):
+        if is_license_or_notice_file(pkg_dir, p):
+            rel = p.relative_to(pkg_dir).as_posix().lower()
+            found.setdefault(rel, p)
+    return [found[k] for k in sorted(found)]
 
 
 def collect_packages(filter_platform: str | None) -> list[dict]:
@@ -106,20 +203,21 @@ def main() -> int:
         pkg_dir = pathlib.Path(pkg["manifest_path"]).parent
         if not pkg_dir.is_dir():
             continue
-        files = sorted(
-            (p for p in pkg_dir.iterdir() if is_license_or_notice_file(p)),
-            key=lambda p: p.name.lower(),
-        )
+        files = find_crate_license_files(pkg, pkg_dir)
         for path in files:
             try:
                 raw = path.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
                 continue
-            if not raw:
+            if not raw or raw.startswith("#!"):
                 continue
             normalized = raw.replace("\r\n", "\n")
             digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-            label = f"{name} {version} ({path.name})"
+            try:
+                rel_label = path.relative_to(pkg_dir).as_posix()
+            except ValueError:
+                rel_label = path.name
+            label = f"{name} {version} ({rel_label})"
             if digest in texts_by_hash:
                 texts_by_hash[digest][1].append(label)
             else:
