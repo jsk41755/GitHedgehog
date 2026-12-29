@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.x` (latest `main`) | Yes |
+| `0.2.x` (latest `main`) | Yes |
 
 ## Security Architecture Highlights
 

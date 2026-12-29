@@ -81,6 +81,15 @@ GitHedgehog renders with Direct3D 11 on Windows, Vulkan on Linux, and Metal on m
 - **Previews and the editor** reject inputs above 16 MiB or 250,000 lines. Blame output includes Git metadata. Diff and blame previews display up to 8 KiB per line at a UTF-8 boundary. Staging still uses the complete line. Use the terminal for larger changes.
 - **Discarded untracked files** can be restored with Undo while the tab is open. Move any new file at the same path aside first. If you closed the tab or the filesystem lacks hard link support, run `git rev-parse --absolute-git-dir` in the repository and copy the file from `hedgehog-trash/<operation ID>/<original path>` under that directory. These files do not expire automatically. Hard reset and discarded changes to tracked files are outside this recovery mechanism.
 
+## Upgrading from v0.1.0 (Self-Hosted Backend Removal)
+
+Starting with **v0.2.0**, GitHedgehog is **100% local-only** — the optional self-hosted sync backend and GitHub OAuth login have been removed to eliminate server maintenance, credential storage surface, and telemetry risk:
+
+- **Existing on-device data is preserved automatically**: Local workspaces (`offline_db.json`), saved patch sidecars (`offline_patches/`), and UI preferences continue working without any migration step.
+- **If you ran an optional self-hosted database**: Export your `workspaces` and `cloud_patches` rows from PostgreSQL before upgrading (or remain on `v0.1.0` if you require external sync).
+- **Optional keyring cleanup**: Any OAuth tokens previously stored under the `git-hedgehog` service entry in Windows Credential Manager, macOS Keychain, or Linux Secret Service are no longer accessed and can be safely removed.
+- **Private Git remotes**: Continue working seamlessly via native SSH keys or your OS Git Credential Manager (`git config --global credential.helper`).
+
 ---
 
 ## Installation
@@ -179,7 +188,8 @@ git-hedgehog/
 │   ├── packaging/          # Windows Inno Setup (.iss), Linux .desktop entry & macOS Info.plist
 │   └── screenshots/        # Documentation screenshots
 ├── scripts/
-│   └── generate-third-party-licenses.py  # Generates THIRD-PARTY-LICENSES.txt from Cargo metadata for releases
+│   ├── generate-third-party-licenses.py  # Generates THIRD-PARTY-LICENSES.txt from Cargo metadata for releases
+│   └── prepare-release-readme.py         # Rewrites non-bundled README relative links to tag-pinned GitHub URLs
 └── .github/workflows/
     ├── ci.yml              # Cross-platform CI tests, formatting & Clippy checks (push/PR)
     ├── pr-checks.yml       # PR commit signature verification & Conventional Commits title checks
@@ -192,10 +202,10 @@ git-hedgehog/
 
 GitHedgehog ships with a complete tag-driven release pipeline in [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
-Update the workspace version in `Cargo.toml`, run `cargo check --workspace` to refresh `Cargo.lock`, and commit both files. Push a matching tag such as `v0.1.0` to publish. The workflow rejects mismatched versions.
+Update the workspace version in `Cargo.toml`, run `cargo check --workspace` to refresh `Cargo.lock`, and commit both files. Push a matching tag such as `v0.2.0` to publish. The workflow rejects mismatched versions.
 ```bash
-git tag -a v0.1.0 -m "Release v0.1.0"
-git push origin v0.1.0
+git tag -a v0.2.0 -m "Release v0.2.0"
+git push origin v0.2.0
 ```
 
 GitHub Actions automatically:

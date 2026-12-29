@@ -63,6 +63,15 @@ Windows에서는 Direct3D 11, Linux에서는 Vulkan, macOS에서는 Metal로 화
 - **미리보기와 편집**은 입력 하나당 16MiB 또는 25만 줄을 넘으면 중단합니다. Blame은 Git이 출력한 메타데이터도 이 한도에 포함합니다. Diff와 Blame 화면에서 긴 줄은 UTF-8 기준 8KiB까지 표시하며, 줄 단위 스테이징에는 원문 전체를 사용합니다. 한도를 넘는 변경은 터미널에서 확인하세요.
 - **추적하지 않는 파일을 버린 경우** 탭을 닫기 전에 실행 취소로 복원하세요. 복원 경로에 같은 이름의 파일이 있으면 먼저 다른 위치에 보관하세요. 탭을 닫았거나 파일 시스템에서 하드 링크를 지원하지 않으면 저장소에서 `git rev-parse --absolute-git-dir`을 실행하고, 출력된 디렉터리 아래 `hedgehog-trash/<작업 ID>/<원래 경로>`에서 직접 복사할 수 있습니다. 이 파일은 자동으로 만료되지 않습니다. 하드 리셋과 추적 중인 파일의 변경 폐기에는 이 보관 방식이 적용되지 않습니다.
 
+## v0.1.0에서 업그레이드 안내 (자체 호스팅 백엔드 제거)
+
+**v0.2.0**부터 GitHedgehog는 **100% 로컬 전용**으로 단순화되었으며, 선택적 자체 호스팅 동기화 백엔드와 GitHub OAuth 로그인이 제거되었습니다.
+
+- **기존 기기 내 로컬 데이터 자동 유지**: 로컬 워크스페이스(`offline_db.json`), 저장된 패치(`offline_patches/`), UI 설정은 별도 작업 없이 그대로 이어서 사용할 수 있습니다.
+- **기존 자체 호스팅 DB 사용자**: 업그레이드 전에 PostgreSQL 서버의 `workspaces` 및 `cloud_patches` 테이블을 직접 내보내 보관하거나, 외부 동기화가 꼭 필요한 경우 `v0.1.0` 버전을 유지하세요.
+- **기존 OS 키링 항목 정리(선택)**: 이전 버전이 Windows 자격 증명 관리자·macOS 키체인·Linux Secret Service에 저장한 `git-hedgehog` OAuth 토큰은 더 이상 읽지 않으므로 안전하게 삭제할 수 있습니다.
+- **비공개 원격 저장소 인증**: 기존처럼 로컬 Git의 SSH 키 또는 시스템 Git 자격 증명 관리자(`credential.helper`)를 통해 그대로 동작합니다.
+
 ---
 
 ## 설치 및 무결성 검증
@@ -142,8 +151,8 @@ cargo test --locked --workspace
 `Cargo.toml`의 워크스페이스 버전을 변경한 뒤 `cargo check --workspace`로 `Cargo.lock`을 갱신하고 두 파일을 커밋하세요. 릴리스 태그는 이 버전에 `v`를 붙인 값과 일치해야 합니다. 배포 전에 전체 워크스페이스 테스트, Windows 정적 CRT 검사 및 설치/제거 검증, 깨끗한 Ubuntu 컨테이너에서 `.deb` 설치·제거 검증, 그리고 Windows·Linux·macOS Intel·macOS Apple Silicon(`arm64`) 네이티브 `--version` 및 `--self-check` 실행을 모두 확인합니다.
 
 ```bash
-git tag -a v0.1.0 -m "Release v0.1.0"
-git push origin v0.1.0
+git tag -a v0.2.0 -m "Release v0.2.0"
+git push origin v0.2.0
 ```
 
 - **기본 제공(무료)**: 모든 OS 아티팩트에 **GitHub Build Provenance Attestation** 및 `SHA256SUMS.txt` 자동 첨부

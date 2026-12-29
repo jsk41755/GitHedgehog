@@ -3,13 +3,13 @@
 ; creates Start Menu / optional Desktop shortcuts, and registers the githedgehog:// URL scheme.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
 #endif
 #ifndef MyAppTag
-  #define MyAppTag "v0.1.0"
+  #define MyAppTag "v0.2.0"
 #endif
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "0.1.0.0"
+  #define MyAppNumericVersion "0.2.0.0"
 #endif
 
 [Setup]
@@ -62,7 +62,7 @@ Source: "..\..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\..\dist\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\..\dist\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\GitHedgehog"; Filename: "{app}\git-hedgehog.exe"

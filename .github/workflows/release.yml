@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Optional tag matching Cargo.toml (e.g. v0.1.0)"
+        description: "Optional tag matching Cargo.toml (e.g. v0.2.0)"
         required: false
         type: string
 
@@ -121,6 +121,10 @@ jobs:
           python scripts\generate-third-party-licenses.py --filter-platform x86_64-pc-windows-msvc --output dist\THIRD-PARTY-LICENSES.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # Rewrite non-bundled relative README links to tag-pinned GitHub URLs so installed README has zero broken links
+          python scripts\prepare-release-readme.py --repo "${{ github.repository }}" --tag $ver --output dist\README.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           # Build Windows Inno Setup installer (bundles git-hedgehog.exe, LICENSE, NOTICE,
           # THIRD-PARTY-LICENSES.txt, README.md; registers Installed Apps, Start Menu, githedgehog://)
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue
@@ -196,6 +200,8 @@ jobs:
                 throw "Installed directory is missing $expected"
               }
             }
+            python scripts\prepare-release-readme.py --verify-dir $dest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $exe = Join-Path $dest "git-hedgehog.exe"
             $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
             $dumpbinPath = $null
@@ -311,6 +317,10 @@ jobs:
           python3 scripts/generate-third-party-licenses.py \
             --filter-platform x86_64-unknown-linux-gnu \
             --output dist/THIRD-PARTY-LICENSES.txt
+          python3 scripts/prepare-release-readme.py \
+            --repo "${{ github.repository }}" \
+            --tag "${VER}" \
+            --output dist/README.md
 
           # 1. Portable .tar.gz
           STAGE="dist/git-hedgehog-${VER}-${OS_SLUG}-x86_64"
@@ -319,7 +329,8 @@ jobs:
           cp target/release/git-hedgehog "${STAGE}/bin/"
           cp assets/packaging/linux/git-hedgehog.desktop "${STAGE}/share/applications/"
           cp assets/icons/app-icon.png "${STAGE}/share/icons/hicolor/512x512/apps/git-hedgehog.png"
-          cp LICENSE NOTICE PRIVACY.md dist/THIRD-PARTY-LICENSES.txt README.md "${STAGE}/"
+          cp LICENSE NOTICE PRIVACY.md dist/THIRD-PARTY-LICENSES.txt dist/README.md "${STAGE}/"
+          python3 scripts/prepare-release-readme.py --verify-dir "${STAGE}"
           tar -czf "dist/GitHedgehog-${VER}-${OS_SLUG}-x86_64.tar.gz" -C dist "$(basename "${STAGE}")"
 
           # 2. Native .deb installer
@@ -692,6 +703,8 @@ jobs:
             | **Ubuntu 22.04 LTS** | `x86_64` | `git-hedgehog_${{ needs.prepare.outputs.clean_version }}_ubuntu-22.04_amd64.deb` / `.tar.gz` |
             | **macOS (Apple Silicon)** | `arm64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-macos-arm64.zip` |
             | **macOS (Intel)** | `x86_64` | `GitHedgehog-${{ needs.prepare.outputs.version }}-macos-x86_64.zip` |
+
+            > **Upgrading from v0.1.0**: GitHedgehog v0.2.0 is 100% local-only (optional self-hosted backend and OAuth login removed). Existing local workspaces (`offline_db.json`) and saved patches (`offline_patches/`) are preserved automatically; private Git remotes authenticate via native SSH keys or your OS Git Credential Manager. See `PRIVACY.md` for self-hosted data export and old keyring cleanup guidance.
 
             > **macOS (ad-hoc signed builds)**: Move `GitHedgehog.app` to `/Applications`, then open **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/GitHedgehog.app`.
 

@@ -27,7 +27,12 @@ NOTICE_PREFIXES = (
     "thirdpartynotice",
     "third_party_notice",
     "third-party-notice",
+    "third_party",
+    "third-party",
+    "thirdparty",
     "copyright",
+    "authors",
+    "contributors",
 )
 
 NOTICE_SUFFIXES = (
@@ -46,6 +51,8 @@ NOTICE_EXACT_NAMES = {
 LICENSE_DIR_NAMES = {
     "licenses",
     "licences",
+    ".licenses",
+    ".licences",
 }
 
 SKIP_EXTENSIONS = (

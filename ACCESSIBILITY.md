@@ -2,7 +2,7 @@
 
 We are committed to making **GitHedgehog** usable and welcoming for as many developers as possible across Windows, Linux, and macOS.
 
-## Current Accessibility Support (v0.1.0)
+## Current Accessibility Support (v0.2.0)
 
 GitHedgehog currently provides the following built-in accessibility features:
 
