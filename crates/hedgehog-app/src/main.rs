@@ -206,7 +206,12 @@ fn main() {
             let repo_arg = initial_repo_arg.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("GitHedgehog");
-                cx.new(|cx| GitHedgehogApp::new(repo_arg, window, cx))
+                let app_entity = cx.new(|cx| GitHedgehogApp::new(repo_arg, window, cx));
+                let app_for_close = app_entity.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    app_for_close.update(cx, |app, cx| app.request_window_close(window, cx))
+                });
+                app_entity
             })
             .detach_and_log_err(cx);
 

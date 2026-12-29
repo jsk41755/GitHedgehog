@@ -42,7 +42,7 @@ impl Render for GitHedgehogApp {
             }))
             // 1. Pure Non-Interactive Window TitleBar (Window Drag + OS Min/Max/Close ONLY!)
             //    NO interactive menu buttons inside TitleBar -> eliminates Windows HTCAPTION left+right click bug!
-            .child(self.render_window_titlebar())
+            .child(self.render_window_titlebar(cx))
             .when(self.show_startup_splash, |root| {
                 root.child(self.render_startup_splash())
             })
@@ -87,31 +87,37 @@ impl Render for GitHedgehogApp {
 impl GitHedgehogApp {
     /// Clean caption-only TitleBar. Keeping interactive buttons outside TitleBar guarantees
     /// Windows `WM_NCHITTEST` (`HTCAPTION`) never intercepts single left-clicks on navigation menus.
-    fn render_window_titlebar(&self) -> impl IntoElement {
+    fn render_window_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let repo_subtitle = self.active_repo().map(|r| {
             let br = r.summary.head_branch.as_deref().unwrap_or("detached");
             format!("—  {}  ({})", r.summary.name, br)
         });
 
-        TitleBar::new().child(
-            h_flex()
-                .flex_1()
-                .h_full()
-                .items_center()
-                .gap_2()
-                .child(img(HEDGEHOG_LOGO_PNG).size(px(20.)).rounded(px(4.)))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text_primary)
-                        .child("GitHedgehog"),
-                )
-                .when_some(repo_subtitle, |row, subtitle| {
-                    row.child(div().text_xs().text_color(p.text_muted).child(subtitle))
-                }),
-        )
+        TitleBar::new()
+            .on_close_window(cx.listener(|this, _, window, cx| {
+                if this.request_window_close(window, cx) {
+                    window.remove_window();
+                }
+            }))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .h_full()
+                    .items_center()
+                    .gap_2()
+                    .child(img(HEDGEHOG_LOGO_PNG).size(px(20.)).rounded(px(4.)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text_primary)
+                            .child("GitHedgehog"),
+                    )
+                    .when_some(repo_subtitle, |row, subtitle| {
+                        row.child(div().text_xs().text_color(p.text_muted).child(subtitle))
+                    }),
+            )
     }
 
     /// Repository Tab Strip + Top Menu Navigation (in pure client area for instant 1-click).

@@ -16,22 +16,56 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
         return div().into_any_element();
     };
 
-    let tabs: Vec<(usize, String, bool, bool)> = repo
+    let tabs: Vec<(usize, String, bool, bool, bool)> = repo
         .terminals
         .iter()
         .enumerate()
-        .map(|(i, t)| (i, t.title.clone(), i == repo.active_terminal_idx, t.has_exited()))
+        .map(|(i, t)| {
+            (
+                i,
+                t.title.clone(),
+                i == repo.active_terminal_idx,
+                t.is_starting(),
+                t.has_exited(),
+            )
+        })
         .collect();
 
-    let active_term = repo.terminals.get(repo.active_terminal_idx).cloned();
-    let active_exited = active_term.as_ref().is_some_and(|t| t.has_exited());
+    let active_tab = repo.terminals.get(repo.active_terminal_idx);
+    let active_term = active_tab.and_then(|t| t.session.clone());
+    let active_starting = active_tab.is_some_and(|t| t.is_starting());
+    let active_exited = active_tab.is_some_and(|t| t.has_exited());
+    let active_title = active_tab
+        .map(|t| t.title.clone())
+        .unwrap_or_else(|| "main".to_string());
+    let active_cwd_display = active_tab
+        .map(|t| t.cwd.display().to_string())
+        .unwrap_or_else(|| repo.engine.repo_path.display().to_string());
+    let active_pending_count = active_tab.map(|t| t.pending_commands.len()).unwrap_or(0);
     let active_term_weak = active_term.as_ref().map(Arc::downgrade);
     let last_size_atomic = Arc::clone(&repo.last_terminal_size);
     let resize_rt = Arc::clone(&app.runtime);
-    let lines: Arc<Vec<String>> = active_term
-        .as_ref()
-        .map(|t| t.lines_arc())
-        .unwrap_or_else(|| Arc::new(Vec::new()));
+    let lines: Arc<Vec<String>> = active_term.as_ref().map(|t| t.lines_arc()).unwrap_or_else(|| {
+        if active_starting {
+            let mut msg = vec![format!(
+                "{} ({active_cwd_display})...",
+                l.t("Starting shell in", "셸 시작 중")
+            )];
+            if active_pending_count > 0 {
+                msg.push(match l {
+                    crate::i18n::AppLanguage::En => {
+                        format!("Queued {active_pending_count} command(s) for this worktree...")
+                    }
+                    crate::i18n::AppLanguage::Ko => {
+                        format!("이 작업 트리에 명령 {active_pending_count}개 실행 대기 중...")
+                    }
+                });
+            }
+            Arc::new(msg)
+        } else {
+            Arc::new(Vec::new())
+        }
+    });
     let line_count = lines.len();
     let scroll_handle = repo.terminal_scroll_handle.clone();
     let mono_font = cx.global::<Theme>().mono_font_family.clone();
@@ -66,8 +100,10 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 .mr_1()
                                 .child(l.t(">_ TERMINAL", ">_ 터미널")),
                         )
-                        .children(tabs.into_iter().map(|(i, title, active, exited)| {
-                            let label = if exited {
+                        .children(tabs.into_iter().map(|(i, title, active, starting, exited)| {
+                            let label = if starting {
+                                format!("{title} [{}]", l.t("starting...", "시작 중..."))
+                            } else if exited {
                                 format!("{title} [{}]", l.t("exited", "종료됨"))
                             } else {
                                 title
@@ -153,7 +189,10 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 .label(l.t("Clear", "지우기"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(r) = this.active_repo_mut()
-                                        && let Some(t) = r.terminals.get(r.active_terminal_idx)
+                                        && let Some(t) = r
+                                            .terminals
+                                            .get(r.active_terminal_idx)
+                                            .and_then(|tab| tab.session.as_ref())
                                     {
                                         t.clear();
                                         r.last_terminal_version = t.output_version();
@@ -249,6 +288,25 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                 .bg(p.bg_surface)
                 .border_t_1()
                 .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .id("term-active-cwd-badge")
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(p.bg_elevated)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .max_w(px(160.))
+                        .truncate()
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(active_cwd_display.clone())
+                                .build(window, cx)
+                        })
+                        .child(active_title),
+                )
                 .child(
                     div()
                         .text_xs()

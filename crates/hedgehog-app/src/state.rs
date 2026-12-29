@@ -92,6 +92,10 @@ pub enum DestructiveAction {
         name: String,
         count: usize,
     },
+    CloseWindowWithUnsavedEdits {
+        repo_count: usize,
+        file_count: usize,
+    },
     InitGitFlow,
 }
 
@@ -499,8 +503,9 @@ pub struct OpenRepoTab {
     pub sidebar_rows: Arc<[SidebarRow]>,
     pub sidebar_counts: SidebarCounts,
 
-    // Worktree-aware embedded terminals
-    pub terminals: Vec<Arc<TerminalSession>>,
+    // Worktree-aware embedded terminals (synchronous slot list so pending worktree spawns
+    // immediately own focus and queue early commands instead of misrouting to another worktree).
+    pub terminals: Vec<TerminalTab>,
     pub active_terminal_idx: usize,
     pub terminal_scroll_handle: UniformListScrollHandle,
     pub last_terminal_version: u64,
@@ -616,6 +621,26 @@ fn build_push_tag_entries(refs: &[GitRef]) -> Arc<[PushTagEntry]> {
         .collect()
 }
 
+#[derive(Clone)]
+pub struct TerminalTab {
+    pub id: String,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub spawn_gen: u64,
+    pub session: Option<Arc<TerminalSession>>,
+    pub pending_commands: Vec<String>,
+}
+
+impl TerminalTab {
+    pub fn is_starting(&self) -> bool {
+        self.session.is_none()
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.has_exited())
+    }
+}
+
 /// Send-safe repository snapshot loaded on a background thread so opening a repo
 /// never blocks the UI thread or freezes loading animations.
 pub struct LoadedRepoData {
@@ -633,7 +658,7 @@ pub struct LoadedRepoData {
     hooks: Vec<HookInfo>,
     watcher: Option<RepoWatcher>,
     sign_commit: bool,
-    terminals: Vec<Arc<TerminalSession>>,
+    terminals: Vec<TerminalTab>,
     selected_commit_idx: Option<usize>,
     commit_preview: CommitPreview,
     workspace_view: WorkspaceView,
@@ -1275,6 +1300,7 @@ pub struct GitHedgehogApp {
     pub active_repo_idx: usize,
     pub show_new_tab: bool,
     pub show_terminal: bool,
+    pub allow_window_close: bool,
     pub modal: ModalKind,
     pub push_tag_scroll_handle: UniformListScrollHandle,
     pub push_tag_filter_query: String,
@@ -1566,7 +1592,10 @@ impl GitHedgehogApp {
                     if app.show_terminal
                         && app.active_main_tab == MainTab::Repository
                         && let Some(repo) = app.active_repo_mut()
-                        && let Some(term) = repo.terminals.get(repo.active_terminal_idx)
+                        && let Some(term) = repo
+                            .terminals
+                            .get(repo.active_terminal_idx)
+                            .and_then(|t| t.session.as_ref())
                     {
                         let ver = term.output_version();
                         if ver != repo.last_terminal_version {
@@ -1663,6 +1692,7 @@ impl GitHedgehogApp {
             active_repo_idx: 0,
             show_new_tab: false,
             show_terminal: false,
+            allow_window_close: false,
             modal: ModalKind::None,
             push_tag_scroll_handle: UniformListScrollHandle::new(),
             push_tag_filter_query: String::new(),
@@ -2075,6 +2105,51 @@ impl GitHedgehogApp {
             self.restore_active_tab_inputs(window, cx);
         }
         cx.notify();
+    }
+
+    pub fn total_unsaved_editor_count(&self, cx: &App) -> (usize, usize) {
+        let mut total_files = 0usize;
+        let mut affected_repos = 0usize;
+        let editing_conflict_modal = matches!(self.modal, ModalKind::EditConflictHunk { .. });
+        let active_idx = (!self.show_new_tab).then_some(self.active_repo_idx);
+        for (idx, repo) in self.open_repos.iter().enumerate() {
+            let mut count = repo.unsaved_editor_count(cx);
+            if count == 0 && editing_conflict_modal && active_idx == Some(idx) {
+                count = 1;
+            }
+            if count > 0 {
+                total_files += count;
+                affected_repos += 1;
+            }
+        }
+        (total_files, affected_repos)
+    }
+
+    /// Invoked by OS window-close hooks (`on_window_should_close` and Linux TitleBar close button).
+    /// Returns `true` to allow closing immediately, or `false` after opening a confirmation modal
+    /// when any open repository tab has unsaved editor or merge-conflict edits.
+    pub fn request_window_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (unsaved_files, affected_repos) = self.total_unsaved_editor_count(cx);
+        if !should_block_window_close(self.allow_window_close, unsaved_files) {
+            return true;
+        }
+        let target_root = self
+            .active_repo()
+            .filter(|r| r.unsaved_editor_count(cx) > 0)
+            .or_else(|| self.open_repos.iter().find(|r| r.unsaved_editor_count(cx) > 0))
+            .or_else(|| self.active_repo())
+            .map(|r| r.engine.repo_path.clone())
+            .unwrap_or_default();
+        self.commit_context_menu = None;
+        self.modal = ModalKind::Confirm {
+            root: target_root,
+            action: DestructiveAction::CloseWindowWithUnsavedEdits {
+                repo_count: affected_repos,
+                file_count: unsaved_files,
+            },
+        };
+        cx.notify();
+        false
     }
 
     pub fn close_repo_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -3795,7 +3870,12 @@ impl GitHedgehogApp {
         let staged = repo.active_diff_staged;
         let (untracked_now, old_path) = if staged {
             match repo.status.staged.iter().find(|f| f.path == path) {
-                Some(entry) => (Some(false), entry.old_path.clone()),
+                Some(entry) => (
+                    Some(false),
+                    (entry.kind == hedgehog_core::FileChangeKind::Renamed)
+                        .then(|| entry.old_path.clone())
+                        .flatten(),
+                ),
                 None => (None, None),
             }
         } else {
@@ -3990,7 +4070,7 @@ impl GitHedgehogApp {
             repo.status
                 .staged
                 .iter()
-                .find(|f| f.path == path)
+                .find(|f| f.path == path && f.kind == hedgehog_core::FileChangeKind::Renamed)
                 .and_then(|f| f.old_path.clone())
         } else {
             None
@@ -4509,6 +4589,11 @@ impl GitHedgehogApp {
             return;
         };
         cx.notify();
+        if let DestructiveAction::CloseWindowWithUnsavedEdits { .. } = action {
+            self.allow_window_close = true;
+            window.remove_window();
+            return;
+        }
         if let DestructiveAction::CloseTabWithUnsavedEdits { .. } = action {
             if let Some(idx) = self.open_repos.iter().position(|r| r.engine.repo_path == root) {
                 self.force_close_repo_tab(idx, window, cx);
@@ -4519,7 +4604,8 @@ impl GitHedgehogApp {
             return;
         };
         match action {
-            DestructiveAction::CloseTabWithUnsavedEdits { .. } => unreachable!(),
+            DestructiveAction::CloseTabWithUnsavedEdits { .. }
+            | DestructiveAction::CloseWindowWithUnsavedEdits { .. } => unreachable!(),
             DestructiveAction::RemoveRemote(remote) => self.update_repo_config(
                 &root,
                 self.language
@@ -7651,49 +7737,197 @@ impl GitHedgehogApp {
     }
 
     pub fn spawn_terminal_session(&mut self, title: String, cwd: PathBuf, cx: &mut Context<Self>) {
-        let Some(repo_root) = self.active_repo().map(|r| r.engine.repo_path.clone()) else {
+        self.spawn_terminal_session_with_initial_command(title, cwd, None, cx);
+    }
+
+    fn spawn_terminal_session_with_initial_command(
+        &mut self,
+        title: String,
+        cwd: PathBuf,
+        initial_cmd: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.active_repo_mut() else {
             return;
         };
+        let repo_root = repo.engine.repo_path.clone();
         let id = uuid::Uuid::new_v4().to_string();
+        let spawn_gen = 1u64;
+        // Reserve and focus the terminal tab synchronously BEFORE spawning the PTY on the
+        // background thread so commands submitted while the shell initializes queue into THIS
+        // exact worktree tab instead of executing in `main` or another worktree tab.
+        repo.terminals.push(TerminalTab {
+            id: id.clone(),
+            title: title.clone(),
+            cwd: cwd.clone(),
+            spawn_gen,
+            session: None,
+            pending_commands: initial_cmd.into_iter().collect(),
+        });
+        repo.active_terminal_idx = repo.terminals.len() - 1;
+        repo.last_terminal_version = 0;
+        repo.last_terminal_size.store(0, Ordering::Relaxed);
         self.show_terminal = true;
         cx.notify();
+
+        self.launch_terminal_slot_spawn(repo_root, id, spawn_gen, title, cwd, false, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_terminal_slot_spawn(
+        &self,
+        repo_root: PathBuf,
+        slot_id: String,
+        expected_gen: u64,
+        title: String,
+        cwd: PathBuf,
+        is_restart: bool,
+        cx: &mut Context<Self>,
+    ) {
         let rt = Arc::clone(&self.runtime);
+        let spawn_id = slot_id.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn_blocking(move || TerminalSession::spawn(id, title, cwd))
+                .spawn_blocking(move || TerminalSession::spawn(spawn_id, title, cwd))
                 .await;
             let _ = this.update(cx, |app, cx| match res {
                 Ok(Ok(session)) => {
+                    let mut queued_to_run: Option<(Arc<TerminalSession>, Vec<String>)> = None;
                     if let Some(repo) = app
                         .open_repos
                         .iter_mut()
                         .find(|r| r.engine.repo_path == repo_root)
                     {
-                        repo.terminals.push(Arc::new(session));
-                        repo.active_terminal_idx = repo.terminals.len() - 1;
-                        repo.last_terminal_version = 0;
-                        repo.last_terminal_size.store(0, Ordering::Relaxed);
+                        let slot_keys: Vec<(String, u64)> = repo
+                            .terminals
+                            .iter()
+                            .map(|t| (t.id.clone(), t.spawn_gen))
+                            .collect();
+                        if let Some(pos) = resolve_terminal_attach_index(&slot_keys, &slot_id, expected_gen) {
+                            let session_arc = Arc::new(session);
+                            let tab = &mut repo.terminals[pos];
+                            tab.session = Some(Arc::clone(&session_arc));
+                            let pending = std::mem::take(&mut tab.pending_commands);
+                            if !pending.is_empty() {
+                                queued_to_run = Some((session_arc, pending));
+                            }
+                            // Never overwrite `repo.active_terminal_idx` on async completion so
+                            // switching worktree tabs while a shell starts/restarts is never hijacked.
+                            if repo.active_terminal_idx == pos {
+                                repo.last_terminal_version = 0;
+                                repo.last_terminal_size.store(0, Ordering::Relaxed);
+                            }
+                        } else {
+                            // Slot was closed or superseded by a newer restart; drop cleanly.
+                            drop(session);
+                            return;
+                        }
+                    } else {
+                        drop(session);
+                        return;
+                    }
+                    if let Some((term, commands)) = queued_to_run {
+                        app.dispatch_commands_to_terminal(term, commands, cx);
                     }
                     cx.notify();
                 }
-                Ok(Err(e)) => app.notify_toast(
-                    ToastKind::Error,
-                    format!("{}: {e}", app.language.t("Failed to spawn shell", "셸 실행 실패")),
-                    cx,
-                ),
-                Err(e) => app.notify_toast(
-                    ToastKind::Error,
-                    format!("{}: {e}", app.language.t("Task error", "작업 오류")),
-                    cx,
-                ),
+                Ok(Err(e)) => {
+                    app.remove_failed_pending_terminal(&repo_root, &slot_id, expected_gen);
+                    let label = if is_restart {
+                        app.language.t("Failed to restart shell", "셸 재시작 실패")
+                    } else {
+                        app.language.t("Failed to spawn shell", "셸 실행 실패")
+                    };
+                    app.notify_toast(ToastKind::Error, format!("{label}: {e}"), cx);
+                }
+                Err(e) => {
+                    app.remove_failed_pending_terminal(&repo_root, &slot_id, expected_gen);
+                    app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
+                        cx,
+                    );
+                }
             });
+        })
+        .detach();
+    }
+
+    fn remove_failed_pending_terminal(
+        &mut self,
+        repo_root: &std::path::Path,
+        slot_id: &str,
+        expected_gen: u64,
+    ) {
+        let mut hide_panel = false;
+        if let Some(repo) = self
+            .open_repos
+            .iter_mut()
+            .find(|r| r.engine.repo_path == repo_root)
+        {
+            let slot_keys: Vec<(String, u64)> = repo
+                .terminals
+                .iter()
+                .map(|t| (t.id.clone(), t.spawn_gen))
+                .collect();
+            if let Some(pos) = resolve_terminal_attach_index(&slot_keys, slot_id, expected_gen)
+                && repo.terminals[pos].session.is_none()
+            {
+                repo.terminals.remove(pos);
+                let remaining = repo.terminals.len();
+                repo.active_terminal_idx =
+                    next_active_terminal_after_close(repo.active_terminal_idx, pos, remaining);
+                repo.last_terminal_version = 0;
+                repo.last_terminal_size.store(0, Ordering::Relaxed);
+                if remaining == 0
+                    && self
+                        .active_repo()
+                        .is_some_and(|r| r.engine.repo_path == repo_root)
+                {
+                    hide_panel = true;
+                }
+            }
+        }
+        if hide_panel {
+            self.show_terminal = false;
+        }
+    }
+
+    fn dispatch_commands_to_terminal(
+        &self,
+        term: Arc<TerminalSession>,
+        commands: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    for cmd in commands {
+                        term.send_command(&cmd)?;
+                    }
+                    anyhow::Ok(())
+                })
+                .await;
+            if let Ok(Err(e)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", app.language.t("Terminal error", "터미널 오류")),
+                        cx,
+                    );
+                });
+            }
         })
         .detach();
     }
 
     pub fn interrupt_active_terminal(&mut self, cx: &mut Context<Self>) {
         if let Some(repo) = self.active_repo()
-            && let Some(term) = repo.terminals.get(repo.active_terminal_idx).cloned()
+            && let Some(term) = repo
+                .terminals
+                .get(repo.active_terminal_idx)
+                .and_then(|t| t.session.clone())
         {
             let rt = Arc::clone(&self.runtime);
             cx.spawn(async move |this, cx| {
@@ -7713,133 +7947,47 @@ impl GitHedgehogApp {
     }
 
     pub fn restart_active_terminal(&mut self, cx: &mut Context<Self>) {
-        let Some((repo_root, old_term_id, title, cwd)) = self.active_repo().map(|r| {
-            let idx = r.active_terminal_idx;
-            let (old_id, title, cwd) = r
-                .terminals
-                .get(idx)
-                .map(|t| {
-                    let dir = resolve_restart_terminal_cwd(&t.cwd, &r.engine.repo_path);
-                    (Some(t.id.clone()), t.title.clone(), dir)
-                })
-                .unwrap_or_else(|| (None, "main".into(), r.engine.repo_path.clone()));
-            (r.engine.repo_path.clone(), old_id, title, cwd)
-        }) else {
+        let Some(repo) = self.active_repo_mut() else {
             return;
         };
-        let id = uuid::Uuid::new_v4().to_string();
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn_blocking(move || TerminalSession::spawn(id, title, cwd))
-                .await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(Ok(session)) => {
-                    if let Some(repo) = app
-                        .open_repos
-                        .iter_mut()
-                        .find(|r| r.engine.repo_path == repo_root)
-                    {
-                        if let Some(ref target_id) = old_term_id
-                            && let Some(pos) = repo.terminals.iter().position(|t| &t.id == target_id)
-                        {
-                            repo.terminals[pos] = Arc::new(session);
-                            repo.active_terminal_idx = pos;
-                        } else if old_term_id.is_none() && repo.terminals.is_empty() {
-                            repo.terminals.push(Arc::new(session));
-                            repo.active_terminal_idx = 0;
-                        } else {
-                            // Original terminal tab was closed while restarting; drop the replacement
-                            // cleanly instead of clobbering a different live terminal tab.
-                            drop(session);
-                            return;
-                        }
-                        repo.last_terminal_version = 0;
-                        repo.last_terminal_size.store(0, Ordering::Relaxed);
-                    }
-                    cx.notify();
-                }
-                Ok(Err(e)) => app.notify_toast(
-                    ToastKind::Error,
-                    format!(
-                        "{}: {e}",
-                        app.language.t("Failed to restart shell", "셸 재시작 실패")
-                    ),
-                    cx,
-                ),
-                Err(e) => app.notify_toast(
-                    ToastKind::Error,
-                    format!("{}: {e}", app.language.t("Task error", "작업 오류")),
-                    cx,
-                ),
-            });
-        })
-        .detach();
+        let repo_root = repo.engine.repo_path.clone();
+        if repo.terminals.is_empty() {
+            self.spawn_terminal_session("main".into(), repo_root, cx);
+            return;
+        }
+        let idx = repo.active_terminal_idx.min(repo.terminals.len() - 1);
+        let tab = &mut repo.terminals[idx];
+        let cwd = resolve_restart_terminal_cwd(&tab.cwd, &repo_root);
+        tab.cwd = cwd.clone();
+        tab.spawn_gen = tab.spawn_gen.saturating_add(1);
+        tab.session = None;
+        let slot_id = tab.id.clone();
+        let spawn_gen = tab.spawn_gen;
+        let title = tab.title.clone();
+        repo.last_terminal_version = 0;
+        repo.last_terminal_size.store(0, Ordering::Relaxed);
+        cx.notify();
+
+        self.launch_terminal_slot_spawn(repo_root, slot_id, spawn_gen, title, cwd, true, cx);
     }
 
     pub fn send_terminal_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
-        if let Some(repo) = self.active_repo()
-            && repo.terminals.is_empty()
-        {
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
+        if repo.terminals.is_empty() {
             let cwd = repo.engine.repo_path.clone();
-            let repo_root = cwd.clone();
-            let cmd_owned = cmd.to_string();
-            let rt = Arc::clone(&self.runtime);
-            cx.spawn(async move |this, cx| {
-                let res = rt
-                    .spawn_blocking(move || {
-                        let session = TerminalSession::spawn("main", "main", cwd)?;
-                        session.send_command(&cmd_owned)?;
-                        anyhow::Ok(session)
-                    })
-                    .await;
-                let _ = this.update(cx, |app, cx| match res {
-                    Ok(Ok(session)) => {
-                        if let Some(r) = app
-                            .open_repos
-                            .iter_mut()
-                            .find(|r| r.engine.repo_path == repo_root)
-                        {
-                            r.terminals.push(Arc::new(session));
-                            r.active_terminal_idx = r.terminals.len() - 1;
-                            r.last_terminal_version = 0;
-                            r.last_terminal_size.store(0, Ordering::Relaxed);
-                        }
-                        cx.notify();
-                    }
-                    Ok(Err(e)) => app.notify_toast(
-                        ToastKind::Error,
-                        format!("{}: {e}", app.language.t("Terminal error", "터미널 오류")),
-                        cx,
-                    ),
-                    Err(e) => app.notify_toast(
-                        ToastKind::Error,
-                        format!("{}: {e}", app.language.t("Task error", "작업 오류")),
-                        cx,
-                    ),
-                });
-            })
-            .detach();
+            self.spawn_terminal_session_with_initial_command("main".into(), cwd, Some(cmd.to_string()), cx);
             return;
         }
-        if let Some(repo) = self.active_repo()
-            && let Some(term) = repo.terminals.get(repo.active_terminal_idx).cloned()
-        {
-            let cmd_owned = cmd.to_string();
-            let rt = Arc::clone(&self.runtime);
-            cx.spawn(async move |this, cx| {
-                let res = rt.spawn_blocking(move || term.send_command(&cmd_owned)).await;
-                if let Ok(Err(e)) = res {
-                    let _ = this.update(cx, |app, cx| {
-                        app.notify_toast(
-                            ToastKind::Error,
-                            format!("{}: {e}", app.language.t("Terminal error", "터미널 오류")),
-                            cx,
-                        );
-                    });
-                }
-            })
-            .detach();
+        let idx = repo.active_terminal_idx.min(repo.terminals.len() - 1);
+        let tab = &mut repo.terminals[idx];
+        if let Some(term) = tab.session.clone() {
+            self.dispatch_commands_to_terminal(term, vec![cmd.to_string()], cx);
+        } else {
+            // Terminal tab is still starting/restarting; queue the command on THIS tab so it runs
+            // in the selected worktree once ready instead of leaking to `main` or another tab.
+            tab.pending_commands.push(cmd.to_string());
         }
         cx.notify();
     }
@@ -8650,6 +8798,20 @@ fn expand_user_path(raw: &str) -> Option<PathBuf> {
     expanded.is_absolute().then_some(expanded)
 }
 
+/// Selects the terminal slot matching `(slot_id, expected_gen)` when an async PTY spawn
+/// completes, ensuring closed or superseded tabs never overwrite or hijack another worktree tab.
+fn resolve_terminal_attach_index(slots: &[(String, u64)], slot_id: &str, expected_gen: u64) -> Option<usize> {
+    slots
+        .iter()
+        .position(|(id, slot_gen)| id == slot_id && *slot_gen == expected_gen)
+}
+
+/// Returns `true` when closing the application window must be intercepted with an unsaved-edits
+/// confirmation prompt.
+fn should_block_window_close(allow_window_close: bool, unsaved_files: usize) -> bool {
+    !allow_window_close && unsaved_files > 0
+}
+
 fn next_active_terminal_after_close(active: usize, closed: usize, remaining_len: usize) -> usize {
     if remaining_len == 0 {
         0
@@ -9067,5 +9229,29 @@ mod tests {
             "line1\nlineX\nline3\n"
         ));
         assert!(!edited_matches_original(crlf, is_crlf, cnt, "line1\nline2\n"));
+    }
+
+    #[test]
+    fn terminal_slot_attach_and_window_close_guard_rules() {
+        use super::{resolve_terminal_attach_index, should_block_window_close};
+
+        let slots = vec![
+            ("main".to_string(), 1),
+            ("wt-a".to_string(), 2),
+            ("wt-b".to_string(), 1),
+        ];
+        // Matches exact (slot_id, spawn_gen) so async spawn attaches strictly to its own worktree tab.
+        assert_eq!(resolve_terminal_attach_index(&slots, "wt-a", 2), Some(1));
+        assert_eq!(resolve_terminal_attach_index(&slots, "wt-b", 1), Some(2));
+        // Stale generation from an older spawn/restart is rejected cleanly.
+        assert_eq!(resolve_terminal_attach_index(&slots, "wt-a", 1), None);
+        // Closed worktree tab returns None so its replacement session is dropped instead of clobbering another tab.
+        assert_eq!(resolve_terminal_attach_index(&slots, "wt-closed", 1), None);
+
+        // Window close guard blocks closing when unsaved drafts exist and confirmation has not been granted.
+        assert!(should_block_window_close(false, 1));
+        assert!(should_block_window_close(false, 3));
+        assert!(!should_block_window_close(false, 0));
+        assert!(!should_block_window_close(true, 3));
     }
 }

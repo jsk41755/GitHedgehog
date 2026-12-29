@@ -496,6 +496,24 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         "탭을 닫으면 이 저장소에서 저장하지 않은 편집 내용이 모두 사라집니다.",
                     ),
                 ),
+                DestructiveAction::CloseWindowWithUnsavedEdits {
+                    repo_count,
+                    file_count,
+                } => (
+                    l.t("Quit with unsaved edits?", "저장하지 않은 편집 내용이 있습니다. 종료할까요?"),
+                    match l {
+                        crate::i18n::AppLanguage::En => {
+                            format!("{file_count} unsaved file(s) across {repo_count} repository tab(s)")
+                        }
+                        crate::i18n::AppLanguage::Ko => {
+                            format!("열려 있는 저장소 탭 {repo_count}곳에 미저장 파일 {file_count}개")
+                        }
+                    },
+                    l.t(
+                        "Unsaved file edits and merge-conflict drafts will be permanently discarded if you close GitHedgehog now.",
+                        "지금 GitHedgehog를 종료하면 저장하지 않은 파일 편집 내용과 충돌 해결 초안이 모두 사라집니다.",
+                    ),
+                ),
                 DestructiveAction::InitGitFlow => (
                     l.t("Initialize Git Flow?", "Git Flow를 초기화할까요?"),
                     l.t("Creates 'develop' branch & sets gitflow.* config", "'develop' 브랜치를 생성하고 gitflow.* 설정을 기록합니다").into(),
