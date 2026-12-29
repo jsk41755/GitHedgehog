@@ -32,10 +32,10 @@ Windows에서는 Direct3D 11, Linux에서는 Vulkan, macOS에서는 Metal로 화
 ### 주요 특징
 
 - **네이티브 GPU 성능 & 초경량 메모리**: 가상화 커밋 그래프(`uniform_list`), 디바운스 파일 감시자, 바운드 버퍼(50단계 Undo/Redo, 2,000줄 PTY 링 버퍼)
-- **직관적인 데스크톱 Git 레이아웃**: 상단 빅아이콘 툴바, 구조화된 좌측 사이드바(`WORKSPACE`, `BRANCHES`, `TAGS`, `REMOTES`, `STASHES`, `WORKTREES`, `SUBMODULES`, `PULL REQUESTS`, `LFS & HOOKS`), 실시간 분할 Diff 미리보기
+- **직관적인 데스크톱 Git 레이아웃**: 상단 빅아이콘 툴바, 구조화된 좌측 사이드바(`WORKSPACE`, `BRANCHES`, `TAGS`, `REMOTES`, `STASHES`, `WORKTREES`, `SUBMODULES`, `LFS & HOOKS`), 실시간 분할 Diff 미리보기
 - **원클릭 라이트/다크 테마 & 한/영 언어 전환**: 클래식 라이트/다크 테마 즉시 전환 및 설정 화면에서 **English / 한국어** 실시간 언어 변경(최초 실행 시 OS 언어 자동 감지 + 설정 자동 저장)
 - **네이티브 드래그 앤 드롭**: 로컬 프로젝트 폴더를 앱 창에 끌어다 놓으면 Git 저장소는 즉시 열리고, 일반 폴더는 원클릭 `git init`을 지원합니다.
-- **로컬 우선 설계 & 텔레메트리 없음**: 공식 배포판은 개발자가 운영하는 중앙 서버가 없으며, 모든 저장소·**멀티 저장소 워크스페이스**·**저장된 패치**는 사용자 기기에만 보관됩니다(비공개 원격 저장소는 SSH 키 또는 Git 자격 증명 관리자로 바로 사용 가능). 원하는 경우 자체 호스팅 백엔드를 선택적으로 연결할 수 있습니다.
+- **100% 로컬 전용 & 텔레메트리 없음**: 중앙 서버나 클라우드 백엔드, 추적 기능이 전혀 없으며 모든 저장소·**멀티 저장소 워크스페이스**·**저장된 패치**는 사용자 기기에만 보관됩니다. 비공개 원격 저장소는 SSH 키 또는 시스템 Git 자격 증명 관리자로 바로 인증할 수 있습니다.
 
 ---
 
@@ -50,7 +50,7 @@ Windows에서는 Direct3D 11, Linux에서는 Vulkan, macOS에서는 Metal로 화
 ### 드래그 앤 드롭 시작 화면
 <img src="assets/screenshots/welcome-dropzone.png" alt="GitHedgehog 시작 화면 및 드래그 앤 드롭" width="100%" />
 
-### 설정, GitHub 계정 및 언어 전환 (English / 한국어)
+### 설정 및 언어 전환 (English / 한국어)
 <img src="assets/screenshots/settings.png" alt="GitHedgehog 설정 및 언어 전환" width="100%" />
 
 ---
@@ -72,7 +72,7 @@ Windows에서는 Direct3D 11, Linux에서는 Vulkan, macOS에서는 Metal로 화
 Git 2.34 이상을 권장합니다. Git을 설치하고 `git --version`으로 실행 경로(`PATH`)를 확인하세요. Ubuntu `.deb` 패키지를 설치하면 Git도 함께 설치됩니다.
 
 - **Windows 10 / 11 (`x86_64`)**:
-  - `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` 실행 (`git-hedgehog.exe`, `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES.txt`, `README.md` 설치 및 Windows **설치된 앱** 목록·시작 메뉴·`githedgehog://` 프로토콜 자동 등록)
+  - `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` 실행 (`git-hedgehog.exe`, `LICENSE`, `NOTICE`, `PRIVACY.md`, `THIRD-PARTY-LICENSES.txt`, `README.md` 설치 및 Windows **설치된 앱** 목록·시작 메뉴·`githedgehog://` 프로토콜 자동 등록, 정적 CRT 링크로 별도 Visual C++ 재배포 가능 패키지 설치 불필요)
 - **Ubuntu 22.04 LTS / 24.04 LTS (`x86_64`)**:
   ```bash
   sudo apt install ./git-hedgehog_X.Y.Z_ubuntu-24.04_amd64.deb
@@ -102,7 +102,6 @@ gh attestation verify <다운로드한_파일> --repo jsk41755/GitHedgehog
 ### 사전 요구 사항
 - **Rust** (stable 툴체인, Edition 2024)
 - **Git** CLI (2.34 이상 권장)
-- **CMake** (`rustls` TLS의 `aws-lc-sys` 빌드에 필수)
 
 ### Windows
 ```powershell
@@ -113,11 +112,10 @@ cargo build --locked --release --bin git-hedgehog
 ### Linux (Ubuntu 22.04 LTS / 24.04 LTS)
 ```bash
 sudo apt-get update && sudo apt-get install -y \
-  build-essential cmake pkg-config clang \
+  build-essential pkg-config clang \
   libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-  libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
-  libsecret-1-dev libdbus-1-dev
+  libfontconfig1-dev libfreetype6-dev libvulkan-dev
 
 cargo build --locked --release --bin git-hedgehog
 ./target/release/git-hedgehog
@@ -141,9 +139,7 @@ cargo test --locked --workspace
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml)에 멀티 OS 빌드, 빌드 증명(Attestation), 선택적 OS 코드 서명 및 릴리스 자동화 파이프라인이 구성되어 있습니다.
 
-클라우드 동기화 백엔드를 사용한다면 릴리스 전에 [비공개 패치 마이그레이션 안내](docs/database/README.md)를 확인하세요. 기존 GitHub 연동 배포 환경은 PostgreSQL 15 이상에서 [schema.sql](docs/database/schema.sql)의 3절을 적용해야 합니다. 클라이언트 업데이트만으로 서버의 기존 접근 정책이 바뀌지 않습니다.
-
-`Cargo.toml`의 워크스페이스 버전을 변경한 뒤 `cargo check --workspace`로 `Cargo.lock`을 갱신하고 두 파일을 커밋하세요. 릴리스 태그는 이 버전에 `v`를 붙인 값과 일치해야 합니다. 배포 전에 전체 워크스페이스 테스트, 압축 파일 검사, 깨끗한 Ubuntu 컨테이너에서 `.deb` 설치, 호스트 아키텍처에서 `--version` 실행을 확인합니다.
+`Cargo.toml`의 워크스페이스 버전을 변경한 뒤 `cargo check --workspace`로 `Cargo.lock`을 갱신하고 두 파일을 커밋하세요. 릴리스 태그는 이 버전에 `v`를 붙인 값과 일치해야 합니다. 배포 전에 전체 워크스페이스 테스트, Windows 정적 CRT 검사 및 설치/제거 검증, 깨끗한 Ubuntu 컨테이너에서 `.deb` 설치·제거 검증, 그리고 Windows·Linux·macOS Intel·macOS Apple Silicon(`arm64`) 네이티브 `--version` 및 `--self-check` 실행을 모두 확인합니다.
 
 ```bash
 git tag -a v0.1.0 -m "Release v0.1.0"

@@ -32,10 +32,10 @@ GitHedgehog renders with Direct3D 11 on Windows, Vulkan on Linux, and Metal on m
 ### Highlights
 
 - **Native GPU Performance & Low Memory**: Virtualized commit graph (`uniform_list`), debounced filesystem watcher, and bounded buffers (50-step Undo/Redo, 2,000-line PTY ring buffer).
-- **Intuitive Classic Desktop Layout**: Big-icon action toolbar, structured left sidebar (`WORKSPACE`, `BRANCHES`, `TAGS`, `REMOTES`, `STASHES`, `WORKTREES`, `SUBMODULES`, `PULL REQUESTS`, `LFS & HOOKS`), and split commit/diff previews.
+- **Intuitive Classic Desktop Layout**: Big-icon action toolbar, structured left sidebar (`WORKSPACE`, `BRANCHES`, `TAGS`, `REMOTES`, `STASHES`, `WORKTREES`, `SUBMODULES`, `LFS & HOOKS`), and split commit/diff previews.
 - **One-Click Light / Dark Themes & Bilingual UI**: Instant switching between **Classic Light** and **Dark** themes, plus built-in **English / 한국어** language switching in Settings (auto-detects OS locale on first run).
 - **Native OS Drag & Drop**: Drop any Git repository folder directly onto the window to open it in a tab — or drop a regular folder for one-click `git init`.
-- **Local-First & Zero Telemetry**: Official builds ship with no central server — all repositories, **Multi-Repo Workspaces**, and **Saved Patches** remain strictly on your device (private Git remotes work directly via SSH keys or Git Credential Manager). Teams who want cross-device sync can optionally point a build at their own self-hosted backend.
+- **100% Local-Only & Zero Telemetry**: Zero central server, cloud backend, or telemetry — all repositories, **Multi-Repo Workspaces**, and **Saved Patches** stay strictly on your device, and private Git remotes authenticate directly via SSH keys or your OS Git Credential Manager.
 
 ---
 
@@ -53,8 +53,8 @@ GitHedgehog renders with Direct3D 11 on Windows, Vulkan on Linux, and Metal on m
 <p>Drag and drop any local project folder onto GitHedgehog to open existing Git repositories immediately or initialize new ones in one click.</p>
 <img src="assets/screenshots/welcome-dropzone.png" alt="GitHedgehog Welcome Screen and Drag-and-Drop" width="100%" />
 
-### Settings, GitHub Account & Language Switcher
-<p>Manage unified GitHub OAuth authentication, switch between English and Korean instantaneously, and toggle themes cleanly.</p>
+### Settings & Language Switcher
+<p>Configure repository author identity, switch between English and Korean instantaneously, and toggle Light / Dark themes cleanly.</p>
 <img src="assets/screenshots/settings.png" alt="GitHedgehog Settings and Language Switcher" width="100%" />
 
 ---
@@ -68,7 +68,7 @@ GitHedgehog renders with Direct3D 11 on Windows, Vulkan on Linux, and Metal on m
 | **Branching & History** | Branch create/checkout/merge/delete, Tags, Stash push/pop/apply/drop, **3-Way Merge Conflict Editor**, **Interactive Rebase GUI** (`pick`/`reword`/`squash`/`fixup`/`edit`/`drop`), 50-step Undo/Redo |
 | **Advanced Git** | **Git Flow** (`init`, `feature`, `release`, `hotfix`), **Worktrees** (add/remove/terminal), **Submodules**, **Git LFS** & **Git Hooks** inspection |
 | **Integrated Terminal** | Cross-platform `portable-pty` worktree-aware multi-session dockable terminal with bounded 2,000-line scrollback |
-| **Productivity & Sync** | **Multi-Repo Workspaces**, **Saved Patches** (local on-device storage with optional self-hosted sync), **PR & Issues** view (when self-hosted GitHub OAuth is configured), Command Palette, OS Keyring storage |
+| **Productivity & Local Data** | **Multi-Repo Workspaces**, **Saved Patches** (100% on-device storage with cross-process locking), Command Palette, native SSH / Git Credential Manager support |
 | **Usability** | Native Drag & Drop repo opening, Classic Light & Dark themes, **English / 한국어** instant language toggle |
 
 ---
@@ -91,7 +91,7 @@ We recommend Git 2.34 or newer. Install Git and run `git --version` to check tha
 
 ### Windows (10 / 11, `x86_64`)
 1. Download and run `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` from Releases.
-2. Installs `git-hedgehog.exe`, `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES.txt`, and `README.md`, and registers GitHedgehog in **Windows Settings → Apps → Installed Apps**, Start Menu, and the `githedgehog://` URL scheme (no Administrator rights required for per-user install).
+2. Installs `git-hedgehog.exe`, `LICENSE`, `NOTICE`, `PRIVACY.md`, `THIRD-PARTY-LICENSES.txt`, and `README.md`, and registers GitHedgehog in **Windows Settings → Apps → Installed Apps**, Start Menu, and the `githedgehog://` URL scheme (no Administrator rights or separate Visual C++ Redistributable required).
 
 ### Linux (Ubuntu 22.04 LTS & 24.04 LTS, `x86_64`)
 **Option A — Debian Package (`.deb`, Recommended):**
@@ -132,7 +132,6 @@ gh attestation verify <downloaded-archive> --repo jsk41755/GitHedgehog
 ### Prerequisites
 - **Rust** (stable toolchain, Edition 2024)
 - **Git** CLI
-- **CMake** (required by `aws-lc-sys` for `rustls` TLS)
 
 ### Windows
 ```powershell
@@ -143,11 +142,10 @@ cargo build --locked --release --bin git-hedgehog
 ### Ubuntu 22.04 LTS / 24.04 LTS
 ```bash
 sudo apt-get update && sudo apt-get install -y \
-  build-essential cmake pkg-config clang \
+  build-essential pkg-config clang \
   libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-  libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
-  libsecret-1-dev libdbus-1-dev
+  libfontconfig1-dev libfreetype6-dev libvulkan-dev
 
 cargo build --locked --release --bin git-hedgehog
 ./target/release/git-hedgehog
@@ -173,16 +171,13 @@ cargo test --locked --workspace
 git-hedgehog/
 ├── crates/
 │   ├── hedgehog-core/      # Native git engine, DAG swimlane layout, diff/hunk parser, 3-way merge, rebase, GitFlow, undo/redo, watcher
-│   ├── hedgehog-auth/      # GitHub OAuth 2.0 PKCE, OS Keyring storage, GitHub REST API (Private repos, PRs, Issues), cloud sync
+│   ├── hedgehog-auth/      # Pure on-device local store (LocalStore) for Multi-Repo Workspaces and Saved Patches
 │   ├── hedgehog-terminal/  # Cross-platform portable-pty multi-session terminal with bounded ring buffer
 │   └── hedgehog-app/       # GPUI desktop UI, themes, i18n (EN/KO), commit graph, diff/merge/rebase views, drag & drop
 ├── assets/
 │   ├── icons/              # Flat Hedgehog PNG/ICO app icons
 │   ├── packaging/          # Windows Inno Setup (.iss), Linux .desktop entry & macOS Info.plist
 │   └── screenshots/        # Documentation screenshots
-├── docs/
-│   └── database/
-│       └── schema.sql      # Optional self-hosted PostgreSQL schema & RLS policies for Workspaces and Saved Patches
 ├── scripts/
 │   └── generate-third-party-licenses.py  # Generates THIRD-PARTY-LICENSES.txt from Cargo metadata for releases
 └── .github/workflows/
@@ -197,8 +192,6 @@ git-hedgehog/
 
 GitHedgehog ships with a complete tag-driven release pipeline in [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
-If your deployment uses optional cloud sync, follow the [private patch migration guide](docs/database/README.md) before release. Existing GitHub-backed deployments require section 3 of [schema.sql](docs/database/schema.sql) on PostgreSQL 15 or newer. Updating the client alone leaves existing server policies in effect.
-
 Update the workspace version in `Cargo.toml`, run `cargo check --workspace` to refresh `Cargo.lock`, and commit both files. Push a matching tag such as `v0.1.0` to publish. The workflow rejects mismatched versions.
 ```bash
 git tag -a v0.1.0 -m "Release v0.1.0"
@@ -207,8 +200,8 @@ git push origin v0.1.0
 
 GitHub Actions automatically:
 1. Runs the full workspace test suite using `Cargo.lock`.
-2. Builds and packages release artifacts for **Windows (`x86_64` Inno Setup installer)**, **Ubuntu 22.04 & 24.04 LTS (`.deb` + `.tar.gz`)**, and **macOS (`arm64` + `x86_64` `.app.zip`)**.
-3. Checks each archive, tests `.deb` installation in clean Ubuntu containers, and runs packaged binaries with `--version` on the host architecture. Both macOS bundles are checked for architecture and code signatures.
+2. Builds and packages release artifacts for **Windows (`x86_64` statically-linked CRT Inno Setup installer)**, **Ubuntu 22.04 & 24.04 LTS (`.deb` + `.tar.gz`)**, and **macOS (`arm64` + `x86_64` `.app.zip`)**.
+3. Verifies every installer/archive, tests `.deb` install & uninstall in clean Ubuntu containers, checks PE CRT imports on Windows, and executes `--version` & `--self-check` natively on Windows, Linux, macOS Intel, and macOS Apple Silicon (`arm64`).
 4. Attaches cryptographic **GitHub Artifact Build Provenance Attestations** to every release binary.
 5. Generates `SHA256SUMS.txt` and publishes a **GitHub Release** with auto-generated release notes (any tag containing `-`, such as `v0.2.0-beta.1` or `v0.2.0-rc.1`, is automatically marked as a Pre-release).
 

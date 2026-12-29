@@ -8,9 +8,9 @@
 
 ## Security Architecture Highlights
 
-- **OS Native Keyring**: All GitHub OAuth tokens and refresh tokens are stored exclusively in your operating system's credential manager (Windows Credential Manager, macOS Keychain, or Linux Secret Service) — never written to `.git/config` or plaintext files.
-- **PKCE S256 OAuth Flow**: GitHub authentication uses OAuth 2.0 with PKCE (`S256`) over a localhost loopback callback.
-- **Ephemeral Git Credentials**: Private repository operations pass credentials via ephemeral `GIT_ASKPASS` helpers scoped to individual Git invocations.
+- **Zero External Backend & Zero Telemetry**: GitHedgehog operates 100% locally with no bundled cloud backend, OAuth endpoints, or telemetry collectors.
+- **Native Git Credential Handling**: Private repository authentication is delegated strictly to your local Git installation (SSH keys or your OS Git Credential Manager) — GitHedgehog never stores remote credentials in plaintext or `.git/config`.
+- **Hardened Local Storage & Git Subprocess Safety**: Local workspaces and saved patches use cross-process file locking, atomic file writes, and case-safe sidecar naming; Git subprocess invocations scrub inherited `GIT_DIR` / `GIT_WORK_TREE` variables and guard against overwriting untracked/ignored local files.
 - **Supply-Chain Provenance**: Official GitHub Releases include `SHA256SUMS.txt` and GitHub Artifact Build Provenance Attestations.
 
 ## Reporting a Vulnerability

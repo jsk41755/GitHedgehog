@@ -20,17 +20,15 @@ compatible with Apache License 2.0, including:
   License: Apache-2.0
 - Lucide Icons (bundled via gpui-kit-assets)
   License: ISC (https://lucide.dev/license)
-- Rust async, HTTP, TLS, and crypto ecosystem:
-  Tokio, Reqwest, Rustls, Serde, Chrono, UUID, Tracing, Keyring
-  License: MIT / Apache-2.0 / ISC
-- aws-lc-rs, aws-lc-sys, ring
-  License: ISC / Apache-2.0 / BSD-3-Clause / OpenSSL-compatible notices
+- Rust async, serialization, and utility ecosystem:
+  Tokio, Serde, Chrono, UUID, Tracing, SHA-2, Directories
+  License: MIT / Apache-2.0
 - ICU4X Unicode data & locale crates (`icu_*`, `litemap`, `zerovec`, `yoke`)
   License: Unicode-3.0
 - Image & vector rendering crates (`tiny-skia`, `ravif`, `exr`, `encoding_rs`)
   License: BSD-3-Clause / MIT / Apache-2.0
 - portable-pty (MIT), notify (CC0-1.0)
-- Unmodified MPL-2.0 transitive crates (`dwrote`, `option-ext`) used as part
+- Unmodified MPL-2.0 transitive crates (`option-ext`) used as part
   of a Larger Work under Section 3.3 of the Mozilla Public License 2.0.
   Source code for these crates is publicly available on https://crates.io/.
 - Additional transitive crates carrying notice files (`uds_windows`,

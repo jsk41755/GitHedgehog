@@ -11,15 +11,13 @@ By contributing to this repository, you agree to abide by our [Code of Conduct](
 ### Prerequisites
 - **Rust** stable toolchain (Edition 2024)
 - **Git** CLI available on `PATH`
-- **CMake** (required for TLS `aws-lc-sys` builds)
 - **Linux (Ubuntu 22.04 / 24.04 LTS)** native libraries:
   ```bash
   sudo apt-get update && sudo apt-get install -y \
-    build-essential cmake pkg-config clang \
+    build-essential pkg-config clang \
     libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
     libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-    libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
-    libsecret-1-dev libdbus-1-dev
+    libfontconfig1-dev libfreetype6-dev libvulkan-dev
   ```
 - **macOS**: Xcode Command Line Tools (`xcode-select --install`)
 
@@ -40,7 +38,7 @@ cargo run --bin git-hedgehog
 ## Architecture Guidelines
 
 - **`crates/hedgehog-core`**: Pure Git CLI orchestration, DAG layout, diff/hunk patch builder, 3-way merge parser, rebase planner, Git Flow, undo/redo, and file watcher. Keep this crate UI-agnostic and well unit-tested.
-- **`crates/hedgehog-auth`**: Unified GitHub OAuth 2.0 PKCE flow, OS Keyring storage (chunked UTF-8 secrets for Windows 2,560-byte compatibility), GitHub REST API, and cloud sync.
+- **`crates/hedgehog-auth`**: Pure on-device local store (`LocalStore`) for multi-repo workspaces and saved patches with atomic writes, cross-process file locking, and case-safe sidecar storage.
 - **`crates/hedgehog-terminal`**: Cross-platform `portable-pty` terminal sessions with bounded scrollback buffers.
 - **`crates/hedgehog-app`**: GPUI desktop UI, themes (`theme.rs`), bilingual i18n (`i18n.rs`), and interactive views.
 

@@ -69,8 +69,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit tests
         run: cargo test --locked --workspace
-      - name: Build Windows release binary
-        run: cargo build --locked --release --bin git-hedgehog
+      - name: Build Windows release binary (static CRT)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked --release --target x86_64-pc-windows-msvc --bin git-hedgehog
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force "target\release" | Out-Null
+          Copy-Item -Force "target\x86_64-pc-windows-msvc\release\git-hedgehog.exe" "target\release\git-hedgehog.exe"
       - name: Sign Windows binary (optional Authenticode via Secrets)
         shell: pwsh
         env:
@@ -87,9 +95,13 @@ jobs:
           try {
             $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
             if (-not $signtool) { throw "signtool.exe not found on runner" }
-            & $signtool.FullName sign /f $pfxPath /p $env:WIN_CERT_PWD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target\release\git-hedgehog.exe
+            $env:WIN_CERT_PFX_PATH = $pfxPath
+            $env:WIN_SIGNTOOL_PATH = $signtool.FullName
+            & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "assets\packaging\windows\sign-installer.ps1" "target\release\git-hedgehog.exe"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
+            Remove-Item Env:WIN_CERT_PFX_PATH -ErrorAction SilentlyContinue
+            Remove-Item Env:WIN_SIGNTOOL_PATH -ErrorAction SilentlyContinue
             Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
           }
       - name: Package Windows Inno Setup installer
@@ -185,6 +197,26 @@ jobs:
               }
             }
             $exe = Join-Path $dest "git-hedgehog.exe"
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $dumpbinPath = $null
+            if (Test-Path $vswhere) {
+              $dumpbinPath = (& $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1)
+            }
+            if (-not $dumpbinPath) {
+              $dumpbinObj = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+              if ($dumpbinObj) { $dumpbinPath = $dumpbinObj.FullName }
+            }
+            if (-not $dumpbinPath) {
+              throw "dumpbin.exe not found on runner to verify static CRT linkage"
+            }
+            $imports = (& $dumpbinPath /DEPENDENTS $exe | Select-String -Pattern '\.dll$' | ForEach-Object { $_.Line.Trim() })
+            if (-not $imports -or $imports.Count -eq 0) {
+              throw "Failed to inspect PE DLL imports for $exe"
+            }
+            $forbiddenCrt = $imports | Where-Object { $_ -match '^(vcruntime140|msvcp140|concrt140|api-ms-win-crt-)' }
+            if ($forbiddenCrt) {
+              throw "Windows binary unexpectedly imports dynamic VC++ CRT DLL(s): $($forbiddenCrt -join ', ')"
+            }
             $out = Join-Path $env:RUNNER_TEMP "verify-windows-version.txt"
             Remove-Item -Force $out -ErrorAction SilentlyContinue
             $proc = Start-Process -FilePath $exe -ArgumentList "--version" -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $out
@@ -251,16 +283,15 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - name: Install native GPUI & keyring build dependencies
+      - name: Install native GPUI build dependencies
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git zstd python3 \
-            build-essential cmake pkg-config clang \
+            build-essential pkg-config clang \
             libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
-            libsecret-1-dev libdbus-1-dev
+            libfontconfig1-dev libfreetype6-dev libvulkan-dev
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -312,14 +343,26 @@ jobs:
           Section: devel
           Priority: optional
           Architecture: amd64
-          Depends: ca-certificates, git, libdbus-1-3, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, libwayland-client0, libstdc++6
-          Recommends: gnome-keyring | kwalletmanager, dbus-user-session
+          Depends: ca-certificates, git, libx11-6, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libvulkan1, libwayland-client0, libstdc++6, xdg-utils
+          Recommends: mesa-vulkan-drivers, xdg-desktop-portal, dbus-user-session
           Maintainer: GitHedgehog Contributors
           Description: Ultra-lightweight native Rust & GPUI Git GUI client
            GitHedgehog is a fast, cross-platform native desktop Git client
            featuring a classic desktop layout, GPU-accelerated commit graph,
            3-way merge conflict editor, interactive rebase GUI, and built-in terminal.
           EOF
+          cat > "${DEB_ROOT}/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q /usr/share/applications || true
+          fi
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+          fi
+          EOF
+          cp "${DEB_ROOT}/DEBIAN/postinst" "${DEB_ROOT}/DEBIAN/postrm"
+          chmod 0755 "${DEB_ROOT}/DEBIAN/postinst" "${DEB_ROOT}/DEBIAN/postrm"
           dpkg-deb --build --root-owner-group "${DEB_ROOT}" "dist/git-hedgehog_${CLEAN_VER}_${OS_SLUG}_amd64.deb"
       - name: Attest Linux build provenance
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -377,10 +420,13 @@ jobs:
           test -s ./git-hedgehog-*/THIRD-PARTY-LICENSES.txt
           test "$(./git-hedgehog-*/bin/git-hedgehog --version)" = "git-hedgehog $VERSION"
           test "$(./git-hedgehog-*/bin/git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
+          dpkg -r git-hedgehog
 
   build-macos:
     needs: prepare
     runs-on: macos-15-intel
+    outputs:
+      is_notarized: ${{ steps.bundle.outputs.is_notarized }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
@@ -396,6 +442,7 @@ jobs:
           cargo build --locked --release --target aarch64-apple-darwin --bin git-hedgehog
           cargo build --locked --release --target x86_64-apple-darwin --bin git-hedgehog
       - name: Assemble, sign & optionally notarize macOS .app bundles
+        id: bundle
         shell: bash
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
@@ -472,7 +519,8 @@ jobs:
             cp "dist/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
             if [[ -n "$MACOS_CERT_P12_BASE64" && -n "$MACOS_SIGNING_IDENTITY" ]]; then
-              codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$APP"
+              codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$APP/Contents/MacOS/git-hedgehog"
+              codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$APP"
               ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
               if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
                 NOTARY_JSON="$RUNNER_TEMP/notary-${ARCH}.json"
@@ -500,7 +548,8 @@ jobs:
                 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
               fi
             else
-              codesign --force --deep --sign - "$APP"
+              codesign --force --sign - "$APP/Contents/MacOS/git-hedgehog"
+              codesign --force --sign - "$APP"
               ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
             fi
             VERIFY_DIR="$RUNNER_TEMP/verify-$ARCH"
@@ -533,6 +582,7 @@ jobs:
               test "$("$BIN" --self-check)" = "git-hedgehog $CLEAN_VER self-check ok"
             fi
           done
+          echo "is_notarized=${IS_NOTARIZED}" >> "$GITHUB_OUTPUT"
       - name: Attest macOS build provenance
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v4
@@ -560,6 +610,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.clean_version }}
+          IS_NOTARIZED: ${{ needs.build-macos.outputs.is_notarized }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = "arm64"
@@ -573,6 +624,10 @@ jobs:
           test -s "$UNPACKED/Contents/Resources/PRIVACY.md"
           test -s "$UNPACKED/Contents/Resources/THIRD-PARTY-LICENSES.txt"
           codesign --verify --deep --strict "$UNPACKED"
+          if [[ "$IS_NOTARIZED" == "true" ]]; then
+            xcrun stapler validate "$UNPACKED"
+            spctl --assess --type execute --verbose "$UNPACKED"
+          fi
           BIN="$UNPACKED/Contents/MacOS/git-hedgehog"
           lipo "$BIN" -verify_arch arm64
           test "$("$BIN" --version)" = "git-hedgehog $VERSION"

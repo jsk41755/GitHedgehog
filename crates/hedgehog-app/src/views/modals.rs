@@ -8,8 +8,8 @@ use gpui_kit::*;
 use hedgehog_core::{DiffLineKind, RefKind};
 use std::sync::Arc;
 
-/// Renders modal overlays: Unified GitHub OAuth2 Login Gate, Clone Private Repo,
-/// Merge Branch Picker, Create Branch/Tag/Stash/PR/Worktree/CloudPatch/Workspace, Drop Non-Git Folder, Command Palette.
+/// Renders modal overlays: Push & Tag Push, Clone Repository, Merge Branch Picker,
+/// Create Branch/Tag/Stash/Worktree/SavedPatch/Workspace, Remote Management, Drop Non-Git Folder, Command Palette.
 pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> Option<AnyElement> {
     if app.modal == ModalKind::None {
         return None;

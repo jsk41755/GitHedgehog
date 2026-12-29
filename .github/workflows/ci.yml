@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04, macos-15-intel]
+        os: [windows-latest, ubuntu-24.04, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -40,22 +40,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential cmake pkg-config clang \
+            build-essential pkg-config clang \
             libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libfontconfig1-dev libfreetype6-dev libvulkan-dev libasound2-dev \
-            libsecret-1-dev libdbus-1-dev
+            libfontconfig1-dev libfreetype6-dev libvulkan-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Add Apple Silicon target on macOS
-        if: runner.os == 'macOS'
-        run: rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit tests
         run: cargo test --locked --workspace
       - name: Check full workspace compilation & Clippy lints
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Verify macOS arm64 cross-compilation
-        if: runner.os == 'macOS'
-        run: cargo check --locked --target aarch64-apple-darwin --bin git-hedgehog

@@ -232,7 +232,7 @@ def main() -> int:
         "",
         "GitHedgehog is licensed under the Apache License, Version 2.0.",
         "This binary distribution incorporates third-party open-source components.",
-        "Source code for unmodified MPL-2.0 crates (`option-ext`, `dwrote`) used as",
+        "Source code for unmodified MPL-2.0 crates (`option-ext`) used as",
         "part of this Larger Work (MPL-2.0 Section 3.3) is publicly available on",
         "https://crates.io/.",
         "",

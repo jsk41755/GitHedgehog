@@ -776,7 +776,7 @@ pub fn render_settings_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         .text_xs()
                         .text_color(p.text_muted)
                         .child(format!(
-                            "Runtime: Pure Rust + GPUI 0.3 GPU Renderer ({} / {}) · Native Git Binary · OS Keyring",
+                            "Runtime: Pure Rust + GPUI 0.3 GPU Renderer ({} / {}) · Native Git Binary · Local-Only Storage",
                             std::env::consts::OS,
                             std::env::consts::ARCH
                         )),
