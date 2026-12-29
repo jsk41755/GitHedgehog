@@ -1979,4 +1979,222 @@ mod integration_tests {
         let _ = std::fs::remove_dir_all(&origin_dir);
         let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
+
+    #[test]
+    fn dir_rename_stash_pull_rebase_legacy_git_fallback_and_copied_file_diff() {
+        // 1. Directory rename + Stash Apply / Stash Pop must protect ignored `new_dir/secret.env`
+        //    on BOTH modern Git (2.38+) AND legacy Git (< 2.38 fallback, e.g., Ubuntu 22.04 Git 2.34.1).
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("old_dir")).unwrap();
+        std::fs::write(engine.repo_path.join("old_dir/keep.txt"), "keep\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base old_dir", false, false).unwrap();
+
+        // Create a stash that adds `old_dir/secret.env` on top of the pre-rename commit.
+        std::fs::write(engine.repo_path.join("old_dir/secret.env"), "FROM_STASH\n").unwrap();
+        engine.run_git(&["add", "-f", "old_dir/secret.env"]).unwrap();
+        engine.stash_push(Some("add old_dir/secret.env"), false).unwrap();
+
+        // Rename `old_dir` -> `new_dir` and place an ignored local `new_dir/secret.env`.
+        engine.run_git(&["mv", "old_dir", "new_dir"]).unwrap();
+        engine.commit("rename old_dir to new_dir", false, false).unwrap();
+        std::fs::write(engine.repo_path.join("new_dir/secret.env"), "LOCAL_STASH_KEEP\n").unwrap();
+
+        let legacy_engine = engine.clone().with_legacy_merge_guard_for_test();
+        for (label, eng) in [("default", &engine), ("legacy-git-2.34", &legacy_engine)] {
+            let err_apply = eng.stash_apply(0).expect_err(&format!(
+                "{label}: stash_apply must protect ignored new_dir/secret.env"
+            ));
+            assert!(
+                err_apply.to_string().contains("new_dir/secret.env"),
+                "{label} stash_apply error: {err_apply}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("new_dir/secret.env")).unwrap(),
+                "LOCAL_STASH_KEEP\n"
+            );
+
+            let err_pop = eng.stash_pop(0).expect_err(&format!(
+                "{label}: stash_pop must protect ignored new_dir/secret.env"
+            ));
+            assert!(
+                err_pop.to_string().contains("new_dir/secret.env"),
+                "{label} stash_pop error: {err_pop}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("new_dir/secret.env")).unwrap(),
+                "LOCAL_STASH_KEEP\n"
+            );
+        }
+        engine.stash_drop(0).unwrap();
+
+        // 2. Simulated Git < 2.38 fallback MUST also protect merge, cherry-pick, and revert!
+        let base_before_rename = engine
+            .run_git(&["rev-parse", "HEAD~1"])
+            .unwrap()
+            .trim()
+            .to_string();
+        engine
+            .create_branch("feat-legacy-guard", Some(&base_before_rename), true)
+            .unwrap();
+        std::fs::write(engine.repo_path.join("old_dir/secret.env"), "FROM_FEAT\n").unwrap();
+        engine.run_git(&["add", "-f", "old_dir/secret.env"]).unwrap();
+        engine
+            .commit("feat adds old_dir/secret.env", false, false)
+            .unwrap();
+        let feat_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        engine.checkout("main").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("new_dir/secret.env")).unwrap(),
+            "LOCAL_STASH_KEEP\n"
+        );
+        let legacy_merge_err = legacy_engine
+            .merge("feat-legacy-guard", false)
+            .expect_err("legacy Git merge fallback must protect new_dir/secret.env");
+        assert!(
+            legacy_merge_err.to_string().contains("new_dir/secret.env"),
+            "got: {legacy_merge_err}"
+        );
+        let legacy_cp_err = legacy_engine
+            .cherry_pick(&feat_oid)
+            .expect_err("legacy Git cherry-pick fallback must protect new_dir/secret.env");
+        assert!(
+            legacy_cp_err.to_string().contains("new_dir/secret.env"),
+            "got: {legacy_cp_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("new_dir/secret.env")).unwrap(),
+            "LOCAL_STASH_KEEP\n"
+        );
+
+        // 3. Directory rename + PullMode::Rebase (BOTH directions: local renamed + remote added,
+        //    AND remote renamed + local added) must protect ignored `new_dir/secret.env` on both
+        //    modern Git and legacy Git fallback.
+        let origin_dir =
+            std::env::temp_dir().join(format!("hedgehog_dir_rebase_origin_{}", uuid::Uuid::new_v4()));
+        engine
+            .run_git(&["init", "--bare", "-b", "main", origin_dir.to_str().unwrap()])
+            .unwrap();
+        engine.add_remote("origin", origin_dir.to_str().unwrap()).unwrap();
+        // Push pre-rename commit as initial remote `main`.
+        engine
+            .run_git(&[
+                "push",
+                "-u",
+                "origin",
+                &format!("{base_before_rename}:refs/heads/main"),
+            ])
+            .unwrap();
+        engine
+            .run_git(&["branch", "--set-upstream-to=origin/main", "main"])
+            .unwrap();
+
+        let peer_dir =
+            std::env::temp_dir().join(format!("hedgehog_dir_rebase_peer_{}", uuid::Uuid::new_v4()));
+        GitEngine::clone_repo(origin_dir.to_str().unwrap(), &peer_dir).unwrap();
+        let peer = GitEngine::open(&peer_dir).unwrap();
+        for (k, v) in [
+            ("user.name", "Peer"),
+            ("user.email", "peer@example.com"),
+            ("commit.gpgSign", "false"),
+        ] {
+            peer.run_git(&["config", k, v]).unwrap();
+        }
+        // Direction A: remote adds `old_dir/secret.env`, local `main` renamed `old_dir -> new_dir`.
+        std::fs::write(peer_dir.join("old_dir/secret.env"), "FROM_REMOTE\n").unwrap();
+        peer.run_git(&["add", "-f", "old_dir/secret.env"]).unwrap();
+        peer.commit("remote adds old_dir/secret.env", false, false)
+            .unwrap();
+        peer.push_branch("origin", "main", "main", false).unwrap();
+
+        for (label, eng) in [("default", &engine), ("legacy-git-2.34", &legacy_engine)] {
+            let err_rb = eng.pull(PullMode::Rebase).expect_err(&format!(
+                "{label}: Pull Rebase (local rename) must protect new_dir/secret.env"
+            ));
+            assert!(
+                err_rb.to_string().contains("new_dir/secret.env"),
+                "{label} pull rebase dir-A error: {err_rb}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("new_dir/secret.env")).unwrap(),
+                "LOCAL_STASH_KEEP\n"
+            );
+        }
+
+        // Direction B: remote renamed `old_dir -> new_dir`, local branch added `old_dir/secret.env`,
+        // and ignored local `new_dir/secret.env` exists on disk.
+        let origin_b =
+            std::env::temp_dir().join(format!("hedgehog_dir_rebase_origin_b_{}", uuid::Uuid::new_v4()));
+        engine
+            .run_git(&["init", "--bare", "-b", "main", origin_b.to_str().unwrap()])
+            .unwrap();
+        engine.add_remote("origin_b", origin_b.to_str().unwrap()).unwrap();
+        // Push local `main` (which renamed `old_dir -> new_dir`) to `origin_b/main`.
+        engine
+            .run_git(&["push", "origin_b", "main:refs/heads/main"])
+            .unwrap();
+        // Switch local to `feat-legacy-guard` (which added `old_dir/secret.env`) tracking `origin_b/main`.
+        engine.checkout("feat-legacy-guard").unwrap();
+        engine
+            .run_git(&["branch", "--set-upstream-to=origin_b/main", "feat-legacy-guard"])
+            .unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("new_dir")).unwrap();
+        std::fs::write(engine.repo_path.join("new_dir/secret.env"), "LOCAL_DIR_B_KEEP\n").unwrap();
+
+        for (label, eng) in [("default", &engine), ("legacy-git-2.34", &legacy_engine)] {
+            let err_rb_b = eng.pull(PullMode::Rebase).expect_err(&format!(
+                "{label}: Pull Rebase (remote rename) must protect new_dir/secret.env"
+            ));
+            assert!(
+                err_rb_b.to_string().contains("new_dir/secret.env"),
+                "{label} pull rebase dir-B error: {err_rb_b}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("new_dir/secret.env")).unwrap(),
+                "LOCAL_DIR_B_KEEP\n"
+            );
+        }
+        std::fs::remove_file(engine.repo_path.join("new_dir/secret.env")).unwrap();
+
+        // 4. Copied file staged diff MUST NOT return an empty FileDiff (even with `diff.renames=copies`
+        //    and `old_path = Some("orig.txt")` passed to `file_diff_with_old_path`).
+        let orig_body = (1..=12)
+            .map(|i| format!("orig-line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(engine.repo_path.join("orig.txt"), &orig_body).unwrap();
+        engine.stage_file("orig.txt").unwrap();
+        engine.commit("add orig.txt", false, false).unwrap();
+
+        engine.run_git(&["config", "diff.renames", "copies"]).unwrap();
+        engine.run_git(&["config", "status.renames", "copies"]).unwrap();
+        std::fs::write(
+            engine.repo_path.join("copy.txt"),
+            format!("{orig_body}copied-extra-line\n"),
+        )
+        .unwrap();
+        engine.stage_file("copy.txt").unwrap();
+
+        let copy_diff_with_old = engine
+            .file_diff_with_old_path("copy.txt", Some("orig.txt"), true, false)
+            .unwrap();
+        assert_eq!(copy_diff_with_old.path, "copy.txt");
+        assert!(
+            !copy_diff_with_old.hunks.is_empty() && copy_diff_with_old.additions >= 13,
+            "copied file diff with old_path must show full added hunks, got: {copy_diff_with_old:?}"
+        );
+        let copy_diff_plain = engine.file_diff("copy.txt", true, false).unwrap();
+        assert!(
+            !copy_diff_plain.hunks.is_empty() && copy_diff_plain.additions >= 13,
+            "copied file diff without old_path must show full added hunks, got: {copy_diff_plain:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&origin_b);
+        let _ = std::fs::remove_dir_all(&peer_dir);
+        let _ = std::fs::remove_dir_all(&origin_dir);
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
 }

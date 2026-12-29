@@ -108,9 +108,15 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
                 && p != file.path
             {
                 file.old_path = Some(p);
-            } else if let Some(p) = line.strip_prefix("rename from ") {
+            } else if let Some(p) = line
+                .strip_prefix("rename from ")
+                .or_else(|| line.strip_prefix("copy from "))
+            {
                 file.old_path = Some(unescape_git_c_quoted(p.trim_end_matches('\r')));
-            } else if let Some(p) = line.strip_prefix("rename to ") {
+            } else if let Some(p) = line
+                .strip_prefix("rename to ")
+                .or_else(|| line.strip_prefix("copy to "))
+            {
                 file.path = unescape_git_c_quoted(p.trim_end_matches('\r'));
             }
             file.header_lines.push(line.to_string());

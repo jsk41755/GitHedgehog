@@ -60,6 +60,8 @@ pub struct GitEngine {
     git_dir: PathBuf,
     git_common_dir: PathBuf,
     git_binary: PathBuf,
+    #[cfg(test)]
+    force_legacy_merge_guard: bool,
 }
 
 impl GitEngine {
@@ -115,7 +117,15 @@ impl GitEngine {
             git_dir,
             git_common_dir,
             git_binary,
+            #[cfg(test)]
+            force_legacy_merge_guard: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_legacy_merge_guard_for_test(mut self) -> Self {
+        self.force_legacy_merge_guard = true;
+        self
     }
 
     pub fn git_dir(&self) -> &Path {
@@ -1429,6 +1439,8 @@ impl GitEngine {
                 "diff.noprefix=false",
                 "-c",
                 "diff.mnemonicPrefix=false",
+                "-c",
+                "diff.renames=true",
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -1453,8 +1465,10 @@ impl GitEngine {
             let mut parsed = raw.map(parse_unified_diff).unwrap_or_default();
             let mut diff = if let Some(src) = rename_src {
                 parsed
-                    .into_iter()
-                    .find(|d| d.path == path && d.old_path.as_deref() == Some(src))
+                    .iter()
+                    .position(|d| d.path == path && d.old_path.as_deref() == Some(src))
+                    .or_else(|| parsed.iter().position(|d| d.path == path))
+                    .map(|idx| parsed.swap_remove(idx))
                     .unwrap_or(FileDiff {
                         path: path.to_owned(),
                         old_path: Some(src.to_owned()),
@@ -2311,8 +2325,9 @@ impl GitEngine {
     }
 
     /// Guards `git rebase` (both non-interactive Pull Rebase and Interactive Rebase) against
-    /// overwriting or deleting untracked/ignored local files when moving `HEAD` onto `onto_rev`
-    /// and when replaying every commit in `<range_base>..HEAD` — in ONE combined index check.
+    /// overwriting or deleting untracked/ignored local files when moving `HEAD` onto `onto_rev`,
+    /// replaying every commit in `<range_base>..HEAD`, or synthesizing paths via directory-rename
+    /// detection during replay (on both Git 2.38+ and older Git such as 2.34.1).
     pub(crate) fn check_rebase_onto_ignored_file_conflicts(
         &self,
         onto_rev: &str,
@@ -2345,8 +2360,14 @@ impl GitEngine {
         } else {
             self.run_git(&["ls-tree", "-r", "--name-only", "-z", onto_oid, "--"])?
         };
-        let mut combined = onto_raw;
+        let mut candidates: std::collections::HashSet<String> = onto_raw
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
 
+        let mut effective_base: Option<String> = None;
+        let mut will_replay = false;
         if has_head {
             let skip_range = skip_if_ancestor
                 && upstream_base.is_none()
@@ -2354,30 +2375,72 @@ impl GitEngine {
                     .run_git(&["merge-base", "--is-ancestor", onto_oid, "HEAD"])
                     .is_ok();
             if !skip_range {
+                will_replay = true;
                 let range_base = upstream_base.unwrap_or(onto_oid);
                 let range = format!("{range_base}..HEAD");
                 let log_raw = self.run_git(&[
+                    "-c",
+                    "diff.renames=true",
                     "log",
                     "--no-show-signature",
                     "--format=",
-                    "--name-only",
-                    "--diff-filter=ACMRT",
+                    "--name-status",
+                    "-M",
                     "-z",
                     &range,
                     "--",
                 ])?;
-                if !combined.is_empty() && !combined.ends_with('\0') {
-                    combined.push('\0');
+                let mut local_dir_renames = std::collections::HashSet::new();
+                let mut local_touched = std::collections::HashSet::new();
+                parse_name_status_z(&log_raw, &mut local_dir_renames, &mut local_touched);
+                candidates.extend(local_touched.iter().cloned());
+                // Also project replayed commits through each other's directory renames
+                // (guards interactive rebase commit reordering).
+                project_paths_through_dir_renames(&local_touched, &local_dir_renames, &mut candidates);
+
+                effective_base = if let Some(ub) = upstream_base {
+                    self.run_git(&[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        "--end-of-options",
+                        &format!("{ub}^{{commit}}"),
+                    ])
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                } else {
+                    self.run_git(&["merge-base", "HEAD", onto_oid])
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                };
+
+                if let Some(ref base_oid) = effective_base {
+                    let onto_ns = self.run_git(&[
+                        "-c",
+                        "diff.renames=true",
+                        "diff",
+                        "--name-status",
+                        "-M",
+                        "-z",
+                        base_oid,
+                        onto_oid,
+                        "--",
+                    ])?;
+                    let mut onto_dir_renames = std::collections::HashSet::new();
+                    let mut onto_touched = std::collections::HashSet::new();
+                    parse_name_status_z(&onto_ns, &mut onto_dir_renames, &mut onto_touched);
+                    project_paths_through_dir_renames(&local_touched, &onto_dir_renames, &mut candidates);
+                    project_paths_through_dir_renames(&onto_touched, &local_dir_renames, &mut candidates);
                 }
-                combined.push_str(&log_raw);
             }
         }
-        self.check_untracked_conflicts_for_paths(
-            combined
-                .split('\0')
-                .map(|p| p.trim_start_matches(['\n', '\r']))
-                .filter(|p| !p.is_empty()),
-        )
+        self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str))?;
+        if will_replay {
+            self.check_merge_tree_ignored_file_conflicts(effective_base.as_deref(), onto_oid)?;
+        }
+        Ok(())
     }
 
     /// Guards `cherry-pick` and `revert` against silently overwriting ignored/untracked local files.
@@ -2412,9 +2475,13 @@ impl GitEngine {
     }
 
     /// Simulates a 3-way merge in memory via `git merge-tree --write-tree` (Git 2.38+) to catch
-    /// paths synthesized by Git's `ort` directory-rename detection (e.g., `old_dir/` moved to
-    /// `new_dir/` on `HEAD` while the incoming commit adds `old_dir/secret.env`, which `ort`
+    /// paths synthesized by Git's directory-rename detection (e.g., `old_dir/` moved to
+    /// `new_dir/` on `HEAD` while the incoming commit adds `old_dir/secret.env`, which Git
     /// writes to `new_dir/secret.env`). Never touches the working tree or index.
+    ///
+    /// When `git merge-tree --write-tree` is unavailable or exits with an error (> 1, e.g.,
+    /// Ubuntu 22.04's Git 2.34.1), automatically falls back to a Git 2.20+-compatible 3-way
+    /// directory-rename projection using `git diff --name-status -M -z` (fail-closed on errors).
     fn check_merge_tree_ignored_file_conflicts(
         &self,
         merge_base: Option<&str>,
@@ -2436,47 +2503,136 @@ impl GitEngine {
             return Ok(());
         };
         let other_oid = other_oid_raw.trim();
-        let mut cmd = base_command(self.git_binary());
-        cmd.current_dir(&self.repo_path)
-            .args(["merge-tree", "--write-tree", "--no-messages"]);
-        if let Some(base) = merge_base {
-            cmd.arg(format!("--merge-base={base}"));
+
+        #[cfg(test)]
+        let skip_merge_tree = self.force_legacy_merge_guard;
+        #[cfg(not(test))]
+        let skip_merge_tree = false;
+
+        if !skip_merge_tree {
+            let mut cmd = base_command(self.git_binary());
+            cmd.current_dir(&self.repo_path)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["merge-tree", "--write-tree", "--no-messages"]);
+            if let Some(base) = merge_base {
+                cmd.arg(format!("--merge-base={base}"));
+            }
+            cmd.args(["HEAD", other_oid]);
+            if let Ok(output) = cmd.output() {
+                // `git merge-tree --write-tree` exits 0 on clean merge and 1 on conflict while
+                // printing the merged tree OID on line 1. Any exit code > 1 (e.g., 129 on
+                // Git < 2.38) falls through to the universal 3-way fallback below.
+                let code = output.status.code().unwrap_or(2);
+                if code <= 1 {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    if let Some(tree_oid) = stdout.lines().next().map(str::trim)
+                        && (tree_oid.len() == 40 || tree_oid.len() == 64)
+                        && tree_oid.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        let raw = self.run_git(&[
+                            "diff-tree",
+                            "-r",
+                            "--no-commit-id",
+                            "--name-only",
+                            "--diff-filter=ACMRT",
+                            "-z",
+                            "HEAD",
+                            tree_oid,
+                            "--",
+                        ])?;
+                        return self
+                            .check_untracked_conflicts_for_paths(raw.split('\0').filter(|p| !p.is_empty()));
+                    }
+                }
+            }
         }
-        cmd.args(["HEAD", other_oid]);
-        let Ok(output) = cmd.output() else {
-            return Ok(());
+
+        self.check_3way_dir_rename_fallback(merge_base, other_oid)
+    }
+
+    /// Universal Git 2.20+-compatible 3-way directory-rename conflict check used whenever
+    /// `git merge-tree --write-tree` is unsupported (such as Ubuntu 22.04's Git 2.34.1) or fails.
+    fn check_3way_dir_rename_fallback(&self, merge_base: Option<&str>, other_oid: &str) -> Result<()> {
+        let base_oid = if let Some(base) = merge_base {
+            let Ok(resolved) = self.run_git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{base}^{{commit}}"),
+            ]) else {
+                return Ok(());
+            };
+            resolved.trim().to_string()
+        } else {
+            let mut cmd = base_command(self.git_binary());
+            cmd.current_dir(&self.repo_path)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["merge-base", "HEAD", other_oid]);
+            let output = cmd.output()?;
+            match output.status.code() {
+                Some(0) => {
+                    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if s.is_empty() {
+                        return Ok(());
+                    }
+                    s
+                }
+                // Exit code 1 with empty stderr means unrelated histories (no merge base);
+                // Git itself refuses unrelated merges without `--allow-unrelated-histories`.
+                Some(1) if output.stderr.is_empty() => return Ok(()),
+                _ => {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    return Err(HedgehogError::GitCommandFailed {
+                        command: "git merge-base".into(),
+                        stderr,
+                    });
+                }
+            }
         };
-        // `git merge-tree --write-tree` exits 0 on clean merge and 1 on conflict while STILL
-        // printing the merged tree OID on line 1. Exit codes > 1 indicate unsupported syntax
-        // (older Git < 2.38) or unrelated histories; leave those to direct checks & Git itself.
-        let code = output.status.code().unwrap_or(2);
-        if code > 1 {
-            return Ok(());
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let Some(tree_oid) = stdout.lines().next().map(str::trim) else {
-            return Ok(());
-        };
-        if !(tree_oid.len() == 40 || tree_oid.len() == 64) || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Ok(());
-        }
-        let raw = self.run_git(&[
-            "diff-tree",
-            "-r",
-            "--no-commit-id",
-            "--name-only",
-            "--diff-filter=ACMRT",
+
+        let head_ns = self.run_git(&[
+            "-c",
+            "diff.renames=true",
+            "diff",
+            "--name-status",
+            "-M",
             "-z",
+            &base_oid,
             "HEAD",
-            tree_oid,
             "--",
         ])?;
-        self.check_untracked_conflicts_for_paths(raw.split('\0').filter(|p| !p.is_empty()))
+        let other_ns = self.run_git(&[
+            "-c",
+            "diff.renames=true",
+            "diff",
+            "--name-status",
+            "-M",
+            "-z",
+            &base_oid,
+            other_oid,
+            "--",
+        ])?;
+        let mut head_dir_renames = std::collections::HashSet::new();
+        let mut head_touched = std::collections::HashSet::new();
+        parse_name_status_z(&head_ns, &mut head_dir_renames, &mut head_touched);
+
+        let mut other_dir_renames = std::collections::HashSet::new();
+        let mut other_touched = std::collections::HashSet::new();
+        parse_name_status_z(&other_ns, &mut other_dir_renames, &mut other_touched);
+
+        let mut projected = std::collections::HashSet::new();
+        project_paths_through_dir_renames(&other_touched, &head_dir_renames, &mut projected);
+        project_paths_through_dir_renames(&head_touched, &other_dir_renames, &mut projected);
+        if projected.is_empty() {
+            return Ok(());
+        }
+        self.check_untracked_conflicts_for_paths(projected.iter().map(String::as_str))
     }
 
     /// Guards `stash apply` and `stash pop` against silently overwriting ignored/untracked local
-    /// files from either the stashed tracked tree (`stash^1..stash`) or stashed untracked tree (`stash^3`).
+    /// files from the stashed tracked tree (`stash^1..stash`), stashed untracked tree (`stash^3`),
+    /// AND 3-way directory-rename projections (both committed in `HEAD` and staged in the index).
     fn check_stash_ignored_file_conflicts(&self, stash_ref: &str) -> Result<()> {
         let Ok(stash_oid_raw) = self.run_git(&[
             "rev-parse",
@@ -2489,17 +2645,22 @@ impl GitEngine {
         };
         let stash_oid = stash_oid_raw.trim();
         let base_ref = format!("{stash_oid}^1");
-        let mut combined = String::new();
+        let mut candidates = std::collections::HashSet::new();
+        let mut stash_dir_renames = std::collections::HashSet::new();
+        let mut stash_touched = std::collections::HashSet::new();
         if let Ok(tracked) = self.run_git(&[
+            "-c",
+            "diff.renames=true",
             "diff",
-            "--name-only",
-            "--diff-filter=ACMRT",
+            "--name-status",
+            "-M",
             "-z",
             &base_ref,
             stash_oid,
             "--",
         ]) {
-            combined.push_str(&tracked);
+            parse_name_status_z(&tracked, &mut stash_dir_renames, &mut stash_touched);
+            candidates.extend(stash_touched.iter().cloned());
         }
         let untracked_parent = format!("{stash_oid}^3");
         if self
@@ -2508,12 +2669,38 @@ impl GitEngine {
             && let Ok(untracked) =
                 self.run_git(&["ls-tree", "-r", "--name-only", "-z", &untracked_parent, "--"])
         {
-            if !combined.is_empty() && !combined.ends_with('\0') {
-                combined.push('\0');
-            }
-            combined.push_str(&untracked);
+            candidates.extend(
+                untracked
+                    .split('\0')
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string),
+            );
         }
-        self.check_untracked_conflicts_for_paths(combined.split('\0').filter(|p| !p.is_empty()))
+        // Also guard against uncommitted staged directory renames (`git mv old_dir new_dir`)
+        // that `git merge-tree HEAD <stash>` would not see because they live only in the index.
+        if self
+            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_ok()
+            && let Ok(staged_ns) = self.run_git(&[
+                "-c",
+                "diff.renames=true",
+                "diff",
+                "--cached",
+                "--name-status",
+                "-M",
+                "-z",
+                "HEAD",
+                "--",
+            ])
+        {
+            let mut staged_dir_renames = std::collections::HashSet::new();
+            let mut staged_touched = std::collections::HashSet::new();
+            parse_name_status_z(&staged_ns, &mut staged_dir_renames, &mut staged_touched);
+            project_paths_through_dir_renames(&stash_touched, &staged_dir_renames, &mut candidates);
+            project_paths_through_dir_renames(&staged_touched, &stash_dir_renames, &mut candidates);
+        }
+        self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str))?;
+        self.check_merge_tree_ignored_file_conflicts(Some(&base_ref), stash_oid)
     }
 
     fn check_untracked_conflicts_for_paths<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Result<()> {
@@ -3946,5 +4133,103 @@ fn char_to_change_kind(c: char) -> FileChangeKind {
         'T' => FileChangeKind::TypeChanged,
         'U' => FileChangeKind::Unmerged,
         _ => FileChangeKind::Modified,
+    }
+}
+
+/// Records directory rename pairs implied by moving `old_path` -> `new_path`, including
+/// peeling matching trailing directory components (e.g. `old_dir/sub/f` -> `new_dir/sub/f`
+/// records both `("old_dir/sub", "new_dir/sub")` and `("old_dir", "new_dir")`).
+fn record_dir_rename_pairs(
+    old_path: &str,
+    new_path: &str,
+    out: &mut std::collections::HashSet<(String, String)>,
+) {
+    let mut old_dir = old_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut new_dir = new_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    while old_dir != new_dir {
+        out.insert((old_dir.to_string(), new_dir.to_string()));
+        match (old_dir.rsplit_once('/'), new_dir.rsplit_once('/')) {
+            (Some((old_parent, old_leaf)), Some((new_parent, new_leaf))) if old_leaf == new_leaf => {
+                old_dir = old_parent;
+                new_dir = new_parent;
+            }
+            (Some((old_parent, old_leaf)), None) if old_leaf == new_dir && !new_dir.is_empty() => {
+                out.insert((old_parent.to_string(), String::new()));
+                break;
+            }
+            (None, Some((new_parent, new_leaf))) if new_leaf == old_dir && !old_dir.is_empty() => {
+                out.insert((String::new(), new_parent.to_string()));
+                break;
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Parses NUL-delimited output of `git diff --name-status -M -z` or
+/// `git log --format= --name-status -M -z` into directory rename pairs and touched paths.
+fn parse_name_status_z(
+    raw: &str,
+    dir_renames: &mut std::collections::HashSet<(String, String)>,
+    touched_paths: &mut std::collections::HashSet<String>,
+) {
+    let mut iter = raw.split('\0');
+    while let Some(token) = iter.next() {
+        let status = token.trim_start_matches(['\n', '\r']);
+        if status.is_empty() {
+            continue;
+        }
+        let first = status.as_bytes()[0];
+        if first == b'R' || first == b'C' {
+            let Some(old_p) = iter.next() else {
+                break;
+            };
+            let Some(new_p) = iter.next() else {
+                break;
+            };
+            if first == b'R' && !old_p.is_empty() && !new_p.is_empty() {
+                record_dir_rename_pairs(old_p, new_p, dir_renames);
+            }
+            if !new_p.is_empty() {
+                touched_paths.insert(new_p.to_string());
+            }
+        } else {
+            let Some(p) = iter.next() else {
+                break;
+            };
+            if matches!(first, b'A' | b'M' | b'T') && !p.is_empty() {
+                touched_paths.insert(p.to_string());
+            }
+        }
+    }
+}
+
+/// Projects `paths` through every matching `(old_dir -> new_dir)` rename pair so
+/// ignored/untracked files at the destination of a directory rename are detected
+/// even on older Git versions (< 2.38) that do not support `git merge-tree --write-tree`.
+fn project_paths_through_dir_renames(
+    paths: &std::collections::HashSet<String>,
+    dir_renames: &std::collections::HashSet<(String, String)>,
+    out: &mut std::collections::HashSet<String>,
+) {
+    for p in paths {
+        for (old_dir, new_dir) in dir_renames {
+            let suffix = if old_dir.is_empty() {
+                if !new_dir.is_empty() && (p == new_dir || p.starts_with(&format!("{new_dir}/"))) {
+                    continue;
+                }
+                p.as_str()
+            } else if let Some(rest) = p.strip_prefix(old_dir.as_str()).and_then(|r| r.strip_prefix('/')) {
+                rest
+            } else {
+                continue;
+            };
+            let projected = if new_dir.is_empty() {
+                suffix.to_string()
+            } else {
+                format!("{new_dir}/{suffix}")
+            };
+            out.insert(projected);
+        }
     }
 }
