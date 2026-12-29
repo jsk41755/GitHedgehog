@@ -19,6 +19,100 @@ use std::path::{Path, PathBuf};
 /// Owner identifier for all local on-device records (kept compatible with existing `offline_db.json`).
 pub const LOCAL_USER_ID: &str = "local-hedgehog-user";
 
+const RAW_PATCH_BASE64_HEADER: &str = "HEDGEHOG-RAW-PATCH-BASE64-V1\n";
+const RAW_PATCH_BASE64_HEADER_CRLF: &str = "HEDGEHOG-RAW-PATCH-BASE64-V1\r\n";
+
+fn is_valid_base64_payload(encoded: &str) -> bool {
+    let mut non_ws: usize = 0;
+    let mut pad: usize = 0;
+    for b in encoded.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            if pad > 2 {
+                return false;
+            }
+            non_ws += 1;
+            continue;
+        }
+        if pad > 0 {
+            return false;
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
+            return false;
+        }
+        non_ws += 1;
+    }
+    let data_chars = non_ws.saturating_sub(pad);
+    non_ws >= 2 && non_ws % 4 != 1 && data_chars >= 2 && (pad == 0 || non_ws.is_multiple_of(4))
+}
+
+/// Validates that a stored patch body is non-empty, contains no NUL bytes, and (if wrapped
+/// with the Base64 raw-patch header) holds a structurally valid Base64 payload.
+fn is_valid_patch_body(content: &str) -> bool {
+    if content.trim().is_empty() || content.contains('\0') {
+        return false;
+    }
+    if let Some(encoded) = content
+        .strip_prefix(RAW_PATCH_BASE64_HEADER)
+        .or_else(|| content.strip_prefix(RAW_PATCH_BASE64_HEADER_CRLF))
+    {
+        return is_valid_base64_payload(encoded);
+    }
+    true
+}
+
+/// Returns `true` when `content` looks like a complete Git patch payload produced by
+/// `export_wip_patch` (either a structurally valid `HEDGEHOG-RAW-PATCH-BASE64-V1` envelope
+/// or a unified diff with real patch body/metadata lines). Used to distinguish a valid backup
+/// from a UTF-8-decodable corrupted or truncated sidecar file without breaking plain-text fixtures.
+fn looks_like_structured_patch(content: &str) -> bool {
+    if !is_valid_patch_body(content) {
+        return false;
+    }
+    if content.starts_with(RAW_PATCH_BASE64_HEADER) || content.starts_with(RAW_PATCH_BASE64_HEADER_CRLF) {
+        return true;
+    }
+    let has_diff_git = content.lines().any(|l| l.starts_with("diff --git "));
+    let has_body_marker = content.lines().any(|l| {
+        l.starts_with("@@ ")
+            || l.starts_with("Binary files ")
+            || l.starts_with("GIT binary patch")
+            || l.starts_with("new file mode ")
+            || l.starts_with("deleted file mode ")
+            || l.starts_with("rename to ")
+            || l.starts_with("copy to ")
+            || l.starts_with("new mode ")
+    });
+    if has_diff_git && has_body_marker {
+        return true;
+    }
+    let has_minus = content.lines().any(|l| l.starts_with("--- "));
+    let has_plus = content.lines().any(|l| l.starts_with("+++ "));
+    let has_hunk = content.lines().any(|l| l.starts_with("@@ "));
+    has_minus && has_plus && has_hunk
+}
+
+/// Returns `true` if `candidate` is at least as valid as `reference` (i.e. valid patch body,
+/// and if `reference` is a structured Git patch, `candidate` must also be a structured Git patch).
+fn sidecar_is_valid_against(candidate: &str, reference: &str) -> bool {
+    if !is_valid_patch_body(candidate) {
+        return false;
+    }
+    if looks_like_structured_patch(reference) {
+        looks_like_structured_patch(candidate)
+    } else {
+        true
+    }
+}
+
+enum RollbackOp {
+    RemoveCreated(PathBuf),
+    RestoreRename { orig: PathBuf, moved: PathBuf },
+}
+
 /// Multi-repo Workspace persisted locally.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRecord {
@@ -248,11 +342,17 @@ impl LocalDb {
     /// If so, atomically migrates `ABC.patch` to its collision-free hashed filename
     /// (`h_<sha256("ABC")>.patch`) first so writing `abc.patch` on Windows/macOS never destroys
     /// the legacy patch's body.
+    ///
+    /// If `h_<sha256("ABC")>.patch` already exists on disk but is corrupted/unreadable while
+    /// `ABC.patch` is valid, rescues `ABC.patch` over the corrupt file instead of discarding
+    /// the valid legacy backup.
     fn migrate_colliding_legacy_sidecar(
         patches_dir: &Path,
         canonical_name: &str,
         exact_entries: &mut HashSet<OsString>,
-    ) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
+        rollback: &mut Vec<RollbackOp>,
+        post_commit_cleanup: &mut VecDeque<PathBuf>,
+    ) -> anyhow::Result<()> {
         let target_lower = canonical_name.to_ascii_lowercase();
         let colliding_name = exact_entries
             .iter()
@@ -260,30 +360,62 @@ impl LocalDb {
             .find(|name| *name != canonical_name && name.to_ascii_lowercase() == target_lower)
             .map(str::to_string);
         let Some(old_name) = colliding_name else {
-            return Ok(None);
+            return Ok(());
         };
         let Some(legacy_id) = old_name.strip_suffix(".patch") else {
-            return Ok(None);
+            return Ok(());
         };
         let migrated_name = Self::sidecar_filename(legacy_id)?;
         let old_path = patches_dir.join(&old_name);
         let new_path = patches_dir.join(&migrated_name);
         if migrated_name == old_name {
-            return Ok(None);
+            return Ok(());
         }
+        let new_content = fs::read_to_string(&new_path).ok();
+        let old_content = fs::read_to_string(&old_path).ok();
+        let new_valid_for_old = match (new_content.as_deref(), old_content.as_deref()) {
+            (Some(nc), Some(oc)) => sidecar_is_valid_against(nc, oc),
+            (Some(nc), None) => is_valid_patch_body(nc),
+            (None, _) => false,
+        };
+        let old_is_valid = old_content.as_deref().is_some_and(is_valid_patch_body);
         if !Self::exact_filename_in_set(exact_entries, &migrated_name) {
             fs::rename(&old_path, &new_path)?;
             exact_entries.remove(OsStr::new(&old_name));
             exact_entries.insert(OsString::from(&migrated_name));
-            Ok(Some((old_path, new_path)))
+            rollback.push(RollbackOp::RestoreRename {
+                orig: old_path,
+                moved: new_path,
+            });
+        } else if !new_valid_for_old && old_is_valid {
+            // Canonical hashed copy is corrupt/truncated while the legacy file is valid:
+            // preserve the corrupt file in a rollback backup and promote the valid legacy backup.
+            let bak = patches_dir.join(format!(".bak-{}.tmp", rand::random::<u64>()));
+            fs::rename(&new_path, &bak)?;
+            rollback.push(RollbackOp::RestoreRename {
+                orig: new_path.clone(),
+                moved: bak.clone(),
+            });
+            fs::rename(&old_path, &new_path)?;
+            exact_entries.remove(OsStr::new(&old_name));
+            rollback.push(RollbackOp::RestoreRename {
+                orig: old_path,
+                moved: new_path,
+            });
+            post_commit_cleanup.push_back(bak);
         } else {
-            // Canonical hashed copy already exists; stage away the stale legacy duplicate so
-            // creating `canonical_name` gets the exact lowercase directory entry on NTFS/APFS.
+            // Canonical hashed copy is already valid (or both are unreadable); stage away the
+            // stale legacy duplicate so creating `canonical_name` gets exact lowercase casing.
             let staged = patches_dir.join(format!(".mig-{}.tmp", rand::random::<u64>()));
             fs::rename(&old_path, &staged)?;
             exact_entries.remove(OsStr::new(&old_name));
-            Ok(Some((old_path, staged)))
+            rollback.push(RollbackOp::RestoreRename {
+                orig: old_path,
+                moved: staged.clone(),
+            });
+            post_commit_cleanup.push_back(staged);
         }
+        Ok(())
     }
 
     fn write_patch_body_exact(
@@ -336,10 +468,15 @@ impl LocalDb {
         let patches_dir = dir.join("offline_patches");
         let exact_entries = Self::read_dir_exact_entries(&patches_dir);
 
+        let mut unstructured_fallback: Option<String> = None;
+
         if Self::exact_filename_in_set(&exact_entries, &canonical_name) {
             let target = patches_dir.join(&canonical_name);
             match fs::read_to_string(&target) {
-                Ok(content) if !content.is_empty() && !content.contains('\0') => return Ok(content),
+                Ok(content) if looks_like_structured_patch(&content) => return Ok(content),
+                Ok(content) if is_valid_patch_body(&content) => {
+                    unstructured_fallback = Some(content);
+                }
                 Ok(_) => {}
                 Err(e)
                     if matches!(
@@ -353,30 +490,53 @@ impl LocalDb {
             && Self::exact_filename_in_set(&exact_entries, &legacy_name)
         {
             let legacy_target = patches_dir.join(legacy_name);
-            if let Ok(content) = fs::read_to_string(&legacy_target)
-                && !content.is_empty()
-                && !content.contains('\0')
-            {
-                return Ok(content);
+            if let Ok(content) = fs::read_to_string(&legacy_target) {
+                if looks_like_structured_patch(&content) {
+                    return Ok(content);
+                }
+                if unstructured_fallback.is_none() && is_valid_patch_body(&content) {
+                    unstructured_fallback = Some(content);
+                }
             }
         }
-        // Backwards-compatible fallback for legacy inline JSON rows.
-        let db = Self::load(dir)?;
-        let Some(row) = db.cloud_patches.into_iter().find(|p| p.id == patch_id) else {
-            return Err(anyhow!("Patch not found locally"));
-        };
-        if !row.patch_content.is_empty() {
-            return Ok(row.patch_content);
+        // Backwards-compatible fallback for legacy inline JSON rows (also rescues a valid
+        // structured patch backup when the on-disk sidecar contains UTF-8 garbage/truncation).
+        let db_opt = Self::load(dir).ok();
+        let row_opt = db_opt
+            .as_ref()
+            .and_then(|db| db.cloud_patches.iter().find(|p| p.id == patch_id));
+        if let Some(row) = row_opt {
+            if looks_like_structured_patch(&row.patch_content) {
+                return Ok(row.patch_content.clone());
+            }
+            if unstructured_fallback.is_none() && is_valid_patch_body(&row.patch_content) {
+                unstructured_fallback = Some(row.patch_content.clone());
+            }
         }
-        // If `offline_db.json` has the metadata row but its sidecar was lost during a manual restore,
+        // If `offline_db.json` has the metadata row but its sidecar was lost or corrupted,
         // read the body from the untouched legacy `local_db.json` backup if present.
         if let Ok(Some(legacy_db)) = Self::load_file(&dir.join("local_db.json"))
             && let Some(legacy_row) = legacy_db
                 .cloud_patches
                 .into_iter()
-                .find(|p| p.id == patch_id && !p.patch_content.is_empty())
+                .find(|p| p.id == patch_id && is_valid_patch_body(&p.patch_content))
         {
-            return Ok(legacy_row.patch_content);
+            if looks_like_structured_patch(&legacy_row.patch_content) {
+                return Ok(legacy_row.patch_content);
+            }
+            if unstructured_fallback.is_none() {
+                unstructured_fallback = Some(legacy_row.patch_content);
+            }
+        }
+        if let Some(fallback) = unstructured_fallback {
+            return Ok(fallback);
+        }
+        if db_opt.is_none() {
+            // Propagate corrupt DB parse errors if no valid sidecar satisfied the read.
+            Self::load(dir)?;
+        }
+        if row_opt.is_none() {
+            return Err(anyhow!("Patch not found locally"));
         }
         Err(anyhow!("Saved patch content is missing for '{patch_id}'"))
     }
@@ -402,10 +562,11 @@ impl LocalDb {
                     names.push(c.to_ascii_lowercase());
                 }
                 if let Some(legacy) = Self::legacy_sidecar_filename(&p.id) {
-                    let has_canonical = canonical
-                        .as_deref()
-                        .is_some_and(|c| Self::exact_filename_in_set(exact_entries, c));
-                    if !has_canonical {
+                    let has_valid_canonical = canonical.as_deref().is_some_and(|c| {
+                        Self::exact_filename_in_set(exact_entries, c)
+                            && Self::is_readable_nonempty_patch_file(&patches_dir.join(c))
+                    });
+                    if !has_valid_canonical {
                         names.push(legacy.to_ascii_lowercase());
                     }
                 }
@@ -443,7 +604,7 @@ impl LocalDb {
     }
 
     fn is_readable_nonempty_patch_file(path: &Path) -> bool {
-        fs::read_to_string(path).is_ok_and(|s| !s.is_empty() && !s.contains('\0'))
+        fs::read_to_string(path).is_ok_and(|s| is_valid_patch_body(&s))
     }
 
     fn has_readable_nonempty_sidecar_for_patch(
@@ -451,15 +612,25 @@ impl LocalDb {
         patch_id: &str,
         canonical_name: &str,
         exact_entries: &HashSet<OsString>,
+        reference_backup: Option<&str>,
     ) -> bool {
+        let check_file = |path: PathBuf| -> bool {
+            let Ok(content) = fs::read_to_string(path) else {
+                return false;
+            };
+            match reference_backup {
+                Some(ref_body) => sidecar_is_valid_against(&content, ref_body),
+                None => is_valid_patch_body(&content),
+            }
+        };
         if Self::exact_filename_in_set(exact_entries, canonical_name)
-            && Self::is_readable_nonempty_patch_file(&patches_dir.join(canonical_name))
+            && check_file(patches_dir.join(canonical_name))
         {
             return true;
         }
         if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id)
             && Self::exact_filename_in_set(exact_entries, &legacy_name)
-            && Self::is_readable_nonempty_patch_file(&patches_dir.join(&legacy_name))
+            && check_file(patches_dir.join(&legacy_name))
         {
             return true;
         }
@@ -468,7 +639,10 @@ impl LocalDb {
 
     fn insert_patch(dir: &Path, patch: CloudPatchRecord) -> anyhow::Result<()> {
         Self::validate_patch_id(&patch.id)?;
-        ensure!(!patch.patch_content.is_empty(), "Saved patch content is empty");
+        ensure!(
+            is_valid_patch_body(&patch.patch_content),
+            "Saved patch content is empty or corrupted"
+        );
         let upsert_id = patch.id.clone();
         Self::update_inner(dir, Some(&upsert_id), None, |db| {
             db.cloud_patches.retain(|existing| existing.id != patch.id);
@@ -549,8 +723,11 @@ impl LocalDb {
 
         file.seek(SeekFrom::Start(0))?;
         let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let mut header = String::new();
-        let header_bytes = reader.read_line(&mut header)? as u64;
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(1024);
+        let header_bytes = reader.read_until(b'\n', &mut raw_buf)? as u64;
+        let Ok(header) = std::str::from_utf8(&raw_buf) else {
+            return Ok(None);
+        };
         if !header.starts_with("{\"patches_sorted\":true,\"patches_ndjson\":true,")
             || !header.ends_with("\"cloud_patches\":[\n")
         {
@@ -564,27 +741,31 @@ impl LocalDb {
         let mut lo = array_start;
         if let Some(c) = cursor {
             let mut hi = array_end;
-            let mut line_buf = String::new();
             // Invariant: `lo` is always line-aligned and every record strictly before `lo` is `>= cursor`.
             while hi.saturating_sub(lo) > 32 * 1024 {
                 let mid = lo + (hi - lo) / 2;
                 reader.seek(SeekFrom::Start(mid))?;
-                line_buf.clear();
-                let skipped = reader.read_line(&mut line_buf)? as u64;
+                // Advance to the next raw `0x0A` newline byte WITHOUT decoding UTF-8, because
+                // `mid` can land inside a multi-byte UTF-8 character (e.g. Korean/CJK/emoji).
+                raw_buf.clear();
+                let skipped = reader.read_until(b'\n', &mut raw_buf)? as u64;
                 let line_pos = mid + skipped;
                 if skipped == 0 || line_pos >= hi {
                     break;
                 }
-                line_buf.clear();
-                let read = reader.read_line(&mut line_buf)? as u64;
+                raw_buf.clear();
+                let read = reader.read_until(b'\n', &mut raw_buf)? as u64;
                 if read == 0 {
                     return Ok(None);
                 }
-                if line_buf.trim() == "]}" {
+                let Ok(line_str) = std::str::from_utf8(&raw_buf) else {
+                    return Ok(None);
+                };
+                if line_str.trim() == "]}" {
                     hi = mid;
                     continue;
                 }
-                let Some(rec) = Self::parse_ndjson_patch_line(&line_buf) else {
+                let Some(rec) = Self::parse_ndjson_patch_line(line_str) else {
                     return Ok(None);
                 };
                 if rec.author_id != LOCAL_USER_ID {
@@ -602,14 +783,19 @@ impl LocalDb {
         let target = page_size + 1;
         let mut collected = Vec::with_capacity(target);
         let mut prev_key: Option<(i64, String)> = None;
-        let mut line_buf = String::new();
         loop {
-            line_buf.clear();
-            let n = reader.read_line(&mut line_buf)?;
-            if n == 0 || line_buf.trim() == "]}" {
+            raw_buf.clear();
+            let n = reader.read_until(b'\n', &mut raw_buf)?;
+            if n == 0 {
                 break;
             }
-            let Some(mut rec) = Self::parse_ndjson_patch_line(&line_buf) else {
+            let Ok(line_str) = std::str::from_utf8(&raw_buf) else {
+                return Ok(None);
+            };
+            if line_str.trim() == "]}" {
+                break;
+            }
+            let Some(mut rec) = Self::parse_ndjson_patch_line(line_str) else {
                 return Ok(None);
             };
             if let Some((prev_ts, ref prev_id)) = prev_key
@@ -746,54 +932,69 @@ impl LocalDb {
 
         let patches_dir = dir.join("offline_patches");
         let mut exact_entries = Self::read_dir_exact_entries(&patches_dir);
-        let mut newly_created_sidecars: Vec<PathBuf> = Vec::new();
-        let mut overwritten_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut migrated_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut temp_migrated_cleanup: VecDeque<PathBuf> = VecDeque::new();
+        let mut rollback_ops: Vec<RollbackOp> = Vec::new();
+        let mut post_commit_cleanup: VecDeque<PathBuf> = VecDeque::new();
 
-        let rollback_writes =
-            |created: Vec<PathBuf>, backups: Vec<(PathBuf, PathBuf)>, migrated: Vec<(PathBuf, PathBuf)>| {
-                for path in created {
-                    let _ = fs::remove_file(path);
+        let run_rollback = |ops: Vec<RollbackOp>| {
+            for op in ops.into_iter().rev() {
+                match op {
+                    RollbackOp::RemoveCreated(path) => {
+                        let _ = fs::remove_file(path);
+                    }
+                    RollbackOp::RestoreRename { orig, moved } => {
+                        let _ = fs::rename(moved, orig);
+                    }
                 }
-                for (orig, bak) in backups.into_iter().rev() {
-                    let _ = fs::rename(bak, orig);
-                }
-                for (orig, moved) in migrated.into_iter().rev() {
-                    let _ = fs::rename(moved, orig);
-                }
-            };
+            }
+        };
 
         for p in &mut db.cloud_patches {
             if !p.patch_content.is_empty() {
                 let canonical_name = Self::sidecar_filename(&p.id)?;
                 let is_explicit_upsert = upsert_patch_id == Some(p.id.as_str());
+                if !is_valid_patch_body(&p.patch_content) {
+                    if is_explicit_upsert {
+                        run_rollback(rollback_ops);
+                        return Err(anyhow!("Saved patch content is empty or corrupted"));
+                    }
+                    // Never overwrite a valid sidecar (or write corrupt inline data onto disk).
+                    if Self::has_readable_nonempty_sidecar_for_patch(
+                        &patches_dir,
+                        &p.id,
+                        &canonical_name,
+                        &exact_entries,
+                        None,
+                    ) {
+                        p.patch_content.clear();
+                    }
+                    continue;
+                }
                 // Never overwrite a valid readable sidecar on disk with stale inline backup
                 // content restored from `local_db.json` or an older `offline_db.json` backup.
-                // However, if the existing sidecar on disk is corrupt/unreadable/NUL-damaged,
-                // DO repair it using the valid inline backup instead of discarding the backup!
+                // However, if the existing sidecar on disk is corrupt/unreadable/NUL-damaged/
+                // broken-Base64/truncated compared to the valid inline backup, DO repair it
+                // instead of discarding the backup!
                 if !is_explicit_upsert
                     && Self::has_readable_nonempty_sidecar_for_patch(
                         &patches_dir,
                         &p.id,
                         &canonical_name,
                         &exact_entries,
+                        Some(&p.patch_content),
                     )
                 {
                     p.patch_content.clear();
                     continue;
                 }
-                if let Some((orig, moved)) =
-                    Self::migrate_colliding_legacy_sidecar(&patches_dir, &canonical_name, &mut exact_entries)?
-                {
-                    if moved
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(".mig-"))
-                    {
-                        temp_migrated_cleanup.push_back(moved.clone());
-                    }
-                    migrated_sidecars.push((orig, moved));
+                if let Err(e) = Self::migrate_colliding_legacy_sidecar(
+                    &patches_dir,
+                    &canonical_name,
+                    &mut exact_entries,
+                    &mut rollback_ops,
+                    &mut post_commit_cleanup,
+                ) {
+                    run_rollback(rollback_ops);
+                    return Err(e);
                 }
                 let existed = Self::exact_filename_in_set(&exact_entries, &canonical_name);
                 if existed {
@@ -801,21 +1002,25 @@ impl LocalDb {
                     let bak = patches_dir.join(format!(".bak-{}.tmp", rand::random::<u64>()));
                     if let Err(e) = fs::copy(&target, &bak) {
                         let _ = fs::remove_file(&bak);
-                        rollback_writes(newly_created_sidecars, overwritten_backups, migrated_sidecars);
+                        run_rollback(rollback_ops);
                         return Err(e.into());
                     }
-                    overwritten_backups.push((target, bak));
+                    rollback_ops.push(RollbackOp::RestoreRename {
+                        orig: target,
+                        moved: bak.clone(),
+                    });
+                    post_commit_cleanup.push_back(bak);
                 }
                 match Self::write_patch_body_exact(&patches_dir, &canonical_name, &p.patch_content) {
                     Ok(written) => {
                         if !existed {
-                            newly_created_sidecars.push(written);
+                            rollback_ops.push(RollbackOp::RemoveCreated(written));
                             exact_entries.insert(OsString::from(&canonical_name));
                         }
                         p.patch_content.clear();
                     }
                     Err(e) => {
-                        rollback_writes(newly_created_sidecars, overwritten_backups, migrated_sidecars);
+                        run_rollback(rollback_ops);
                         return Err(e);
                     }
                 }
@@ -834,7 +1039,7 @@ impl LocalDb {
             match Self::stage_delete_patch_sidecars(dir, del_id, &db.cloud_patches, &exact_entries) {
                 Ok(staged) => staged,
                 Err(e) => {
-                    rollback_writes(newly_created_sidecars, overwritten_backups, migrated_sidecars);
+                    run_rollback(rollback_ops);
                     return Err(e);
                 }
             }
@@ -864,17 +1069,14 @@ impl LocalDb {
             for (orig, temp) in staged_deletes {
                 let _ = fs::rename(temp, orig);
             }
-            rollback_writes(newly_created_sidecars, overwritten_backups, migrated_sidecars);
+            run_rollback(rollback_ops);
             return Err(e);
         }
 
         for (_orig, temp) in staged_deletes {
             let _ = fs::remove_file(temp);
         }
-        for (_orig, bak) in overwritten_backups {
-            let _ = fs::remove_file(bak);
-        }
-        for stale in temp_migrated_cleanup {
+        for stale in post_commit_cleanup {
             let _ = fs::remove_file(stale);
         }
         Ok(())
@@ -1617,6 +1819,143 @@ mod tests {
         let (empty, more_end) = store.list_patches_after(Some(&end_cursor), 50).unwrap();
         assert!(!more_end);
         assert!(empty.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn korean_utf8_ndjson_bsearch_and_corrupt_patch_never_replaces_valid_backup() {
+        let dir = std::env::temp_dir().join(format!("hedgehog-ko-corrupt-{}", rand::random::<u64>()));
+        fs::create_dir_all(dir.join("offline_patches")).unwrap();
+        let store = LocalStore::in_dir(&dir);
+
+        // 1. Save 150 Korean-titled patches (exceeding the 32 KiB binary-search threshold)
+        //    and paginate every single page via `list_patches_after` — must NEVER fail with
+        //    UTF-8 InvalidData when binary-search `mid` lands inside a 3-byte Korean character.
+        let mut ko_patches = Vec::with_capacity(150);
+        for i in (0..150).rev() {
+            ko_patches.push(CloudPatchRecord {
+                id: format!("ko-{i:03}"),
+                share_code: format!("HH-KO-{i:03}"),
+                title: format!("한글 제목 패치 {i:03} — 가나다라마바사아자차카타파하 🦔"),
+                description: "다국어 본문 설명 테스트입니다".into(),
+                repo_name: "깃고슴도치".into(),
+                base_branch: "메인".into(),
+                author_id: LOCAL_USER_ID.into(),
+                author_email: "local@git-hedgehog.app".into(),
+                patch_content: String::new(),
+                created_at: 2_000_000 + i as i64,
+            });
+        }
+        let ko_db = LocalDb {
+            patches_sorted: true,
+            workspaces: vec![],
+            cloud_patches: ko_patches,
+        };
+        {
+            let mut f = BufWriter::new(File::create(dir.join("offline_db.json")).unwrap());
+            LocalDb::write_db_ndjson(&mut f, &ko_db).unwrap();
+            f.flush().unwrap();
+        }
+        assert!(
+            fs::metadata(dir.join("offline_db.json")).unwrap().len() > 32 * 1024,
+            "Korean NDJSON file must exceed 32 KiB so binary search executes"
+        );
+
+        let mut seen_ids = Vec::new();
+        let mut cursor: Option<PatchPageCursor> = None;
+        loop {
+            let (page, has_more) = store.list_patches_after(cursor.as_ref(), 50).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.last().map(PatchPageCursor::from_record);
+            seen_ids.extend(page.into_iter().map(|p| p.id));
+            if !has_more {
+                break;
+            }
+        }
+        let expected_ids: Vec<String> = (0..150).rev().map(|i| format!("ko-{i:03}")).collect();
+        assert_eq!(seen_ids, expected_ids);
+
+        // 2. Corrupt UTF-8 text or broken Base64 sidecar MUST NOT shadow or replace a valid
+        //    structured Git diff backup in `offline_db.json` or `local_db.json`.
+        let valid_diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        let valid_b64 = "HEDGEHOG-RAW-PATCH-BASE64-V1\nZGlmZiAtLWdpdCBhL2EudHh0IGIvYS50eHQK";
+        let backup_db = LocalDb {
+            patches_sorted: false,
+            workspaces: vec![],
+            cloud_patches: vec![
+                sample_patch("utf8-corrupt", valid_diff, 100),
+                sample_patch("b64-corrupt", valid_b64, 101),
+            ],
+        };
+        fs::write(
+            dir.join("offline_db.json"),
+            serde_json::to_vec(&backup_db).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("offline_patches").join("utf8-corrupt.patch"),
+            "corrupted-garbage-not-a-diff",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("offline_patches").join("b64-corrupt.patch"),
+            "HEDGEHOG-RAW-PATCH-BASE64-V1\n!!!INVALID_BASE64!!!",
+        )
+        .unwrap();
+
+        assert_eq!(store.read_patch_body("utf8-corrupt").unwrap(), valid_diff);
+        assert_eq!(store.read_patch_body("b64-corrupt").unwrap(), valid_b64);
+
+        // Unrelated update must repair BOTH corrupt sidecars from the valid inline backups!
+        store
+            .save_workspace(WorkspaceRecord {
+                id: "ws-heal".into(),
+                user_id: LOCAL_USER_ID.into(),
+                name: "Heal".into(),
+                description: String::new(),
+                repo_paths: vec![],
+                updated_at: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("offline_patches").join("utf8-corrupt.patch")).unwrap(),
+            valid_diff
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("offline_patches").join("b64-corrupt.patch")).unwrap(),
+            valid_b64
+        );
+
+        // 3. Corrupt canonical hashed sidecar `h_<sha256("ABC")>.patch` colliding with valid legacy
+        //    `ABC.patch` when saving `"abc"`: MUST rescue `ABC.patch` instead of deleting it!
+        let hashed_abc = LocalDb::sidecar_filename("ABC").unwrap();
+        fs::write(dir.join("offline_patches").join("ABC.patch"), valid_diff).unwrap();
+        fs::write(
+            dir.join("offline_patches").join(&hashed_abc),
+            "HEDGEHOG-RAW-PATCH-BASE64-V1\n!broken!",
+        )
+        .unwrap();
+        store.save_patch(sample_patch("abc", valid_b64, 200)).unwrap();
+        assert_eq!(
+            store.read_patch_body("ABC").unwrap(),
+            valid_diff,
+            "valid legacy ABC.patch must rescue corrupt canonical hashed sidecar instead of being deleted"
+        );
+        assert_eq!(store.read_patch_body("abc").unwrap(), valid_b64);
+
+        // 4. Attempting to upsert a corrupt patch body over an existing valid patch MUST be rejected
+        //    while keeping the valid backup untouched on disk.
+        assert!(
+            store
+                .save_patch(sample_patch("abc", "HEDGEHOG-RAW-PATCH-BASE64-V1\n!!!", 201))
+                .is_err()
+        );
+        assert!(store.save_patch(sample_patch("abc", "   \n", 202)).is_err());
+        assert!(store.save_patch(sample_patch("abc", "bad\0nul", 203)).is_err());
+        assert_eq!(store.read_patch_body("abc").unwrap(), valid_b64);
 
         let _ = fs::remove_dir_all(&dir);
     }
