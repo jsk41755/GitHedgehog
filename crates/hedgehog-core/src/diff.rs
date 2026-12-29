@@ -101,6 +101,9 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
         } else {
             if let Some(p) = parse_file_header_path(line, "+++ ", "b/") {
                 file.path = p;
+                if file.old_path.as_deref() == Some(file.path.as_str()) {
+                    file.old_path = None;
+                }
             } else if let Some(p) = parse_file_header_path(line, "--- ", "a/")
                 && p != file.path
             {
@@ -311,8 +314,12 @@ pub fn build_hunk_patch(file: &FileDiff, hunk_index: usize) -> Result<String> {
         .get(hunk_index)
         .ok_or_else(|| HedgehogError::InvalidOperation(format!("Hunk {hunk_index} out of range")))?;
 
+    let omit_mode_change = file.hunks.len() > 1;
     let mut patch = String::new();
     for h in &file.header_lines {
+        if omit_mode_change && (h.starts_with("old mode ") || h.starts_with("new mode ")) {
+            continue;
+        }
         patch.push_str(h);
         patch.push('\n');
     }
@@ -350,12 +357,14 @@ pub fn build_line_patch(
         .get(hunk_index)
         .ok_or_else(|| HedgehogError::InvalidOperation(format!("Hunk {hunk_index} out of range")))?;
 
+    let selected_set: std::collections::HashSet<usize> = selected_line_indices.iter().copied().collect();
     let mut out_lines = Vec::with_capacity(hunk.lines.len());
     let mut old_count = 0usize;
     let mut new_count = 0usize;
+    let mut has_changes = false;
 
     for (idx, line) in hunk.lines.iter().enumerate() {
-        let is_selected = selected_line_indices.contains(&idx);
+        let is_selected = selected_set.contains(&idx);
         match line.kind {
             DiffLineKind::Context => {
                 out_lines.push((' ', line));
@@ -366,6 +375,7 @@ pub fn build_line_patch(
                 if is_selected {
                     out_lines.push(('+', line));
                     new_count += 1;
+                    has_changes = true;
                 } else if reverse {
                     // Keep as context when unstaging other lines
                     out_lines.push((' ', line));
@@ -377,6 +387,7 @@ pub fn build_line_patch(
                 if is_selected {
                     out_lines.push(('-', line));
                     old_count += 1;
+                    has_changes = true;
                 } else if !reverse {
                     // Keep as context when staging other lines
                     out_lines.push((' ', line));
@@ -385,6 +396,11 @@ pub fn build_line_patch(
                 }
             }
         }
+    }
+    if !has_changes {
+        return Err(HedgehogError::InvalidOperation(
+            "No changed lines selected for partial patch.".into(),
+        ));
     }
 
     let mut patch = String::new();
@@ -406,6 +422,9 @@ pub fn build_line_patch(
     });
 
     for h in &file.header_lines {
+        if h.starts_with("old mode ") || h.starts_with("new mode ") {
+            continue;
+        }
         if is_partial_new_file && (h.starts_with("new file mode ") || h == "--- /dev/null") {
             if h == "--- /dev/null"
                 && let Some(ref hdr) = derived_old_header

@@ -195,14 +195,13 @@ pub fn execute_interactive_rebase_for_head(
     let mut msg_index = String::new();
     let mut reword_count: usize = 0;
     let mut protected_messages: Vec<String> = Vec::new();
-    let has_reword = items.iter().any(|it| it.action == RebaseAction::Reword);
-    let has_squash = items.iter().any(|it| it.action == RebaseAction::Squash);
 
     // Fetch all commit bodies & full messages in ONE single `git log` invocation instead of
-    // spawning `git show` N times (cuts 100-commit Squash prep from ~7.5s to <0.05s).
+    // spawning `git show` N times (cuts 100-commit Squash prep from ~7.5s to <0.05s) and covers
+    // Reword, Squash, Pick, and Edit so `#`-prefixed subjects are never stripped on conflict continue.
     let mut commit_msgs: std::collections::HashMap<String, (String, String)> =
         std::collections::HashMap::new();
-    if has_reword || has_squash {
+    {
         let range = format!("{onto}..HEAD");
         let raw = engine.run_git(&[
             "log",
@@ -225,29 +224,7 @@ pub fn execute_interactive_rebase_for_head(
         }
     }
 
-    // Identify ONLY commits that actually participate in a Squash group (the Squash commit(s)
-    // plus the kept commit they squash into) so comment-char selection stays exact and fast.
-    let mut in_squash_group = vec![false; items.len()];
-    if has_squash {
-        let mut last_kept: Option<usize> = None;
-        for (i, item) in items.iter().enumerate() {
-            match item.action {
-                RebaseAction::Drop => {}
-                RebaseAction::Squash => {
-                    in_squash_group[i] = true;
-                    if let Some(prev) = last_kept {
-                        in_squash_group[prev] = true;
-                    }
-                }
-                RebaseAction::Fixup => {}
-                RebaseAction::Pick | RebaseAction::Reword | RebaseAction::Edit => {
-                    last_kept = Some(i);
-                }
-            }
-        }
-    }
-
-    for (i, item) in items.iter().enumerate() {
+    for item in items {
         // A validated OID and a fixed keyword suffice. Commit text does not
         // belong in executable rebase instructions.
         todo.push_str(&format!("{} {}\n", item.action.keyword(), item.oid));
@@ -264,11 +241,11 @@ pub fn execute_interactive_rebase_for_head(
             std::fs::write(messages.join(idx.to_string()), &content)?;
             msg_index.push_str(&format!("{} {idx}\n", item.oid));
             protected_messages.push(content);
-        } else if in_squash_group[i]
+        } else if item.action != RebaseAction::Drop
             && let Some((_, full_msg)) = commit_msgs.get(&item.oid)
         {
-            // Protect subjects/bodies of commits participating in a Squash group (e.g. `#123 Fix`)
-            // so Git's squash commit message cleanup never treats commit lines as comments.
+            // Protect subjects/bodies of all kept commits (Pick/Edit/Squash/Fixup) so neither
+            // squash cleanup nor conflict-continue strips `#`-prefixed lines.
             protected_messages.push(full_msg.clone());
         }
     }
@@ -286,6 +263,8 @@ pub fn execute_interactive_rebase_for_head(
     #[cfg(target_os = "windows")]
     cmd.args(["-c", "core.longpaths=true"]);
     cmd.args([
+        "-c",
+        "rebase.autoStash=false",
         "-c",
         "rebase.abbreviateCommands=false",
         "-c",

@@ -4215,14 +4215,19 @@ impl GitHedgehogApp {
                                     },
                                 );
                             } else if let Some(patch) = patch {
+                                let branch = repo.summary.head_branch.clone();
+                                let head_oid = repo.summary.head_oid.clone();
                                 repo.undo.push(
                                     format!("Discard {path_owned}"),
                                     UndoActionKind::DiscardPatch {
                                         file_path: path_owned.clone(),
                                         patch,
+                                        branch,
+                                        head_oid,
                                     },
                                 );
                             }
+                            repo.drafts.remove(&path_owned);
                             if repo
                                 .active_file_diff
                                 .as_ref()
@@ -4328,9 +4333,16 @@ impl GitHedgehogApp {
                 Ok(Ok((file_path, patch, updated))) => {
                     if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
                         if let Some(p) = patch {
+                            let branch = repo.summary.head_branch.clone();
+                            let head_oid = repo.summary.head_oid.clone();
                             repo.undo.push(
                                 format!("Discard hunk {}", hunk_idx + 1),
-                                UndoActionKind::DiscardPatch { file_path, patch: p },
+                                UndoActionKind::DiscardPatch {
+                                    file_path,
+                                    patch: p,
+                                    branch,
+                                    head_oid,
+                                },
                             );
                         }
                         repo.invalidate_blame();
@@ -4664,7 +4676,7 @@ impl GitHedgehogApp {
         };
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
-        let ts = entry.timestamp;
+        let entry_id = entry.id;
         let action = entry.action.clone();
         let label = if redo {
             self.language.t("Redoing...", "다시 실행 중...")
@@ -4685,7 +4697,7 @@ impl GitHedgehogApp {
                             .find(|r| r.engine.repo_path == root)
                             .and_then(|r| {
                                 r.retain_unsaved_drafts(cx);
-                                r.undo.commit_replayed(redo, ts)
+                                r.undo.commit_replayed(redo, entry_id)
                             })
                             .unwrap_or_else(|| {
                                 if redo {

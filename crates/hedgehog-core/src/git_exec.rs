@@ -908,10 +908,6 @@ impl GitEngine {
         self.status_v2_with_untracked("-uall")
     }
 
-    fn status_with_untracked(&self, untracked: &str) -> Result<WorkingTreeStatus> {
-        self.status_v2_with_untracked(untracked).map(|res| res.status)
-    }
-
     fn status_v2_with_untracked(&self, untracked: &str) -> Result<WorkingTreeAndHead> {
         // Pass `--no-ahead-behind` so repositories tens of thousands of commits ahead of
         // upstream avoid an expensive commit-graph walk (~191ms -> ~49ms); full refreshes
@@ -1116,16 +1112,47 @@ impl GitEngine {
     }
 
     pub fn unstage_file(&self, path: &str) -> Result<()> {
-        // Reset both sides of a rename. Copies leave the source intact.
-        let status = self.status_with_untracked("-uno")?;
-        let source = status
-            .staged
-            .iter()
-            .find(|f| f.path == path && f.kind == FileChangeKind::Renamed)
-            .and_then(|f| f.old_path.as_deref());
+        // Reset both sides of a staged rename using an index-only diff (never stats the working tree).
+        // Copies leave the source intact.
+        let mut source: Option<String> = None;
+        if self
+            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_ok()
+            && let Ok(raw) = self.file_command(&[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--cached",
+                "--name-status",
+                "-M",
+                "-z",
+                "HEAD",
+            ])
+        {
+            let mut parts = raw.split(|&b| b == 0);
+            while let Some(status_bytes) = parts.next() {
+                if status_bytes.is_empty() {
+                    continue;
+                }
+                let status = String::from_utf8_lossy(status_bytes);
+                if status.starts_with('R') {
+                    let old_p = parts.next().map(|b| String::from_utf8_lossy(b).into_owned());
+                    let new_p = parts.next().map(|b| String::from_utf8_lossy(b).into_owned());
+                    if new_p.as_deref() == Some(path) {
+                        source = old_p;
+                        break;
+                    }
+                } else if status.starts_with('C') {
+                    let _ = parts.next();
+                    let _ = parts.next();
+                } else {
+                    let _ = parts.next();
+                }
+            }
+        }
         let mut args = vec!["reset", "--", path];
-        if let Some(source) = source {
-            args.push(source);
+        if let Some(ref src) = source {
+            args.push(src.as_str());
         }
         self.file_command(&args)?;
         Ok(())
@@ -1164,22 +1191,27 @@ impl GitEngine {
         Ok(root)
     }
 
-    /// Generates an exact binary-safe unified diff of an unstaged tracked file
-    /// with canonical `a/`/`b/` prefixes so Undo (`DiscardPatch`) works regardless of user diff config.
+    /// Generates a bounded binary-safe unified diff of an unstaged tracked file
+    /// with canonical `a/`/`b/` prefixes so Undo (`DiscardPatch`) works regardless of user diff config
+    /// without buffering arbitrarily large binary files in RAM.
     pub fn discard_patch(&self, path: &str) -> Result<String> {
-        let bytes = self.file_command(&[
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "diff",
-            "--binary",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--",
-            path,
-        ])?;
+        let bytes = self.run_git_bytes_limited(
+            &[
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "diff",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--",
+                path,
+            ],
+            MAX_PREVIEW_BYTES,
+            "Undo patch exceeds 16 MiB limit.",
+        )?;
         String::from_utf8(bytes).map_err(|_| {
             HedgehogError::InvalidOperation("Cannot capture undo patch for non-UTF-8 diff".into())
         })
@@ -1639,7 +1671,8 @@ impl GitEngine {
     // --- Commits, Branches, Tags, Remotes ---
 
     pub fn commit(&self, message: &str, amend: bool, sign: bool) -> Result<String> {
-        let mut args = vec!["commit", "-m", message];
+        // `--cleanup=verbatim` prevents user `commit.cleanup=strip` from stripping `#`-prefixed lines.
+        let mut args = vec!["commit", "--cleanup=verbatim", "-m", message];
         if amend {
             args.push("--amend");
         }
@@ -1895,9 +1928,12 @@ impl GitEngine {
             }
         };
         self.check_ignored_file_conflicts(&resolved)?;
+        // Pass `--ff` explicitly when `!no_ff` so global `merge.ff=only` never breaks Merge.
         let mut args = vec!["merge", "--no-edit", "--commit", "--no-squash"];
         if no_ff {
             args.push("--no-ff");
+        } else {
+            args.push("--ff");
         }
         args.push(&resolved);
         self.run_git(&args)
@@ -2026,11 +2062,18 @@ impl GitEngine {
             .to_string();
 
         match mode {
-            // Explicitly pass `--no-squash --commit` so `branch.<name>.mergeoptions`
-            // (`--squash` / `--no-commit`) never override Merge or Fast-Forward Only.
+            // Explicitly pass `--ff --no-squash --commit` so `merge.ff=only` and
+            // `branch.<name>.mergeoptions` (`--squash` / `--no-commit`) never override Merge.
             PullMode::Merge => {
                 self.check_ignored_file_conflicts(&target_oid)?;
-                self.run_git(&["merge", "--no-edit", "--commit", "--no-squash", &merge_target])
+                self.run_git(&[
+                    "merge",
+                    "--ff",
+                    "--no-edit",
+                    "--commit",
+                    "--no-squash",
+                    &merge_target,
+                ])
             }
             PullMode::FastForwardOnly => {
                 self.check_ignored_file_conflicts(&target_oid)?;
@@ -2062,11 +2105,23 @@ impl GitEngine {
                     });
 
                 if let Some(fork_oid) = fork_point {
+                    // Purely ahead of remote (`target_oid == fork_oid`): already up to date,
+                    // avoiding a false-positive rebase block on local unpushed commits.
+                    if fork_oid == target_oid {
+                        return Ok("Already up to date.".into());
+                    }
                     self.check_rebase_onto_ignored_file_conflicts(&target_oid, Some(&fork_oid), false)?;
-                    self.run_git(&["rebase", "--onto", &target_oid, &fork_oid])
+                    self.run_git(&[
+                        "-c",
+                        "rebase.autoStash=false",
+                        "rebase",
+                        "--onto",
+                        &target_oid,
+                        &fork_oid,
+                    ])
                 } else {
                     self.check_rebase_onto_ignored_file_conflicts(&target_oid, None, true)?;
-                    self.run_git(&["rebase", &target_oid])
+                    self.run_git(&["-c", "rebase.autoStash=false", "rebase", &target_oid])
                 }
             }
         }
@@ -2136,14 +2191,13 @@ impl GitEngine {
 
     /// Guards `git rebase` (both non-interactive Pull Rebase and Interactive Rebase) against
     /// overwriting or deleting untracked/ignored local files when moving `HEAD` onto `onto_rev`
-    /// and when replaying every commit in `<range_base>..HEAD`.
+    /// and when replaying every commit in `<range_base>..HEAD` — in ONE combined index check.
     pub(crate) fn check_rebase_onto_ignored_file_conflicts(
         &self,
         onto_rev: &str,
         upstream_base: Option<&str>,
         skip_if_ancestor: bool,
     ) -> Result<()> {
-        self.check_ignored_file_conflicts(onto_rev)?;
         let Ok(onto_oid_raw) = self.run_git(&[
             "rev-parse",
             "--verify",
@@ -2157,31 +2211,49 @@ impl GitEngine {
         let has_head = self
             .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
             .is_ok();
-        if !has_head {
-            return Ok(());
+        let onto_raw = if has_head {
+            self.run_git(&[
+                "diff",
+                "--name-only",
+                "--diff-filter=ACMRT",
+                "-z",
+                "HEAD",
+                onto_oid,
+                "--",
+            ])?
+        } else {
+            self.run_git(&["ls-tree", "-r", "--name-only", "-z", onto_oid, "--"])?
+        };
+        let mut combined = onto_raw;
+
+        if has_head {
+            let skip_range = skip_if_ancestor
+                && upstream_base.is_none()
+                && self
+                    .run_git(&["merge-base", "--is-ancestor", onto_oid, "HEAD"])
+                    .is_ok();
+            if !skip_range {
+                let range_base = upstream_base.unwrap_or(onto_oid);
+                let range = format!("{range_base}..HEAD");
+                let log_raw = self.run_git(&[
+                    "log",
+                    "--no-show-signature",
+                    "--format=",
+                    "--name-only",
+                    "--diff-filter=ACMRT",
+                    "-z",
+                    &range,
+                    "--",
+                ])?;
+                if !combined.is_empty() && !combined.ends_with('\0') {
+                    combined.push('\0');
+                }
+                combined.push_str(&log_raw);
+            }
         }
-        if skip_if_ancestor
-            && upstream_base.is_none()
-            && self
-                .run_git(&["merge-base", "--is-ancestor", onto_oid, "HEAD"])
-                .is_ok()
-        {
-            return Ok(());
-        }
-        let range_base = upstream_base.unwrap_or(onto_oid);
-        let range = format!("{range_base}..HEAD");
-        let raw = self.run_git(&[
-            "log",
-            "--no-show-signature",
-            "--format=",
-            "--name-only",
-            "--diff-filter=ACMRT",
-            "-z",
-            &range,
-            "--",
-        ])?;
         self.check_untracked_conflicts_for_paths(
-            raw.split('\0')
+            combined
+                .split('\0')
                 .map(|p| p.trim_start_matches(['\n', '\r']))
                 .filter(|p| !p.is_empty()),
         )
@@ -2296,12 +2368,19 @@ impl GitEngine {
             return Ok(());
         }
 
-        // Load the Git index ONCE (~10-20ms even for large repositories) instead of spawning
-        // dozens of `git ls-files --others` processes. On case-insensitive filesystems (Windows /
-        // macOS `core.ignorecase=true`), compare lowercased paths so `SECRET.env` vs `secret.env`
-        // can never slip past the guard.
+        // On case-sensitive filesystems with a small number of file-only candidates, query ONLY
+        // those paths in the index so huge monorepos don't dump 300k index entries on a 1-file switch.
+        // Otherwise load the Git index ONCE (~10-20ms) and compare lowercased when `core.ignorecase`
+        // is true so `SECRET.env` vs `secret.env` can never slip past the guard.
         let case_insensitive = self.is_case_insensitive_fs();
-        let cached_bytes = self.file_command(&["ls-files", "--cached", "-z"])?;
+        let cached_bytes = if !case_insensitive && dir_candidates.is_empty() && file_candidates.len() <= 32 {
+            let mut args = Vec::with_capacity(4 + file_candidates.len());
+            args.extend(["ls-files", "--cached", "-z", "--"]);
+            args.extend(file_candidates.iter().map(String::as_str));
+            self.file_command(&args)?
+        } else {
+            self.file_command(&["ls-files", "--cached", "-z"])?
+        };
         let cached_raw = String::from_utf8_lossy(&cached_bytes);
         let tracked: std::collections::HashSet<String> = cached_raw
             .split('\0')
@@ -3005,9 +3084,13 @@ impl GitEngine {
     }
 
     pub fn blame_file(&self, path: &str) -> Result<Vec<BlameLine>> {
-        // Porcelain sends author metadata just once per commit, even if
-        // its lines reappear after another commit in the same file.
-        let bytes = self.preview_command(&["blame", "--porcelain", "--", path])?;
+        // Porcelain emits 4–12 metadata lines per unique commit, so bound by actual source lines
+        // (250k) and 32 MiB stdout rather than letting porcelain headers hit the line ceiling early.
+        let bytes = self.run_git_bytes_limited(
+            &["blame", "--porcelain", "--", path],
+            MAX_PREVIEW_BYTES * 2,
+            "Blame output exceeds 32 MiB limit. Use Git in the terminal to inspect it.",
+        )?;
         let out = String::from_utf8_lossy(&bytes);
         let mut authors = HashMap::<String, (String, i64)>::new();
         let mut result = Vec::new();
@@ -3018,6 +3101,11 @@ impl GitEngine {
 
         for line in out.lines() {
             if let Some(content) = line.strip_prefix('\t') {
+                if result.len() >= MAX_PREVIEW_LINES {
+                    return Err(HedgehogError::InvalidOperation(
+                        "Blame exceeds 250,000 source lines. Use Git in the terminal to inspect it.".into(),
+                    ));
+                }
                 if !authors.contains_key(&oid) {
                     authors.insert(oid.clone(), (author.clone(), timestamp));
                 }

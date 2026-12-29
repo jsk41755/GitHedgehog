@@ -64,10 +64,12 @@ fn step_commit_layout(
     let first_match = matching_lanes.first().copied();
     let mut incoming_edges: Vec<GraphEdge> = Vec::new();
     for (lane_i, slot) in state.active_lanes.iter().enumerate() {
-        let Some((_, color_idx)) = slot else { continue };
+        let Some((slot_oid, color_idx)) = slot else {
+            continue;
+        };
         if let Some(target_lane) = first_match
             && lane_i != target_lane
-            && matching_lanes.contains(&lane_i)
+            && slot_oid == oid
         {
             incoming_edges.push(GraphEdge {
                 from_lane: lane_i,
@@ -261,6 +263,8 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
 pub struct PagedCommitHistory {
     pages: Vec<Arc<[Arc<CommitNode>]>>,
     oid_pages: Vec<Arc<HashSet<String>>>,
+    /// Global O(1) OID -> absolute row index lookup (avoids O(P) / O(P^2 * B) page scans).
+    oid_to_pos: HashMap<String, usize>,
     layout_pages: Vec<Arc<[CommitGraphRow]>>,
     page_max_lanes: Vec<usize>,
     page_offsets: Vec<usize>,
@@ -296,7 +300,7 @@ impl PagedCommitHistory {
     }
 
     pub fn contains_oid(&self, oid: &str) -> bool {
-        self.oid_pages.iter().any(|set| set.contains(oid))
+        self.oid_to_pos.contains_key(oid)
     }
 
     pub fn get(&self, idx: usize) -> Option<(&Arc<CommitNode>, &CommitGraphRow)> {
@@ -323,15 +327,7 @@ impl PagedCommitHistory {
     }
 
     pub fn position_by_oid(&self, oid: &str) -> Option<usize> {
-        for (page_idx, oid_set) in self.oid_pages.iter().enumerate() {
-            if oid_set.contains(oid) {
-                let offset = self.page_offsets[page_idx];
-                if let Some(local) = self.pages[page_idx].iter().position(|c| c.oid == oid) {
-                    return Some(offset + local);
-                }
-            }
-        }
-        None
+        self.oid_to_pos.get(oid).copied()
     }
 
     pub fn find_by_oid(&self, oid: &str) -> Option<&Arc<CommitNode>> {
@@ -347,8 +343,11 @@ impl PagedCommitHistory {
     pub fn append_page(&mut self, commits: Vec<CommitNode>) {
         let mut new_commits: Vec<Arc<CommitNode>> = Vec::with_capacity(commits.len());
         let mut new_oids: HashSet<String> = HashSet::with_capacity(commits.len());
+        let base_offset = self.total_len;
         for c in commits {
-            if !self.contains_oid(&c.oid) && new_oids.insert(c.oid.clone()) {
+            if !self.oid_to_pos.contains_key(&c.oid) && new_oids.insert(c.oid.clone()) {
+                let pos = base_offset + new_commits.len();
+                self.oid_to_pos.insert(c.oid.clone(), pos);
                 new_commits.push(Arc::new(c));
             }
         }
@@ -358,7 +357,7 @@ impl PagedCommitHistory {
 
         let new_page_idx = self.pages.len();
         let page_len = new_commits.len();
-        self.page_offsets.push(self.total_len);
+        self.page_offsets.push(base_offset);
         self.total_len += page_len;
         self.pages.push(new_commits.into());
         self.oid_pages.push(Arc::new(new_oids));

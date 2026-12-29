@@ -40,7 +40,9 @@ pub struct RepoWatcher {
     #[cfg(target_os = "linux")]
     pending_new_dirs: Arc<Mutex<Vec<PathBuf>>>,
     #[cfg(target_os = "linux")]
-    watched_count: std::sync::atomic::AtomicUsize,
+    pending_removed_dirs: Arc<Mutex<Vec<PathBuf>>>,
+    #[cfg(target_os = "linux")]
+    watched_dirs: Mutex<std::collections::HashSet<PathBuf>>,
 }
 
 impl RepoWatcher {
@@ -72,21 +74,35 @@ impl RepoWatcher {
         let pending_new_dirs: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         #[cfg(target_os = "linux")]
         let cb_pending = Arc::clone(&pending_new_dirs);
+        #[cfg(target_os = "linux")]
+        let pending_removed_dirs: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        #[cfg(target_os = "linux")]
+        let cb_removed = Arc::clone(&pending_removed_dirs);
 
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             #[cfg(target_os = "linux")]
-            if let Ok(ref event) = res
-                && matches!(event.kind, EventKind::Create(_))
-                && let Ok(mut pending) = cb_pending.lock()
-            {
-                for p in &event.paths {
-                    if pending.len() >= MAX_PENDING_NEW_DIRS {
-                        break;
+            if let Ok(ref event) = res {
+                if matches!(event.kind, EventKind::Create(_))
+                    && let Ok(mut pending) = cb_pending.lock()
+                {
+                    for p in &event.paths {
+                        if pending.len() >= MAX_PENDING_NEW_DIRS {
+                            break;
+                        }
+                        if !is_noisy_path(p, &cb_root, cb_git.as_deref(), cb_common.as_deref())
+                            && p.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink())
+                        {
+                            pending.push(p.clone());
+                        }
                     }
-                    if !is_noisy_path(p, &cb_root, cb_git.as_deref(), cb_common.as_deref())
-                        && p.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink())
-                    {
-                        pending.push(p.clone());
+                } else if matches!(event.kind, EventKind::Remove(_))
+                    && let Ok(mut removed) = cb_removed.lock()
+                {
+                    for p in &event.paths {
+                        if removed.len() >= MAX_PENDING_NEW_DIRS {
+                            break;
+                        }
+                        removed.push(p.clone());
                     }
                 }
             }
@@ -100,21 +116,22 @@ impl RepoWatcher {
         })?;
 
         #[cfg(target_os = "linux")]
-        let watched_count = {
-            let mut count = watch_linux_filtered(&mut watcher, repo_path)?;
+        let watched_dirs = {
+            let mut dirs = std::collections::HashSet::new();
+            watch_linux_filtered(&mut watcher, repo_path, &mut dirs)?;
             if let Some(gd) = git_dir_owned.as_deref()
                 && gd.is_dir()
                 && !gd.starts_with(repo_path)
             {
-                count += watch_linux_git_dir(&mut watcher, gd, MAX_LINUX_WATCHED_DIRS.saturating_sub(count));
+                watch_linux_git_dir(&mut watcher, gd, &mut dirs);
             }
             if let Some(gc) = git_common_owned.as_deref()
                 && gc.is_dir()
                 && !gc.starts_with(repo_path)
             {
-                count += watch_linux_git_dir(&mut watcher, gc, MAX_LINUX_WATCHED_DIRS.saturating_sub(count));
+                watch_linux_git_dir(&mut watcher, gc, &mut dirs);
             }
-            std::sync::atomic::AtomicUsize::new(count)
+            Mutex::new(dirs)
         };
 
         #[cfg(not(target_os = "linux"))]
@@ -147,7 +164,9 @@ impl RepoWatcher {
             #[cfg(target_os = "linux")]
             pending_new_dirs,
             #[cfg(target_os = "linux")]
-            watched_count,
+            pending_removed_dirs,
+            #[cfg(target_os = "linux")]
+            watched_dirs,
         })
     }
 
@@ -220,29 +239,35 @@ impl RepoWatcher {
 
     #[cfg(target_os = "linux")]
     fn register_pending_linux_dirs(&self) {
-        let dirs: Vec<PathBuf> = match self.pending_new_dirs.lock() {
+        let removed: Vec<PathBuf> = match self.pending_removed_dirs.lock() {
             Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
-            _ => return,
+            _ => Vec::new(),
         };
-        let current = self.watched_count.load(Ordering::Relaxed);
-        if current >= MAX_LINUX_WATCHED_DIRS {
+        let added: Vec<PathBuf> = match self.pending_new_dirs.lock() {
+            Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
+            _ => Vec::new(),
+        };
+        if removed.is_empty() && added.is_empty() {
             return;
         }
+        let Ok(mut watched) = self.watched_dirs.lock() else {
+            return;
+        };
         let Ok(mut watcher) = self.watcher.lock() else {
             return;
         };
-        let mut remaining = MAX_LINUX_WATCHED_DIRS.saturating_sub(current);
-        let mut added = 0usize;
-        for dir in dirs {
-            if remaining == 0 {
+        for rem in removed {
+            watched.retain(|p| !p.starts_with(&rem));
+        }
+        // Reclaim watches for any directories that disappeared without an explicit remove event.
+        if watched.len() >= MAX_LINUX_WATCHED_DIRS {
+            watched.retain(|p| p.is_dir());
+        }
+        for dir in added {
+            if watched.len() >= MAX_LINUX_WATCHED_DIRS {
                 break;
             }
-            let n = watch_linux_subtree(&mut watcher, &dir, remaining);
-            added += n;
-            remaining = remaining.saturating_sub(n);
-        }
-        if added > 0 {
-            self.watched_count.fetch_add(added, Ordering::Relaxed);
+            watch_linux_subtree(&mut watcher, &dir, &mut watched);
         }
     }
 }
@@ -295,6 +320,33 @@ fn is_git_meta_rel(rel: &Path) -> bool {
     }
 }
 
+/// Strips `root` from `path`, handling Windows `\\?\` verbatim prefixes and case-insensitive
+/// drive letters/directory names so noisy build artifacts and `.git/` metadata match reliably.
+fn strip_root_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let norm = |p: &Path| -> String {
+            let s = p.to_string_lossy();
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            stripped.replace('\\', "/").trim_end_matches('/').to_string()
+        };
+        let p_str = norm(path);
+        let r_str = norm(root);
+        let p_low = p_str.to_ascii_lowercase();
+        let r_low = r_str.to_ascii_lowercase();
+        if p_low == r_low {
+            return Some(PathBuf::new());
+        }
+        if p_low.starts_with(&r_low) && p_str.as_bytes().get(r_str.len()) == Some(&b'/') {
+            return Some(PathBuf::from(&p_str[r_str.len() + 1..]));
+        }
+    }
+    None
+}
+
 fn is_git_meta_path(
     path: &Path,
     repo_root: &Path,
@@ -302,16 +354,16 @@ fn is_git_meta_path(
     git_common_dir: Option<&Path>,
 ) -> bool {
     if let Some(gd) = git_dir
-        && let Ok(rel) = path.strip_prefix(gd)
+        && let Some(rel) = strip_root_prefix(path, gd)
     {
-        return is_git_meta_rel(rel);
+        return is_git_meta_rel(&rel);
     }
     if let Some(gc) = git_common_dir
-        && let Ok(rel) = path.strip_prefix(gc)
+        && let Some(rel) = strip_root_prefix(path, gc)
     {
-        return is_git_meta_rel(rel);
+        return is_git_meta_rel(&rel);
     }
-    if let Ok(rel) = path.strip_prefix(repo_root)
+    if let Some(rel) = strip_root_prefix(path, repo_root)
         && let Some(Component::Normal(first)) = rel.components().next()
         && first.to_string_lossy().eq_ignore_ascii_case(".git")
     {
@@ -347,15 +399,30 @@ fn is_noisy_git_rel(rel: &Path) -> bool {
     let Some(first) = comps.next() else {
         return false;
     };
-    if matches!(first.as_ref(), "objects" | "logs" | "hedgehog-trash") {
+    if first.eq_ignore_ascii_case("objects")
+        || first.eq_ignore_ascii_case("logs")
+        || first.eq_ignore_ascii_case("hedgehog-trash")
+    {
         return true;
     }
     if let Some(fname) = rel.file_name().map(|f| f.to_string_lossy())
-        && (matches!(fname.as_ref(), "FETCH_HEAD" | "ORIG_HEAD") || fname.ends_with(".lock"))
+        && (fname.eq_ignore_ascii_case("FETCH_HEAD")
+            || fname.eq_ignore_ascii_case("ORIG_HEAD")
+            || fname.to_ascii_lowercase().ends_with(".lock"))
     {
         return true;
     }
     false
+}
+
+fn is_noisy_worktree_dir(name: &str) -> bool {
+    if cfg!(target_os = "windows") {
+        NOISY_WORKTREE_DIRS
+            .iter()
+            .any(|noisy| noisy.eq_ignore_ascii_case(name))
+    } else {
+        NOISY_WORKTREE_DIRS.contains(&name)
+    }
 }
 
 fn is_noisy_path(
@@ -365,16 +432,16 @@ fn is_noisy_path(
     git_common_dir: Option<&Path>,
 ) -> bool {
     if let Some(gd) = git_dir
-        && let Ok(rel) = path.strip_prefix(gd)
+        && let Some(rel) = strip_root_prefix(path, gd)
     {
-        return is_noisy_git_rel(rel);
+        return is_noisy_git_rel(&rel);
     }
     if let Some(gc) = git_common_dir
-        && let Ok(rel) = path.strip_prefix(gc)
+        && let Some(rel) = strip_root_prefix(path, gc)
     {
-        return is_noisy_git_rel(rel);
+        return is_noisy_git_rel(&rel);
     }
-    if let Ok(rel) = path.strip_prefix(repo_root) {
+    if let Some(rel) = strip_root_prefix(path, repo_root) {
         let mut comps = rel.components().filter_map(|c| match c {
             Component::Normal(s) => Some(s.to_string_lossy()),
             _ => None,
@@ -386,43 +453,45 @@ fn is_noisy_path(
             let after_git: PathBuf = rel.components().skip(1).collect();
             return is_noisy_git_rel(&after_git);
         }
-        if NOISY_WORKTREE_DIRS.contains(&first.as_ref()) {
+        if is_noisy_worktree_dir(first.as_ref()) {
             return true;
         }
-        return comps.any(|c| NOISY_WORKTREE_DIRS.contains(&c.as_ref()));
+        return comps.any(|c| is_noisy_worktree_dir(c.as_ref()));
     }
     false
 }
 
 #[cfg(target_os = "linux")]
-fn watch_linux_git_dir(watcher: &mut RecommendedWatcher, git_dir: &Path, budget: usize) -> usize {
-    if budget == 0 {
-        return 0;
+fn watch_linux_git_dir(
+    watcher: &mut RecommendedWatcher,
+    git_dir: &Path,
+    watched: &mut std::collections::HashSet<PathBuf>,
+) {
+    if watched.len() >= MAX_LINUX_WATCHED_DIRS {
+        return;
     }
-    let mut watched = 0usize;
-    if watcher.watch(git_dir, RecursiveMode::NonRecursive).is_ok() {
-        watched += 1;
+    if !watched.contains(git_dir) && watcher.watch(git_dir, RecursiveMode::NonRecursive).is_ok() {
+        watched.insert(git_dir.to_path_buf());
     }
     let refs = git_dir.join("refs");
-    if refs.is_dir() && watched < budget {
-        watched += watch_linux_subtree(watcher, &refs, budget - watched);
+    if refs.is_dir() && watched.len() < MAX_LINUX_WATCHED_DIRS {
+        watch_linux_subtree(watcher, &refs, watched);
     }
-    watched
 }
 
 #[cfg(target_os = "linux")]
-fn watch_linux_subtree(watcher: &mut RecommendedWatcher, root: &Path, budget: usize) -> usize {
-    if budget == 0 {
-        return 0;
-    }
+fn watch_linux_subtree(
+    watcher: &mut RecommendedWatcher,
+    root: &Path,
+    watched: &mut std::collections::HashSet<PathBuf>,
+) {
     let mut stack = vec![root.to_path_buf()];
-    let mut watched = 0usize;
     while let Some(dir) = stack.pop() {
-        if watched >= budget {
+        if watched.len() >= MAX_LINUX_WATCHED_DIRS {
             break;
         }
-        if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
-            watched += 1;
+        if !watched.contains(&dir) && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+            watched.insert(dir.clone());
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -442,21 +511,25 @@ fn watch_linux_subtree(watcher: &mut RecommendedWatcher, root: &Path, budget: us
             stack.push(entry.path());
         }
     }
-    watched
 }
 
 #[cfg(target_os = "linux")]
-fn watch_linux_filtered(watcher: &mut RecommendedWatcher, root: &Path) -> notify::Result<usize> {
+fn watch_linux_filtered(
+    watcher: &mut RecommendedWatcher,
+    root: &Path,
+    watched: &mut std::collections::HashSet<PathBuf>,
+) -> notify::Result<()> {
     watcher.watch(root, RecursiveMode::NonRecursive)?;
+    watched.insert(root.to_path_buf());
     let mut stack = vec![root.to_path_buf()];
-    let mut watched = 1usize;
 
     while let Some(dir) = stack.pop() {
-        if watched >= MAX_LINUX_WATCHED_DIRS {
+        if watched.len() >= MAX_LINUX_WATCHED_DIRS {
             break;
         }
-        if dir != root && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
-            watched += 1;
+        if dir != root && !watched.contains(&dir) && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+        {
+            watched.insert(dir.clone());
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -475,14 +548,13 @@ fn watch_linux_filtered(watcher: &mut RecommendedWatcher, root: &Path) -> notify
             }
             let child = entry.path();
             if name_s == ".git" {
-                watched +=
-                    watch_linux_git_dir(watcher, &child, MAX_LINUX_WATCHED_DIRS.saturating_sub(watched));
+                watch_linux_git_dir(watcher, &child, watched);
                 continue;
             }
             stack.push(child);
         }
     }
-    Ok(watched)
+    Ok(())
 }
 
 #[cfg(test)]

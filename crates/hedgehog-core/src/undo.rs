@@ -47,17 +47,35 @@ pub enum UndoActionKind {
     DiscardPatch {
         file_path: String,
         patch: String,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        head_oid: Option<String>,
     },
 }
 
+const MAX_UNDO_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+static NEXT_UNDO_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoEntry {
+    #[serde(default)]
+    pub id: u64,
     pub label: String,
     pub action: UndoActionKind,
     pub timestamp: i64,
 }
 
-/// Bounded Undo / Redo manager (capped at 50 entries for low memory).
+impl UndoActionKind {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::DiscardPatch { patch, .. } => patch.len(),
+            _ => 256,
+        }
+    }
+}
+
+/// Bounded Undo / Redo manager (capped at 50 entries and 32 MiB stored patches).
 #[derive(Debug, Default)]
 pub struct UndoManager {
     undo_stack: VecDeque<UndoEntry>,
@@ -70,15 +88,24 @@ impl UndoManager {
     }
 
     pub fn push(&mut self, label: impl Into<String>, action: UndoActionKind) {
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.pop_front();
-        }
+        self.redo_stack.clear();
+        let id = NEXT_UNDO_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.undo_stack.push_back(UndoEntry {
+            id,
             label: label.into(),
             action,
             timestamp: chrono::Utc::now().timestamp(),
         });
-        self.redo_stack.clear();
+        let mut total_bytes: usize = self.undo_stack.iter().map(|e| e.action.approx_bytes()).sum();
+        while self.undo_stack.len() > MAX_UNDO_HISTORY
+            || (self.undo_stack.len() > 1 && total_bytes > MAX_UNDO_TOTAL_BYTES)
+        {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                total_bytes = total_bytes.saturating_sub(evicted.action.approx_bytes());
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -122,13 +149,13 @@ impl UndoManager {
         }
     }
 
-    pub fn commit_replayed(&mut self, redo: bool, expected_timestamp: i64) -> Option<String> {
+    pub fn commit_replayed(&mut self, redo: bool, expected_id: u64) -> Option<String> {
         let (source, destination, verb) = if redo {
             (&mut self.redo_stack, &mut self.undo_stack, "Redone")
         } else {
             (&mut self.undo_stack, &mut self.redo_stack, "Undone")
         };
-        if source.back().is_some_and(|e| e.timestamp == expected_timestamp) {
+        if source.back().is_some_and(|e| e.id == expected_id) {
             let entry = source.pop_back().expect("entry checked above");
             let report = format!("{verb}: {}", entry.label);
             destination.push_back(entry);
@@ -422,7 +449,15 @@ impl UndoActionKind {
             } => {
                 engine.replay_untracked(file_path, recovery_id, blob, redo)?;
             }
-            Self::DiscardPatch { patch, .. } => {
+            Self::DiscardPatch {
+                patch,
+                branch,
+                head_oid,
+                ..
+            } => {
+                if let Some(expected_oid) = head_oid.as_deref() {
+                    verify_head(engine, expected_oid, branch)?;
+                }
                 // Never use --3way (writes the index) or checkout (discards
                 // subsequent edits). Git fails atomically on conflicting hunks.
                 let mut args = vec!["-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn"];
@@ -651,6 +686,8 @@ mod tests {
             UndoActionKind::DiscardPatch {
                 file_path: "file".into(),
                 patch,
+                branch: None,
+                head_oid: None,
             },
         );
         history.undo(&engine).unwrap();
