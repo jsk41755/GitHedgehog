@@ -27,6 +27,7 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
     let active_exited = active_term.as_ref().is_some_and(|t| t.has_exited());
     let active_term_weak = active_term.as_ref().map(Arc::downgrade);
     let last_size_atomic = Arc::clone(&repo.last_terminal_size);
+    let resize_rt = Arc::clone(&app.runtime);
     let lines: Arc<Vec<String>> = active_term
         .as_ref()
         .map(|t| t.lines_arc())
@@ -200,7 +201,9 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                     if cols.abs_diff(prev_cols) >= 2 || rows.abs_diff(prev_rows) >= 1 {
                                         let packed = ((rows as u32) << 16) | (cols as u32);
                                         last_size_atomic.store(packed, Ordering::Relaxed);
-                                        term.resize(rows, cols);
+                                        // Offload PTY ioctl / ConPTY ResizePseudoConsole off GPUI prepaint thread.
+                                        let term_resize = Arc::clone(&term);
+                                        resize_rt.spawn_blocking(move || term_resize.resize(rows, cols));
                                     }
                                 }
                             }

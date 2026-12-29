@@ -347,6 +347,7 @@ pub struct OpenRepoTab {
     pub history_query: String,
     pub history_anchor_rev: Option<String>,
     pub loading_history: bool,
+    history_search_pending: bool,
     history_request: uuid::Uuid,
     refresh_request: uuid::Uuid,
     status_request: uuid::Uuid,
@@ -379,6 +380,7 @@ pub struct OpenRepoTab {
     pub loading_blame: bool,
     pub loading_file: bool,
     file_request: uuid::Uuid,
+    editor_load_request: uuid::Uuid,
     blame_request: uuid::Uuid,
     diff_request: uuid::Uuid,
 
@@ -669,6 +671,7 @@ impl OpenRepoTab {
             history_query: String::new(),
             history_anchor_rev: None,
             loading_history: false,
+            history_search_pending: false,
             history_request: uuid::Uuid::nil(),
             refresh_request: uuid::Uuid::nil(),
             status_request: uuid::Uuid::nil(),
@@ -698,6 +701,7 @@ impl OpenRepoTab {
             loading_blame: false,
             loading_file: false,
             file_request: uuid::Uuid::nil(),
+            editor_load_request: uuid::Uuid::nil(),
             blame_request: uuid::Uuid::nil(),
             diff_request: uuid::Uuid::nil(),
             active_conflict: None,
@@ -1426,11 +1430,31 @@ impl GitHedgehogApp {
         })
         .detach();
 
-        // Low-frequency non-blocking filesystem watcher + terminal poll.
-        // Never runs git commands synchronously on the UI thread and skips overlapping refreshes.
+        // Responsive terminal output poll (100ms while terminal is visible) paired with a
+        // low-frequency ~900ms filesystem watcher poll. Zero extra idle wakeups when terminal is hidden.
         cx.spawn(async move |this, cx| {
+            let mut watcher_ticks: u8 = 0;
             loop {
-                cx.background_executor().timer(Duration::from_millis(900)).await;
+                let fast_terminal_poll = this
+                    .update(cx, |app, _| {
+                        app.show_terminal
+                            && app.active_main_tab == MainTab::Repository
+                            && app.active_repo().is_some_and(|r| !r.terminals.is_empty())
+                    })
+                    .unwrap_or(false);
+                let sleep_ms = if fast_terminal_poll { 100 } else { 900 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(sleep_ms))
+                    .await;
+                watcher_ticks = if fast_terminal_poll {
+                    watcher_ticks.saturating_add(1)
+                } else {
+                    9
+                };
+                let check_watcher = watcher_ticks >= 9;
+                if check_watcher {
+                    watcher_ticks = 0;
+                }
                 let keep_going = this.update(cx, |app, cx| {
                     // Only re-render and auto-scroll terminal when PTY output actually changed.
                     if app.show_terminal
@@ -1449,7 +1473,8 @@ impl GitHedgehogApp {
                             cx.notify();
                         }
                     }
-                    if app.refresh_in_flight > 0
+                    if !check_watcher
+                        || app.refresh_in_flight > 0
                         || app.is_busy
                         || app.current_overlay_loading().is_some()
                         || app.show_startup_splash
@@ -1627,6 +1652,9 @@ impl GitHedgehogApp {
                     // Guard against concurrent auto-refresh shifting selection to another commit OID.
                     if repo.selected_commit().is_some_and(|c| c.oid == loaded_oid) {
                         if diffs.is_signed {
+                            if repo.verified_signed_oids.len() >= 4096 {
+                                repo.verified_signed_oids.clear();
+                            }
                             repo.verified_signed_oids.insert(loaded_oid);
                         }
                         repo.commit_preview = diffs;
@@ -1881,6 +1909,9 @@ impl GitHedgehogApp {
             self.sync_active_tab_drafts(cx);
         }
 
+        if matches!(self.modal, ModalKind::Push { .. } | ModalKind::PushTag { .. }) {
+            self.close_active_modal(cx);
+        }
         self.show_new_tab = false;
         self.active_repo_idx = idx;
         self.active_main_tab = MainTab::Repository;
@@ -1939,8 +1970,15 @@ impl GitHedgehogApp {
         if !closing_active && !self.show_new_tab {
             self.sync_active_tab_drafts(cx);
         }
+        if matches!(self.modal, ModalKind::Push { .. } | ModalKind::PushTag { .. }) {
+            self.close_active_modal(cx);
+        }
         let removed = self.open_repos.remove(idx);
-        drop_history_in_background(&self.runtime, removed.commits);
+        let old_commits = removed.commits;
+        let old_terminals = removed.terminals;
+        let old_watcher = removed.watcher;
+        self.runtime
+            .spawn_blocking(move || drop((old_commits, old_terminals, old_watcher)));
         if self.open_repos.is_empty() {
             self.active_repo_idx = 0;
             self.show_new_tab = false;
@@ -2772,6 +2810,9 @@ impl GitHedgehogApp {
                             app.select_repo_tab(idx, window, cx);
                             return;
                         }
+                        if matches!(app.modal, ModalKind::Push { .. } | ModalKind::PushTag { .. }) {
+                            app.close_active_modal(cx);
+                        }
                         let name = loaded.summary.name.clone();
                         app.sync_active_tab_drafts(cx);
                         app.add_loaded_tab(loaded);
@@ -3340,8 +3381,10 @@ impl GitHedgehogApp {
         let request = uuid::Uuid::new_v4();
         repo.refresh_request = request;
         repo.status_request = request;
-        repo.history_request = request;
-        repo.loading_history = false;
+        if !repo.history_search_pending {
+            repo.history_request = request;
+            repo.loading_history = false;
+        }
         let watched_seq = repo.watcher.as_ref().map(|w| w.current_seq());
         let diff_request = repo.diff_request;
         let engine = repo.engine.clone();
@@ -3425,8 +3468,10 @@ impl GitHedgehogApp {
         let request = uuid::Uuid::new_v4();
         repo.refresh_request = request;
         repo.status_request = request;
-        repo.history_request = request;
-        repo.loading_history = false;
+        if !repo.history_search_pending {
+            repo.history_request = request;
+            repo.loading_history = false;
+        }
         let watched_seq = repo.watcher.as_ref().map(|w| w.current_seq());
         let diff_request = repo.diff_request;
         let engine = repo.engine.clone();
@@ -3614,6 +3659,7 @@ impl GitHedgehogApp {
         let request = uuid::Uuid::new_v4();
         repo.history_request = request;
         repo.history_query.clone_from(&query);
+        repo.history_search_pending = debounce;
         if !append {
             repo.history_anchor_rev = None;
         }
@@ -3638,7 +3684,12 @@ impl GitHedgehogApp {
                 cx.background_executor().timer(Duration::from_millis(300)).await;
                 if !this
                     .update(cx, |app, _| {
-                        app.open_repos.iter().any(|r| r.history_request == request)
+                        if let Some(r) = app.open_repos.iter_mut().find(|r| r.history_request == request) {
+                            r.history_search_pending = false;
+                            true
+                        } else {
+                            false
+                        }
                     })
                     .unwrap_or(false)
                 {
@@ -3807,31 +3858,59 @@ impl GitHedgehogApp {
             return;
         };
         if target == DiffViewMode::Editor && !repo.drafts.contains_key(&diff.path) {
-            let original = match repo.engine.read_working_file(&diff.path) {
-                Ok(text) if !diff.is_binary => text,
-                Err(e) => {
-                    self.notify_toast(ToastKind::Error, format!("Editor: {e}"), cx);
-                    return;
-                }
-                _ => {
-                    self.notify_toast(
-                        ToastKind::Error,
-                        l.t(
-                            "Only readable UTF-8 text files can be edited.",
-                            "읽을 수 있는 UTF-8 텍스트 파일만 편집할 수 있습니다.",
-                        ),
-                        cx,
-                    );
-                    return;
-                }
-            };
-            let input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(22)
-                    .default_value(original.clone())
-            });
-            repo.drafts
-                .insert(diff.path.clone(), EditorDraft { original, input });
+            if diff.is_binary {
+                self.notify_toast(
+                    ToastKind::Error,
+                    l.t(
+                        "Only readable UTF-8 text files can be edited.",
+                        "읽을 수 있는 UTF-8 텍스트 파일만 편집할 수 있습니다.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            let req = uuid::Uuid::new_v4();
+            repo.editor_load_request = req;
+            let root = repo.engine.repo_path.clone();
+            let engine = repo.engine.clone();
+            let path = diff.path.clone();
+            let path_read = path.clone();
+            let rt = Arc::clone(&self.runtime);
+            cx.spawn_in(window, async move |this, cx| {
+                let res = rt
+                    .spawn_blocking(move || engine.read_working_file(&path_read))
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| match res {
+                    Ok(Ok(original)) => {
+                        let still_current = app.open_repos.iter().any(|r| {
+                            r.engine.repo_path == root
+                                && r.editor_load_request == req
+                                && r.active_file_diff.as_ref().is_some_and(|d| d.path == path)
+                        });
+                        if !still_current {
+                            return;
+                        }
+                        let input = cx.new(|cx| {
+                            TextareaState::new(window, cx)
+                                .rows(22)
+                                .default_value(original.clone())
+                        });
+                        if let Some(repo) = app
+                            .open_repos
+                            .iter_mut()
+                            .find(|r| r.engine.repo_path == root && r.editor_load_request == req)
+                        {
+                            repo.drafts.entry(path).or_insert(EditorDraft { original, input });
+                            repo.diff_mode = DiffViewMode::Editor;
+                        }
+                        cx.notify();
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Editor: {e}"), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, format!("Editor task error: {e}"), cx),
+                });
+            })
+            .detach();
+            return;
         }
         repo.diff_mode = target;
         if target == DiffViewMode::Blame {
@@ -3855,7 +3934,6 @@ impl GitHedgehogApp {
         let edited = draft.input.read(cx).value().to_string();
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
-        let staged = repo.active_diff_staged;
         let untracked = repo.active_diff_untracked;
 
         self.begin_busy(self.language.t("Saving file...", "파일 저장 중..."), cx);
@@ -3873,7 +3951,8 @@ impl GitHedgehogApp {
                         engine
                             .write_working_file(&path_run, &content)
                             .map_err(|e| (false, e.to_string()))?;
-                        let updated_diff = engine.file_diff(&path_run, staged, untracked).ok();
+                        // Disk edits are always unstaged working-tree changes.
+                        let updated_diff = engine.file_diff(&path_run, false, untracked).ok();
                         Ok((content, updated_diff))
                     },
                 )
@@ -3893,6 +3972,7 @@ impl GitHedgehogApp {
                             if let Some(diff) = updated_diff
                                 && repo.active_file_diff.as_ref().is_some_and(|d| d.path == path)
                             {
+                                repo.active_diff_staged = false;
                                 repo.set_active_file_diff(Some(diff));
                             }
                         }
@@ -3924,43 +4004,73 @@ impl GitHedgehogApp {
     }
 
     pub fn reload_editor_file_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let l = self.language;
         let Some(repo) = self.active_repo_mut() else {
             return;
         };
         let Some(diff) = repo.active_file_diff.as_ref().filter(|d| !d.is_binary) else {
             return;
         };
+        let req = uuid::Uuid::new_v4();
+        repo.editor_load_request = req;
+        let root = repo.engine.repo_path.clone();
+        let engine = repo.engine.clone();
         let path = diff.path.clone();
-        match repo.engine.read_working_file(&path) {
-            Ok(disk) => {
-                let input = cx.new(|cx| {
-                    TextareaState::new(window, cx)
-                        .rows(22)
-                        .default_value(disk.clone())
-                });
-                repo.drafts.insert(
-                    path.clone(),
-                    EditorDraft {
-                        original: disk,
-                        input,
-                    },
-                );
-                repo.invalidate_blame();
-                self.notify_toast(
-                    ToastKind::Info,
-                    format!("{} {path}", l.t("Reloaded from disk:", "디스크에서 다시 불러옴:")),
-                    cx,
-                );
-            }
-            Err(e) => {
-                self.notify_toast(
-                    ToastKind::Error,
-                    format!("{}: {e}", l.t("Reload failed", "다시 불러오기 실패")),
-                    cx,
-                );
-            }
-        }
+        let path_read = path.clone();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.read_working_file(&path_read))
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                let l = app.language;
+                match res {
+                    Ok(Ok(disk)) => {
+                        let still_current = app
+                            .open_repos
+                            .iter()
+                            .any(|r| r.engine.repo_path == root && r.editor_load_request == req);
+                        if !still_current {
+                            return;
+                        }
+                        let input = cx.new(|cx| {
+                            TextareaState::new(window, cx)
+                                .rows(22)
+                                .default_value(disk.clone())
+                        });
+                        if let Some(repo) = app
+                            .open_repos
+                            .iter_mut()
+                            .find(|r| r.engine.repo_path == root && r.editor_load_request == req)
+                        {
+                            repo.drafts.insert(
+                                path.clone(),
+                                EditorDraft {
+                                    original: disk,
+                                    input,
+                                },
+                            );
+                            repo.invalidate_blame();
+                        }
+                        app.notify_toast(
+                            ToastKind::Info,
+                            format!("{} {path}", l.t("Reloaded from disk:", "디스크에서 다시 불러옴:")),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", l.t("Reload failed", "다시 불러오기 실패")),
+                        cx,
+                    ),
+                    Err(e) => app.notify_toast(
+                        ToastKind::Error,
+                        format!("{}: {e}", l.t("Reload task error", "다시 불러오기 작업 오류")),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn stage_file(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -5429,6 +5539,7 @@ impl GitHedgehogApp {
                                 .find(|r| r.engine.repo_path == repo_path)
                             {
                                 repo.undo = UndoManager::new();
+                                repo.drafts.clear();
                                 repo.clear_file_selection();
                             }
                         } else if let Some(repo) = app
@@ -7254,6 +7365,7 @@ impl GitHedgehogApp {
                 hide_panel = true;
             }
             repo.last_terminal_version = 0;
+            repo.last_terminal_size.store(0, Ordering::Relaxed);
         }
         if hide_panel {
             self.show_terminal = false;
@@ -7304,31 +7416,37 @@ impl GitHedgehogApp {
 
     pub fn interrupt_active_terminal(&mut self, cx: &mut Context<Self>) {
         if let Some(repo) = self.active_repo()
-            && let Some(term) = repo.terminals.get(repo.active_terminal_idx)
+            && let Some(term) = repo.terminals.get(repo.active_terminal_idx).cloned()
         {
-            if let Err(e) = term.write_raw("\x03") {
-                self.notify_toast(
-                    ToastKind::Error,
-                    format!("{}: {e}", self.language.t("Terminal error", "터미널 오류")),
-                    cx,
-                );
-            }
-            cx.notify();
+            let rt = Arc::clone(&self.runtime);
+            cx.spawn(async move |this, cx| {
+                let res = rt.spawn_blocking(move || term.write_raw("\x03")).await;
+                if let Ok(Err(e)) = res {
+                    let _ = this.update(cx, |app, cx| {
+                        app.notify_toast(
+                            ToastKind::Error,
+                            format!("{}: {e}", app.language.t("Terminal error", "터미널 오류")),
+                            cx,
+                        );
+                    });
+                }
+            })
+            .detach();
         }
     }
 
     pub fn restart_active_terminal(&mut self, cx: &mut Context<Self>) {
-        let Some((repo_root, idx, title, cwd)) = self.active_repo().map(|r| {
+        let Some((repo_root, old_term_id, title, cwd)) = self.active_repo().map(|r| {
             let idx = r.active_terminal_idx;
-            let (title, cwd) = r
+            let (old_id, title, cwd) = r
                 .terminals
                 .get(idx)
                 .map(|t| {
                     let dir = resolve_restart_terminal_cwd(&t.cwd, &r.engine.repo_path);
-                    (t.title.clone(), dir)
+                    (Some(t.id.clone()), t.title.clone(), dir)
                 })
-                .unwrap_or_else(|| ("main".into(), r.engine.repo_path.clone()));
-            (r.engine.repo_path.clone(), idx, title, cwd)
+                .unwrap_or_else(|| (None, "main".into(), r.engine.repo_path.clone()));
+            (r.engine.repo_path.clone(), old_id, title, cwd)
         }) else {
             return;
         };
@@ -7345,12 +7463,19 @@ impl GitHedgehogApp {
                         .iter_mut()
                         .find(|r| r.engine.repo_path == repo_root)
                     {
-                        if idx < repo.terminals.len() {
-                            repo.terminals[idx] = Arc::new(session);
-                            repo.active_terminal_idx = idx;
-                        } else {
+                        if let Some(ref target_id) = old_term_id
+                            && let Some(pos) = repo.terminals.iter().position(|t| &t.id == target_id)
+                        {
+                            repo.terminals[pos] = Arc::new(session);
+                            repo.active_terminal_idx = pos;
+                        } else if old_term_id.is_none() && repo.terminals.is_empty() {
                             repo.terminals.push(Arc::new(session));
-                            repo.active_terminal_idx = repo.terminals.len() - 1;
+                            repo.active_terminal_idx = 0;
+                        } else {
+                            // Original terminal tab was closed while restarting; drop the replacement
+                            // cleanly instead of clobbering a different live terminal tab.
+                            drop(session);
+                            return;
                         }
                         repo.last_terminal_version = 0;
                         repo.last_terminal_size.store(0, Ordering::Relaxed);
@@ -7420,15 +7545,24 @@ impl GitHedgehogApp {
             .detach();
             return;
         }
-        if let Some(repo) = self.active_repo_mut()
-            && let Some(term) = repo.terminals.get(repo.active_terminal_idx)
-            && let Err(e) = term.send_command(cmd)
+        if let Some(repo) = self.active_repo()
+            && let Some(term) = repo.terminals.get(repo.active_terminal_idx).cloned()
         {
-            self.notify_toast(
-                ToastKind::Error,
-                format!("{}: {e}", self.language.t("Terminal error", "터미널 오류")),
-                cx,
-            );
+            let cmd_owned = cmd.to_string();
+            let rt = Arc::clone(&self.runtime);
+            cx.spawn(async move |this, cx| {
+                let res = rt.spawn_blocking(move || term.send_command(&cmd_owned)).await;
+                if let Ok(Err(e)) = res {
+                    let _ = this.update(cx, |app, cx| {
+                        app.notify_toast(
+                            ToastKind::Error,
+                            format!("{}: {e}", app.language.t("Terminal error", "터미널 오류")),
+                            cx,
+                        );
+                    });
+                }
+            })
+            .detach();
         }
         cx.notify();
     }

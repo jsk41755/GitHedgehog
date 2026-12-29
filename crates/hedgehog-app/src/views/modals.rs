@@ -1019,63 +1019,68 @@ fn render_merge_picker_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                 "병합할 수 있는 다른 브랜치가 없습니다.",
             )))
         })
-        .child(
+        .child(if branches.is_empty() {
+            div().into_any_element()
+        } else {
+            let branches: Arc<[(String, String)]> = branches.into();
+            let count = branches.len();
+            let list_h = ((count as f32) * 34.0).clamp(38.0, 280.0);
+            let view = cx.entity().clone();
             div()
-                .id("merge-picker-scroll")
                 .w_full()
-                .max_h(px(260.))
-                .overflow_y_scroll()
-                .child({
-                    let total_branches = branches.len();
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .children(branches.into_iter().take(150).enumerate().map(
-                            |(i, (display, full_ref))| {
-                                let ref_click = full_ref;
-                                h_flex()
-                                    .id(("mp-br", i))
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .h(px(30.))
-                                    .px_3()
-                                    .rounded_md()
-                                    .bg(p.bg_surface)
-                                    .hover(|s| s.bg(p.bg_selected))
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.merge_branch(&ref_click, cx);
-                                    }))
-                                    .child(div().text_xs().text_color(p.text_primary).child(display))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.accent_blue)
-                                            .child(l.t("Merge →", "병합 →")),
-                                    )
-                            },
-                        ))
-                        .when(total_branches > 150, |col| {
-                            col.child(
-                                div()
-                                    .py_1()
-                                    .text_center()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(match l {
-                                        crate::i18n::AppLanguage::En => {
-                                            format!("Showing first 150 of {total_branches} branches")
-                                        }
-                                        crate::i18n::AppLanguage::Ko => {
-                                            format!("전체 {total_branches}개 중 상위 150개 브랜치 표시")
-                                        }
-                                    }),
-                            )
-                        })
-                }),
-        )
+                .h(px(list_h))
+                .overflow_hidden()
+                .child(
+                    uniform_list("merge-picker-list", count, move |range, _, _| {
+                        let branches = Arc::clone(&branches);
+                        let view = view.clone();
+                        range
+                            .filter_map(|i| {
+                                let (display, full_ref) = branches.get(i)?.clone();
+                                let v = view.clone();
+                                Some(
+                                    div().w_full().h(px(34.)).pb_1().child(
+                                        h_flex()
+                                            .id(("mp-br", i))
+                                            .w_full()
+                                            .h(px(30.))
+                                            .px_3()
+                                            .rounded_md()
+                                            .bg(p.bg_surface)
+                                            .hover(|s| s.bg(p.bg_selected))
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                v.update(cx, |this, cx| {
+                                                    this.merge_branch(&full_ref, cx);
+                                                });
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(p.text_primary)
+                                                    .child(display),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(p.accent_blue)
+                                                    .child(l.t("Merge →", "병합 →")),
+                                            ),
+                                    ),
+                                )
+                            })
+                            .collect()
+                    })
+                    .size_full(),
+                )
+                .into_any_element()
+        })
 }
 
 fn render_clone_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
@@ -1822,7 +1827,7 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .xsmall()
                                 .label(l.t("Apply", "적용"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.modal = ModalKind::None;
+                                    this.close_active_modal(cx);
                                     this.stash_action(stash_idx, &stash_oid_apply, "apply", cx);
                                 })),
                         )
@@ -1832,7 +1837,7 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .xsmall()
                                 .label("Pop")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.modal = ModalKind::None;
+                                    this.close_active_modal(cx);
                                     this.stash_action(stash_idx, &stash_oid_pop, "pop", cx);
                                 })),
                         )
@@ -1842,8 +1847,7 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 .xsmall()
                                 .label("×")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.modal = ModalKind::None;
-                                    cx.notify();
+                                    this.close_active_modal(cx);
                                 })),
                         ),
                 ),
@@ -2018,7 +2022,9 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                                         div()
                                                             .whitespace_nowrap()
                                                             .text_color(p.text_primary)
-                                                            .child(line.content.clone()),
+                                                            .child(crate::views::diff_viewer::preview_text(
+                                                                &line.content,
+                                                            )),
                                                     )
                                                     .into_any_element(),
                                             )

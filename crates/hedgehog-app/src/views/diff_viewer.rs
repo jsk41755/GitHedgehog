@@ -288,7 +288,7 @@ fn mode_btn(
 
 const MAX_PREVIEW_BYTES: usize = 8192;
 
-fn preview_text(text: &str) -> String {
+pub(crate) fn preview_text(text: &str) -> String {
     let text = text.strip_suffix('\r').unwrap_or(text);
     if text.len() > MAX_PREVIEW_BYTES {
         format!("{} …", &text[..text.floor_char_boundary(MAX_PREVIEW_BYTES)])
