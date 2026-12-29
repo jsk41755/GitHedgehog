@@ -188,8 +188,22 @@ struct PersistedSessionMeta {
     backend_url: String,
 }
 
-fn normalized_backend_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
+fn normalized_backend_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match Url::parse(trimmed) {
+        Ok(mut parsed) => {
+            // RFC 3986: scheme and host are case-insensitive (`Url::parse` lowercases them
+            // and normalizes default ports), while the URL path is case-sensitive (`/TeamA` != `/teama`).
+            let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+            parsed.set_path(&trimmed_path);
+            parsed.set_fragment(None);
+            parsed.as_str().trim_end_matches('/').to_string()
+        }
+        Err(_) => trimmed.trim_end_matches('/').to_string(),
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1882,6 +1896,16 @@ impl OfflineDb {
         }
     }
 
+    /// Checks whether a directory entry with the EXACT case-sensitive filename exists on disk
+    /// (preventing `ABC.patch` from matching `abc.patch` on Windows/macOS case-insensitive filesystems).
+    fn exact_filename_exists_in_dir(dir: &Path, expected_name: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        let expected = std::ffi::OsStr::new(expected_name);
+        entries.flatten().any(|entry| entry.file_name() == expected)
+    }
+
     /// Reads a single offline patch body directly from its sidecar file without parsing
     /// `offline_db.json`, falling back to legacy inline JSON entries (and recovering from
     /// `local_db.json` if a restored metadata-only `offline_db.json` is missing its sidecar).
@@ -1894,11 +1918,14 @@ impl OfflineDb {
             Err(e) => return Err(e.into()),
         }
         if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id) {
-            let legacy_target = dir.join("offline_patches").join(legacy_name);
-            if let Ok(content) = std::fs::read_to_string(&legacy_target)
-                && !content.is_empty()
-            {
-                return Ok(content);
+            let patches_dir = dir.join("offline_patches");
+            if Self::exact_filename_exists_in_dir(&patches_dir, &legacy_name) {
+                let legacy_target = patches_dir.join(legacy_name);
+                if let Ok(content) = std::fs::read_to_string(&legacy_target)
+                    && !content.is_empty()
+                {
+                    return Ok(content);
+                }
             }
         }
         // Backwards-compatible fallback for legacy inline JSON rows.
@@ -1923,25 +1950,37 @@ impl OfflineDb {
         Err(anyhow!("Offline patch content is missing for '{patch_id}'"))
     }
 
-    /// Stages all existing sidecars for `patch_id` by renaming them to temporary `.del-*.tmp`
-    /// paths BEFORE committing `offline_db.json`. On Windows, renaming a locked file fails
-    /// immediately while `offline_db.json` is still untouched, preventing metadata/body drift.
+    /// Stages all existing sidecars belonging strictly to `patch_id` by renaming them to
+    /// temporary `.del-*.tmp` paths BEFORE committing `offline_db.json`. On Windows, renaming
+    /// a locked file fails immediately while `offline_db.json` is still untouched, preventing
+    /// metadata/body drift. For legacy mixed-case IDs (e.g. `ABC`), verifies BOTH exact on-disk
+    /// filename casing AND absence of any case-colliding active patch (`abc`) so deleting `ABC`
+    /// can never delete `abc.patch`.
     fn stage_delete_patch_sidecars(
         dir: &Path,
         patch_id: &str,
+        remaining_patches: &[CloudPatchRecord],
     ) -> anyhow::Result<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
+        let patches_dir = dir.join("offline_patches");
+        let active_lower: std::collections::HashSet<String> = remaining_patches
+            .iter()
+            .filter_map(|p| Self::sidecar_filename(&p.id).ok())
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
         let mut candidates = Vec::with_capacity(2);
-        if let Ok(target) = Self::patch_body_path(dir, patch_id) {
-            candidates.push(target);
+        if let Ok(canonical_name) = Self::sidecar_filename(patch_id)
+            && Self::exact_filename_exists_in_dir(&patches_dir, &canonical_name)
+        {
+            candidates.push(patches_dir.join(canonical_name));
         }
-        if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id) {
-            candidates.push(dir.join("offline_patches").join(legacy_name));
+        if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id)
+            && !active_lower.contains(&legacy_name.to_ascii_lowercase())
+            && Self::exact_filename_exists_in_dir(&patches_dir, &legacy_name)
+        {
+            candidates.push(patches_dir.join(legacy_name));
         }
         let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
         for orig in candidates {
-            if !orig.exists() {
-                continue;
-            }
             let parent = orig.parent().expect("patch parent dir");
             let temp = parent.join(format!(".del-{}.tmp", rand::random::<u64>()));
             match std::fs::rename(&orig, &temp) {
@@ -2035,7 +2074,7 @@ impl OfflineDb {
         // Stage deletion of the target sidecar(s) BEFORE committing `offline_db.json` so a
         // locked sidecar on Windows aborts cleanly without leaving metadata and disk out of sync.
         let staged_deletes = if let Some(del_id) = deleted_patch_id {
-            match Self::stage_delete_patch_sidecars(dir, del_id) {
+            match Self::stage_delete_patch_sidecars(dir, del_id, &db.cloud_patches) {
                 Ok(staged) => staged,
                 Err(e) => {
                     for path in newly_created_sidecars {
@@ -2568,9 +2607,60 @@ mod tests {
         let offline = PersistedSessionMeta {
             is_offline_local: true,
             backend_url: String::new(),
-            ..meta_a
+            ..meta_a.clone()
         };
         assert!(client_b.meta_matches_backend(&offline));
+
+        // RFC 3986: URL scheme/host are case-insensitive, while path case MUST be preserved!
+        let client_path_upper = CloudClient::new(AppBackendConfig {
+            supabase_url: "https://selfhost.example.org/TeamA/".into(),
+            supabase_anon_key: "k".into(),
+            allow_offline_local: true,
+        });
+        let client_path_lower = CloudClient::new(AppBackendConfig {
+            supabase_url: "https://selfhost.example.org/teama".into(),
+            supabase_anon_key: "k".into(),
+            allow_offline_local: true,
+        });
+        let meta_path_upper = PersistedSessionMeta {
+            backend_url: normalized_backend_url("HTTPS://SELFHOST.EXAMPLE.ORG/TeamA"),
+            ..meta_a
+        };
+        assert!(client_path_upper.meta_matches_backend(&meta_path_upper));
+        assert!(
+            !client_path_lower.meta_matches_backend(&meta_path_upper),
+            "different URL path casing (/TeamA vs /teama) must NOT reuse previous server session"
+        );
+    }
+
+    #[test]
+    fn deleting_mixed_case_patch_never_deletes_case_colliding_lowercase_patch_body() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_legacy_del_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut lower = patch(OFFLINE_USER_ID);
+        lower.id = "abc".into();
+        lower.patch_content = "diff --git a/lower b/lower\n+lower body\n".into();
+        OfflineDb::insert_patch(&dir, lower).unwrap();
+
+        let mut upper = patch(OFFLINE_USER_ID);
+        upper.id = "ABC".into();
+        upper.patch_content = "diff --git a/upper b/upper\n+upper body\n".into();
+        OfflineDb::insert_patch(&dir, upper).unwrap();
+
+        // Deleting `ABC` (whose legacy filename is `ABC.patch`) must NEVER touch `abc.patch`!
+        OfflineDb::delete_patch(&dir, "ABC").unwrap();
+        assert!(dir.join("offline_patches").join("abc.patch").exists());
+        assert_eq!(
+            OfflineDb::read_patch_body(&dir, "abc").unwrap(),
+            "diff --git a/lower b/lower\n+lower body\n"
+        );
+        assert!(
+            OfflineDb::read_patch_body(&dir, "ABC").is_err(),
+            "deleted ABC must not read abc.patch on case-insensitive filesystems"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "windows")]
