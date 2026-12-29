@@ -4,12 +4,16 @@
 //! (`offline_db.json` + per-patch body sidecars under `offline_patches/`).
 
 use anyhow::{anyhow, ensure};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::borrow::Cow;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write as _};
+use std::io::{BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Owner identifier for all local on-device records (kept compatible with existing `offline_db.json`).
@@ -28,21 +32,23 @@ pub struct WorkspaceRecord {
 }
 
 /// Local Saved Patch metadata (and body when loading/saving a single patch).
+/// Keyset-ordering fields (`created_at`, `id`, `author_id`) are serialized first so streaming
+/// keyset pagination can skip records before a cursor without allocating remaining string fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudPatchRecord {
+    pub created_at: i64,
     pub id: String,
+    #[serde(default = "default_local_user_id")]
+    pub author_id: String,
     pub share_code: String,
     pub title: String,
     pub description: String,
     pub repo_name: String,
     pub base_branch: String,
-    #[serde(default = "default_local_user_id")]
-    pub author_id: String,
     #[serde(default)]
     pub author_email: String,
     #[serde(default)]
     pub patch_content: String,
-    pub created_at: i64,
 }
 
 /// Keyset cursor for paginating saved patches ordered by `(created_at DESC, id DESC)`.
@@ -67,6 +73,10 @@ fn default_local_user_id() -> String {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct LocalDb {
+    /// Emitted before `cloud_patches` when written by `LocalDb::update_inner` in descending
+    /// `(created_at DESC, id DESC)` order so `list_patches_after` can stream and stop early.
+    #[serde(default)]
+    patches_sorted: bool,
     #[serde(default)]
     workspaces: Vec<WorkspaceRecord>,
     #[serde(default)]
@@ -129,6 +139,9 @@ impl LocalStore {
 
     /// Lists saved patch metadata ordered by `(created_at DESC, id DESC)` using keyset pagination.
     /// Patch bodies are kept on disk in per-file sidecars and cleared from returned list rows.
+    /// Uses streaming early-stop deserialization on sorted `offline_db.json` (reading only ~51
+    /// records for page 1 even with 50k+ patches) and a zero-copy bounded top-K heap fallback
+    /// for unsorted legacy files.
     pub fn list_patches_after(
         &self,
         cursor: Option<&PatchPageCursor>,
@@ -136,23 +149,7 @@ impl LocalStore {
     ) -> anyhow::Result<(Vec<CloudPatchRecord>, bool)> {
         let page_size = limit.clamp(1, 200);
         let _lock = Self::acquire_shared_lock(&self.dir)?;
-        let mut list = LocalDb::load(&self.dir)?.cloud_patches;
-        list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
-        let filtered: Vec<CloudPatchRecord> = list
-            .into_iter()
-            .filter(|p| match cursor {
-                Some(c) => p.created_at < c.created_at || (p.created_at == c.created_at && p.id < c.id),
-                None => true,
-            })
-            .take(page_size + 1)
-            .map(|mut p| {
-                p.patch_content.clear();
-                p
-            })
-            .collect();
-        let has_more = filtered.len() > page_size;
-        let rows = filtered.into_iter().take(page_size).collect();
-        Ok((rows, has_more))
+        LocalDb::load_patches_page_fast(&self.dir, cursor, page_size)
     }
 
     pub fn save_patch(&self, mut patch: CloudPatchRecord) -> anyhow::Result<()> {
@@ -440,10 +437,31 @@ impl LocalDb {
         Ok(staged)
     }
 
+    fn has_nonempty_sidecar_for_patch(
+        patches_dir: &Path,
+        patch_id: &str,
+        canonical_name: &str,
+        exact_entries: &HashSet<OsString>,
+    ) -> bool {
+        if Self::exact_filename_in_set(exact_entries, canonical_name)
+            && fs::metadata(patches_dir.join(canonical_name)).is_ok_and(|m| m.len() > 0)
+        {
+            return true;
+        }
+        if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id)
+            && Self::exact_filename_in_set(exact_entries, &legacy_name)
+            && fs::metadata(patches_dir.join(&legacy_name)).is_ok_and(|m| m.len() > 0)
+        {
+            return true;
+        }
+        false
+    }
+
     fn insert_patch(dir: &Path, patch: CloudPatchRecord) -> anyhow::Result<()> {
         Self::validate_patch_id(&patch.id)?;
         ensure!(!patch.patch_content.is_empty(), "Saved patch content is empty");
-        Self::update(dir, |db| {
+        let upsert_id = patch.id.clone();
+        Self::update_inner(dir, Some(&upsert_id), None, |db| {
             db.cloud_patches.retain(|existing| existing.id != patch.id);
             db.cloud_patches.insert(0, patch);
         })
@@ -451,9 +469,87 @@ impl LocalDb {
 
     fn delete_patch(dir: &Path, patch_id: &str) -> anyhow::Result<()> {
         Self::validate_patch_id(patch_id)?;
-        Self::update_inner(dir, Some(patch_id), |db| {
+        Self::update_inner(dir, None, Some(patch_id), |db| {
             db.cloud_patches.retain(|p| p.id != patch_id);
         })
+    }
+
+    fn active_db_path(dir: &Path) -> Option<PathBuf> {
+        for name in ["offline_db.json", "local_db.json"] {
+            let candidate = dir.join(name);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn load_patches_page_fast(
+        dir: &Path,
+        cursor: Option<&PatchPageCursor>,
+        page_size: usize,
+    ) -> anyhow::Result<(Vec<CloudPatchRecord>, bool)> {
+        let Some(path) = Self::active_db_path(dir) else {
+            return Ok((Vec::new(), false));
+        };
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+            Err(e) => return Err(e.into()),
+        };
+
+        // Fast streaming path: when `patches_sorted: true` precedes `cloud_patches`,
+        // read only through `cursor` + `page_size + 1` records and stop immediately without
+        // parsing or reading the rest of a multi-megabyte JSON file.
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut state = StreamSortedState {
+            cursor,
+            target: page_size + 1,
+            sorted_hint: false,
+            fallback_needed: false,
+            collected: Vec::with_capacity(page_size + 1),
+        };
+        let mut de = serde_json::Deserializer::from_reader(&mut reader);
+        match StreamSortedSeed(&mut state).deserialize(&mut de) {
+            Ok(()) if !state.fallback_needed => {
+                let has_more = state.collected.len() > page_size;
+                state.collected.truncate(page_size);
+                return Ok((state.collected, has_more));
+            }
+            Err(_) if state.collected.len() > page_size && !state.fallback_needed => {
+                state.collected.truncate(page_size);
+                return Ok((state.collected, true));
+            }
+            Ok(()) => {}
+            Err(_) if state.fallback_needed => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        // Unsorted / legacy fallback: single zero-copy pass over raw bytes using `Cow<'de, str>`
+        // and a bounded min-heap of size `page_size + 1` so skipped rows allocate zero Strings.
+        let bytes = fs::read(&path)?;
+        let mut heap: BinaryHeap<Reverse<HeapPatch<'_>>> = BinaryHeap::with_capacity(page_size + 2);
+        let mut de = serde_json::Deserializer::from_slice(&bytes);
+        UnsortedTopKSeed {
+            cursor,
+            limit: page_size + 1,
+            heap: &mut heap,
+        }
+        .deserialize(&mut de)?;
+
+        let mut winners: Vec<BorrowedPatch<'_>> = heap.into_iter().map(|Reverse(h)| h.patch).collect();
+        winners.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.as_ref().cmp(a.id.as_ref()))
+        });
+        let has_more = winners.len() > page_size;
+        let rows = winners
+            .into_iter()
+            .take(page_size)
+            .map(BorrowedPatch::into_owned_metadata)
+            .collect();
+        Ok((rows, has_more))
     }
 
     fn load(dir: &Path) -> anyhow::Result<Self> {
@@ -468,11 +564,12 @@ impl LocalDb {
     }
 
     fn update(dir: &Path, change: impl FnOnce(&mut Self)) -> anyhow::Result<()> {
-        Self::update_inner(dir, None, change)
+        Self::update_inner(dir, None, None, change)
     }
 
     fn update_inner(
         dir: &Path,
+        upsert_patch_id: Option<&str>,
         deleted_patch_id: Option<&str>,
         change: impl FnOnce(&mut Self),
     ) -> anyhow::Result<()> {
@@ -491,21 +588,40 @@ impl LocalDb {
         let patches_dir = dir.join("offline_patches");
         let mut exact_entries = Self::read_dir_exact_entries(&patches_dir);
         let mut newly_created_sidecars: Vec<PathBuf> = Vec::new();
+        let mut overwritten_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut migrated_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut temp_migrated_cleanup: VecDeque<PathBuf> = VecDeque::new();
 
-        let rollback_writes = |created: Vec<PathBuf>, migrated: Vec<(PathBuf, PathBuf)>| {
-            for path in created {
-                let _ = fs::remove_file(path);
-            }
-            for (orig, moved) in migrated.into_iter().rev() {
-                let _ = fs::rename(moved, orig);
-            }
-        };
+        let rollback_writes =
+            |created: Vec<PathBuf>, backups: Vec<(PathBuf, PathBuf)>, migrated: Vec<(PathBuf, PathBuf)>| {
+                for path in created {
+                    let _ = fs::remove_file(path);
+                }
+                for (orig, bak) in backups.into_iter().rev() {
+                    let _ = fs::rename(bak, orig);
+                }
+                for (orig, moved) in migrated.into_iter().rev() {
+                    let _ = fs::rename(moved, orig);
+                }
+            };
 
         for p in &mut db.cloud_patches {
             if !p.patch_content.is_empty() {
                 let canonical_name = Self::sidecar_filename(&p.id)?;
+                let is_explicit_upsert = upsert_patch_id == Some(p.id.as_str());
+                // Never overwrite an existing newer sidecar on disk with stale inline backup
+                // content restored from `local_db.json` or an older `offline_db.json` backup.
+                if !is_explicit_upsert
+                    && Self::has_nonempty_sidecar_for_patch(
+                        &patches_dir,
+                        &p.id,
+                        &canonical_name,
+                        &exact_entries,
+                    )
+                {
+                    p.patch_content.clear();
+                    continue;
+                }
                 if let Some((orig, moved)) =
                     Self::migrate_colliding_legacy_sidecar(&patches_dir, &canonical_name, &mut exact_entries)?
                 {
@@ -519,6 +635,16 @@ impl LocalDb {
                     migrated_sidecars.push((orig, moved));
                 }
                 let existed = Self::exact_filename_in_set(&exact_entries, &canonical_name);
+                if existed {
+                    let target = patches_dir.join(&canonical_name);
+                    let bak = patches_dir.join(format!(".bak-{}.tmp", rand::random::<u64>()));
+                    if let Err(e) = fs::copy(&target, &bak) {
+                        let _ = fs::remove_file(&bak);
+                        rollback_writes(newly_created_sidecars, overwritten_backups, migrated_sidecars);
+                        return Err(e.into());
+                    }
+                    overwritten_backups.push((target, bak));
+                }
                 match Self::write_patch_body_exact(&patches_dir, &canonical_name, &p.patch_content) {
                     Ok(written) => {
                         if !existed {
@@ -528,12 +654,18 @@ impl LocalDb {
                         p.patch_content.clear();
                     }
                     Err(e) => {
-                        rollback_writes(newly_created_sidecars, migrated_sidecars);
+                        rollback_writes(newly_created_sidecars, overwritten_backups, migrated_sidecars);
                         return Err(e);
                     }
                 }
             }
         }
+
+        // Keep `cloud_patches` sorted `(created_at DESC, id DESC)` on disk so `list_patches_after`
+        // can stream from byte 0 and stop after `page_size + 1` records.
+        db.cloud_patches
+            .sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        db.patches_sorted = true;
 
         // Stage deletion of the target sidecar(s) BEFORE committing `offline_db.json` so a
         // locked sidecar on Windows aborts cleanly without leaving metadata and disk out of sync.
@@ -541,7 +673,7 @@ impl LocalDb {
             match Self::stage_delete_patch_sidecars(dir, del_id, &db.cloud_patches, &exact_entries) {
                 Ok(staged) => staged,
                 Err(e) => {
-                    rollback_writes(newly_created_sidecars, migrated_sidecars);
+                    rollback_writes(newly_created_sidecars, overwritten_backups, migrated_sidecars);
                     return Err(e);
                 }
             }
@@ -571,15 +703,367 @@ impl LocalDb {
             for (orig, temp) in staged_deletes {
                 let _ = fs::rename(temp, orig);
             }
-            rollback_writes(newly_created_sidecars, migrated_sidecars);
+            rollback_writes(newly_created_sidecars, overwritten_backups, migrated_sidecars);
             return Err(e);
         }
 
         for (_orig, temp) in staged_deletes {
             let _ = fs::remove_file(temp);
         }
+        for (_orig, bak) in overwritten_backups {
+            let _ = fs::remove_file(bak);
+        }
         for stale in temp_migrated_cleanup {
             let _ = fs::remove_file(stale);
+        }
+        Ok(())
+    }
+}
+
+const STREAM_EARLY_STOP: &str = "__hedgehog_stream_early_stop__";
+const STREAM_FALLBACK: &str = "__hedgehog_stream_fallback__";
+
+fn key_after_cursor(created_at: i64, id: &str, cursor: Option<&PatchPageCursor>) -> bool {
+    match cursor {
+        Some(c) => created_at < c.created_at || (created_at == c.created_at && id < c.id.as_str()),
+        None => true,
+    }
+}
+
+struct StreamSortedState<'a> {
+    cursor: Option<&'a PatchPageCursor>,
+    target: usize,
+    sorted_hint: bool,
+    fallback_needed: bool,
+    collected: Vec<CloudPatchRecord>,
+}
+
+struct StreamSortedSeed<'a, 'b>(&'b mut StreamSortedState<'a>);
+
+impl<'de> DeserializeSeed<'de> for StreamSortedSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StreamSortedSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a local database JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "patches_sorted" => {
+                    self.0.sorted_hint = map.next_value::<bool>()?;
+                }
+                "cloud_patches" => {
+                    if !self.0.sorted_hint {
+                        self.0.fallback_needed = true;
+                        return Err(de::Error::custom(STREAM_FALLBACK));
+                    }
+                    map.next_value_seed(SortedPatchSeqSeed(self.0))?;
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct SortedPatchSeqSeed<'a, 'b>(&'b mut StreamSortedState<'a>);
+
+impl<'de> DeserializeSeed<'de> for SortedPatchSeqSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SortedPatchSeqSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sorted sequence of patch records")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut prev_key: Option<(i64, String)> = None;
+        while let Some(outcome) = seq.next_element_seed(StreamingPatchRowSeed(self.0.cursor))? {
+            let (ts, id, record_opt) = outcome;
+            if let Some((prev_ts, ref prev_id)) = prev_key
+                && (ts > prev_ts || (ts == prev_ts && id.as_str() > prev_id.as_str()))
+            {
+                self.0.fallback_needed = true;
+                return Err(de::Error::custom(STREAM_FALLBACK));
+            }
+            prev_key = Some((ts, id));
+            if let Some(mut rec) = record_opt {
+                rec.patch_content.clear();
+                self.0.collected.push(rec);
+                if self.0.collected.len() >= self.0.target {
+                    return Err(de::Error::custom(STREAM_EARLY_STOP));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Streams a single patch object from a sorted `cloud_patches` array.
+/// When `created_at` (emitted first) is already strictly above `cursor.created_at`,
+/// remaining string fields are skipped with `IgnoredAny` (zero heap allocations).
+struct StreamingPatchRowSeed<'a>(Option<&'a PatchPageCursor>);
+
+impl<'de> DeserializeSeed<'de> for StreamingPatchRowSeed<'_> {
+    type Value = (i64, String, Option<CloudPatchRecord>);
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StreamingPatchRowSeed<'_> {
+    type Value = (i64, String, Option<CloudPatchRecord>);
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a saved patch object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut created_at: Option<i64> = None;
+        let mut id: Option<String> = None;
+        let mut author_id: Option<String> = None;
+        let mut share_code = String::new();
+        let mut title = String::new();
+        let mut description = String::new();
+        let mut repo_name = String::new();
+        let mut base_branch = String::new();
+        let mut author_email = String::new();
+        let mut skip_payload = false;
+
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "created_at" => {
+                    let ts = map.next_value::<i64>()?;
+                    created_at = Some(ts);
+                    if let Some(c) = self.0
+                        && ts > c.created_at
+                    {
+                        skip_payload = true;
+                    }
+                }
+                "id" => {
+                    let val = map.next_value::<String>()?;
+                    if let Some(c) = self.0
+                        && created_at == Some(c.created_at)
+                        && val.as_str() >= c.id.as_str()
+                    {
+                        skip_payload = true;
+                    }
+                    id = Some(val);
+                }
+                "author_id" => {
+                    let val = map.next_value::<String>()?;
+                    if val != LOCAL_USER_ID {
+                        skip_payload = true;
+                    }
+                    author_id = Some(val);
+                }
+                _ if skip_payload => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+                "share_code" => share_code = map.next_value()?,
+                "title" => title = map.next_value()?,
+                "description" => description = map.next_value()?,
+                "repo_name" => repo_name = map.next_value()?,
+                "base_branch" => base_branch = map.next_value()?,
+                "author_email" => author_email = map.next_value()?,
+                "patch_content" => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        let ts = created_at.ok_or_else(|| de::Error::missing_field("created_at"))?;
+        let id_str = id.ok_or_else(|| de::Error::missing_field("id"))?;
+        let author = author_id.unwrap_or_else(default_local_user_id);
+        let matches = !skip_payload && author == LOCAL_USER_ID && key_after_cursor(ts, &id_str, self.0);
+        let record = matches.then(|| CloudPatchRecord {
+            created_at: ts,
+            id: id_str.clone(),
+            author_id: author,
+            share_code,
+            title,
+            description,
+            repo_name,
+            base_branch,
+            author_email,
+            patch_content: String::new(),
+        });
+        Ok((ts, id_str, record))
+    }
+}
+
+/// Zero-copy borrowed patch record for unsorted/legacy JSON fallback scans.
+#[derive(Deserialize)]
+struct BorrowedPatch<'a> {
+    created_at: i64,
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+    #[serde(default = "default_local_user_cow", borrow)]
+    author_id: Cow<'a, str>,
+    #[serde(borrow)]
+    share_code: Cow<'a, str>,
+    #[serde(borrow)]
+    title: Cow<'a, str>,
+    #[serde(borrow)]
+    description: Cow<'a, str>,
+    #[serde(borrow)]
+    repo_name: Cow<'a, str>,
+    #[serde(borrow)]
+    base_branch: Cow<'a, str>,
+    #[serde(default, borrow)]
+    author_email: Cow<'a, str>,
+    #[serde(default)]
+    patch_content: IgnoredAny,
+}
+
+fn default_local_user_cow() -> Cow<'static, str> {
+    Cow::Borrowed(LOCAL_USER_ID)
+}
+
+impl BorrowedPatch<'_> {
+    fn into_owned_metadata(self) -> CloudPatchRecord {
+        let _ = self.patch_content;
+        CloudPatchRecord {
+            created_at: self.created_at,
+            id: self.id.into_owned(),
+            author_id: self.author_id.into_owned(),
+            share_code: self.share_code.into_owned(),
+            title: self.title.into_owned(),
+            description: self.description.into_owned(),
+            repo_name: self.repo_name.into_owned(),
+            base_branch: self.base_branch.into_owned(),
+            author_email: self.author_email.into_owned(),
+            patch_content: String::new(),
+        }
+    }
+}
+
+struct HeapPatch<'a> {
+    patch: BorrowedPatch<'a>,
+}
+
+impl Eq for HeapPatch<'_> {}
+
+impl PartialEq for HeapPatch<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.patch.created_at == other.patch.created_at && self.patch.id == other.patch.id
+    }
+}
+
+impl Ord for HeapPatch<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.patch
+            .created_at
+            .cmp(&other.patch.created_at)
+            .then_with(|| self.patch.id.as_ref().cmp(other.patch.id.as_ref()))
+    }
+}
+
+impl PartialOrd for HeapPatch<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct UnsortedTopKSeed<'a, 'b, 'de> {
+    cursor: Option<&'a PatchPageCursor>,
+    limit: usize,
+    heap: &'b mut BinaryHeap<Reverse<HeapPatch<'de>>>,
+}
+
+impl<'de> DeserializeSeed<'de> for UnsortedTopKSeed<'_, '_, 'de> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UnsortedTopKSeed<'_, '_, 'de> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a local database JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key.as_ref() == "cloud_patches" {
+                map.next_value_seed(UnsortedPatchSeqSeed {
+                    cursor: self.cursor,
+                    limit: self.limit,
+                    heap: self.heap,
+                })?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct UnsortedPatchSeqSeed<'a, 'b, 'de> {
+    cursor: Option<&'a PatchPageCursor>,
+    limit: usize,
+    heap: &'b mut BinaryHeap<Reverse<HeapPatch<'de>>>,
+}
+
+impl<'de> DeserializeSeed<'de> for UnsortedPatchSeqSeed<'_, '_, 'de> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UnsortedPatchSeqSeed<'_, '_, 'de> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of saved patches")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(patch) = seq.next_element::<BorrowedPatch<'de>>()? {
+            if patch.author_id.as_ref() != LOCAL_USER_ID
+                || !key_after_cursor(patch.created_at, patch.id.as_ref(), self.cursor)
+            {
+                continue;
+            }
+            if self.heap.len() < self.limit {
+                self.heap.push(Reverse(HeapPatch { patch }));
+            } else if let Some(mut min_slot) = self.heap.peek_mut() {
+                let ord = patch
+                    .created_at
+                    .cmp(&min_slot.0.patch.created_at)
+                    .then_with(|| patch.id.as_ref().cmp(min_slot.0.patch.id.as_ref()));
+                if ord == Ordering::Greater {
+                    *min_slot = Reverse(HeapPatch { patch });
+                }
+            }
         }
         Ok(())
     }
@@ -609,6 +1093,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hedgehog-local-db-{}", rand::random::<u64>()));
         fs::create_dir_all(&dir).unwrap();
         let legacy = LocalDb {
+            patches_sorted: false,
             workspaces: vec![
                 WorkspaceRecord {
                     id: "local-ws".into(),
@@ -720,6 +1205,7 @@ mod tests {
 
         // Seed a legacy mixed-case sidecar `ABC.patch` on disk.
         let legacy_db = LocalDb {
+            patches_sorted: false,
             workspaces: vec![],
             cloud_patches: vec![CloudPatchRecord {
                 patch_content: String::new(),
@@ -782,6 +1268,88 @@ mod tests {
         {
             assert!(sidecar.exists());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restoring_legacy_inline_backup_never_overwrites_newer_sidecar_and_paginates_unsorted() {
+        let dir = std::env::temp_dir().join(format!("hedgehog-backup-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = LocalStore::in_dir(&dir);
+
+        // Save newer sidecar body for `p1` (and a mixed-case legacy sidecar `P2.patch`).
+        store
+            .save_patch(sample_patch("p1", "LATEST_V2_BODY", 20))
+            .unwrap();
+        fs::write(dir.join("offline_patches").join("P2.patch"), "LATEST_P2_BODY").unwrap();
+
+        // Simulate restoring an older inline backup (`offline_db.json` with stale inline bodies and unsorted rows).
+        let old_backup = LocalDb {
+            patches_sorted: false,
+            workspaces: vec![],
+            cloud_patches: vec![
+                sample_patch("p1", "STALE_V1_INLINE", 10),
+                sample_patch("P2", "STALE_P2_INLINE", 30),
+                sample_patch("p3", "ONLY_INLINE_BODY", 25),
+            ],
+        };
+        fs::write(
+            dir.join("offline_db.json"),
+            serde_json::to_vec(&old_backup).unwrap(),
+        )
+        .unwrap();
+
+        // Unsorted fallback pagination must still return rows in exact `(created_at DESC, id DESC)` order.
+        let (page1, more1) = store.list_patches_after(None, 2).unwrap();
+        assert!(more1);
+        assert_eq!(
+            page1.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["P2", "p3"]
+        );
+
+        // An unrelated update (saving a workspace) migrates inline rows without overwriting newer sidecars!
+        store
+            .save_workspace(WorkspaceRecord {
+                id: "ws-1".into(),
+                user_id: LOCAL_USER_ID.into(),
+                name: "WS".into(),
+                description: String::new(),
+                repo_paths: vec![],
+                updated_at: 100,
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.read_patch_body("p1").unwrap(),
+            "LATEST_V2_BODY",
+            "stale inline backup must NOT overwrite existing newer sidecar p1.patch"
+        );
+        assert_eq!(
+            store.read_patch_body("P2").unwrap(),
+            "LATEST_P2_BODY",
+            "stale inline backup must NOT overwrite existing legacy mixed-case P2.patch"
+        );
+        assert_eq!(
+            store.read_patch_body("p3").unwrap(),
+            "ONLY_INLINE_BODY",
+            "patch without an existing sidecar must still be migrated cleanly"
+        );
+
+        // After update, sorted streaming pagination returns the exact same keyset order.
+        let (sorted_p1, more_s1) = store.list_patches_after(None, 2).unwrap();
+        assert!(more_s1);
+        assert_eq!(
+            sorted_p1.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["P2", "p3"]
+        );
+        let cursor = PatchPageCursor::from_record(&sorted_p1[1]);
+        let (sorted_p2, more_s2) = store.list_patches_after(Some(&cursor), 2).unwrap();
+        assert!(!more_s2);
+        assert_eq!(
+            sorted_p2.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["p1"]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
