@@ -1513,4 +1513,126 @@ mod integration_tests {
         std::fs::remove_dir_all(&origin_dir).unwrap();
         std::fs::remove_dir_all(&engine.repo_path).unwrap();
     }
+
+    #[test]
+    fn case_insensitive_checkout_deleted_remote_pull_and_retracted_pull_rebase() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::write(engine.repo_path.join("a.txt"), "base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+        let base_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // 1. Windows/case-insensitive checkout: `SECRET.env` on disk vs `secret.env` in target branch.
+        #[cfg(target_os = "windows")]
+        {
+            engine.create_branch("adds-lower", None, true).unwrap();
+            std::fs::write(engine.repo_path.join("secret.env"), "TRACKED_LOWER\n").unwrap();
+            engine.run_git(&["add", "-f", "secret.env"]).unwrap();
+            engine.commit("track secret.env", false, false).unwrap();
+            engine.checkout("main").unwrap();
+
+            // Create UPPERCASE local ignored file `SECRET.env` on disk.
+            std::fs::write(engine.repo_path.join("SECRET.env"), "KEEP_UPPER_SECRET\n").unwrap();
+            let err = engine
+                .checkout("adds-lower")
+                .expect_err("case-mismatched SECRET.env must block checkout of secret.env");
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("secret.env"),
+                "got: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("SECRET.env")).unwrap(),
+                "KEEP_UPPER_SECRET\n"
+            );
+            std::fs::remove_file(engine.repo_path.join("SECRET.env")).unwrap();
+        }
+
+        // Set up bare origin + peer.
+        let origin_dir = std::env::temp_dir().join(format!("hedgehog_origin2_{}", uuid::Uuid::new_v4()));
+        engine
+            .run_git(&["init", "--bare", "-b", "main", origin_dir.to_str().unwrap()])
+            .unwrap();
+        engine.add_remote("origin", origin_dir.to_str().unwrap()).unwrap();
+        engine.push_branch("origin", "main", "main", true).unwrap();
+
+        let peer_dir = std::env::temp_dir().join(format!("hedgehog_peer2_{}", uuid::Uuid::new_v4()));
+        GitEngine::clone_repo(origin_dir.to_str().unwrap(), &peer_dir, None).unwrap();
+        let peer = GitEngine::open(&peer_dir).unwrap();
+        for (k, v) in [
+            ("user.name", "Peer"),
+            ("user.email", "peer@example.com"),
+            ("commit.gpgSign", "false"),
+        ] {
+            peer.run_git(&["config", k, v]).unwrap();
+        }
+
+        // 2. Deleted remote branch Pull must fail instead of fast-forwarding to a stale commit!
+        engine.create_branch("ephemeral", Some(&base_oid), true).unwrap();
+        engine
+            .push_branch("origin", "ephemeral", "ephemeral", true)
+            .unwrap();
+        peer.run_git(&["fetch", "origin"]).unwrap();
+        peer.create_branch("ephemeral", Some("refs/remotes/origin/ephemeral"), true)
+            .unwrap();
+        std::fs::write(peer_dir.join("stale.txt"), "stale\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("ephemeral v2", false, false).unwrap();
+        peer.push_branch("origin", "ephemeral", "ephemeral", false)
+            .unwrap();
+
+        // Engine fetches so local `refs/remotes/origin/ephemeral` caches v2, then peer DELETES remote branch.
+        engine.run_git(&["fetch", "origin"]).unwrap();
+        peer.run_git(&["push", "origin", ":refs/heads/ephemeral"])
+            .unwrap();
+        assert!(
+            engine.pull(PullMode::FastForwardOnly).is_err(),
+            "pulling a deleted remote branch must fail rather than fast-forwarding to stale commit"
+        );
+        assert_eq!(
+            engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim(),
+            base_oid,
+            "HEAD must not advance to a deleted remote branch's stale commit"
+        );
+
+        // 3. PullMode::Rebase must NOT resurrect a commit & file retracted on remote (`--fork-point`).
+        engine.checkout("main").unwrap();
+        peer.checkout("main").unwrap();
+        std::fs::write(peer_dir.join("retracted.txt"), "bad commit\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("retracted commit C", false, false).unwrap();
+        peer.push_branch("origin", "main", "main", false).unwrap();
+
+        // Engine pulls C cleanly, then adds local commit D on top of C.
+        engine.pull(PullMode::FastForwardOnly).unwrap();
+        assert!(engine.repo_path.join("retracted.txt").exists());
+        std::fs::write(engine.repo_path.join("local_d.txt"), "keep D\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("local commit D", false, false).unwrap();
+
+        // Peer retracts C by force-pushing `origin/main` back to `base_oid` (plus a replacement commit B2).
+        peer.reset(&base_oid, ResetMode::Hard).unwrap();
+        std::fs::write(peer_dir.join("replacement.txt"), "good replacement\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("replacement B2", false, false).unwrap();
+        peer.run_git(&["push", "--force", "origin", "main:main"]).unwrap();
+
+        // Engine runs PullMode::Rebase -> must replay ONLY D onto B2, NOT resurrect retracted C!
+        engine.pull(PullMode::Rebase).unwrap();
+        assert!(engine.repo_path.join("local_d.txt").exists());
+        assert!(engine.repo_path.join("replacement.txt").exists());
+        assert!(
+            !engine.repo_path.join("retracted.txt").exists(),
+            "PullMode::Rebase must NOT resurrect retracted commit's file"
+        );
+        let log_subjects = engine.run_git(&["log", "--format=%s"]).unwrap();
+        assert!(
+            !log_subjects.contains("retracted commit C"),
+            "PullMode::Rebase must NOT resurrect retracted commit C: {log_subjects}"
+        );
+
+        std::fs::remove_dir_all(&peer_dir).unwrap();
+        std::fs::remove_dir_all(&origin_dir).unwrap();
+        std::fs::remove_dir_all(&engine.repo_path).unwrap();
+    }
 }
