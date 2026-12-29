@@ -168,6 +168,15 @@ pub enum ModalKind {
     CreatePullRequest,
     GitFlowMenu,
     AddWorktree,
+    AddWorktreePath {
+        origin_root: PathBuf,
+        branch: String,
+    },
+    OpenRepoPath,
+    InitRepoPath,
+    CloneDestinationPath {
+        url: String,
+    },
     CreateCloudPatch,
     CreateWorkspace,
     CommandPalette,
@@ -2279,6 +2288,13 @@ impl GitHedgehogApp {
                 l.t("worktree-branch-name", "작업 트리용 새 브랜치 이름"),
                 l.t("Optional details...", "추가 정보 (선택 사항)..."),
             ),
+            ModalKind::AddWorktreePath { .. }
+            | ModalKind::OpenRepoPath
+            | ModalKind::InitRepoPath
+            | ModalKind::CloneDestinationPath { .. } => (
+                l.t("/path/to/folder", "/폴더/경로"),
+                l.t("Optional details...", "추가 정보 (선택 사항)..."),
+            ),
             ModalKind::AddRemote { .. } => (
                 l.t("origin", "origin"),
                 l.t(
@@ -2690,7 +2706,15 @@ impl GitHedgehogApp {
                 let m = if v1.trim().is_empty() { None } else { Some(v1) };
                 self.stash_push(m.as_deref(), cx);
             }
-            ModalKind::AddWorktree => self.add_worktree(&v1, cx),
+            ModalKind::AddWorktree => self.add_worktree(&v1, window, cx),
+            ModalKind::AddWorktreePath { origin_root, branch } => {
+                self.create_worktree_from_input(origin_root, branch, &v1, cx)
+            }
+            ModalKind::OpenRepoPath => self.open_repo_from_input(&v1, window, cx),
+            ModalKind::InitRepoPath => self.init_repo_from_input(&v1, window, cx),
+            ModalKind::CloneDestinationPath { url } => {
+                self.clone_repository_from_input(url, &v1, window, cx);
+            }
             ModalKind::AddRemote { root } => self.update_repo_config(
                 &root,
                 self.language.t("Remote added", "원격 저장소를 추가했습니다"),
@@ -3012,16 +3036,48 @@ impl GitHedgehogApp {
             multiple: false,
             prompt: Some(prompt),
         });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(mut paths))) = rx.await
-                && let Some(folder) = paths.pop()
-            {
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(mut paths))) => {
+                if let Some(folder) = paths.pop() {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.open_repo_path(folder, window, cx);
+                    });
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(_)) | Err(_) => {
+                // Fallback for minimal Linux desktops without xdg-desktop-portal: open a manual path modal.
                 let _ = this.update_in(cx, |app, window, cx| {
-                    app.open_repo_path(folder, window, cx);
+                    let default_dir = default_folder_hint();
+                    app.open_input_modal(ModalKind::OpenRepoPath, &default_dir, "", window, cx);
+                    app.notify_toast(
+                        ToastKind::Info,
+                        app.language.t(
+                            "System folder picker is unavailable. Enter the repository path manually.",
+                            "시스템 폴더 선택기를 사용할 수 없습니다. 저장소 경로를 직접 입력해 주세요.",
+                        ),
+                        cx,
+                    );
                 });
             }
         })
         .detach();
+    }
+
+    pub fn open_repo_from_input(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = expand_user_path(raw) else {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter a repository folder path",
+                    "저장소 폴더 경로를 입력해 주세요",
+                ),
+                cx,
+            );
+            return;
+        };
+        self.modal = ModalKind::None;
+        self.open_repo_path(path, window, cx);
     }
 
     pub fn init_repo_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3035,16 +3091,44 @@ impl GitHedgehogApp {
             multiple: false,
             prompt: Some(prompt),
         });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(mut paths))) = rx.await
-                && let Some(folder) = paths.pop()
-            {
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(mut paths))) => {
+                if let Some(folder) = paths.pop() {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.init_and_open_path(folder, window, cx);
+                    });
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(_)) | Err(_) => {
                 let _ = this.update_in(cx, |app, window, cx| {
-                    app.init_and_open_path(folder, window, cx);
+                    let default_dir = default_folder_hint();
+                    app.open_input_modal(ModalKind::InitRepoPath, &default_dir, "", window, cx);
+                    app.notify_toast(
+                        ToastKind::Info,
+                        app.language.t(
+                            "System folder picker is unavailable. Enter the folder path manually.",
+                            "시스템 폴더 선택기를 사용할 수 없습니다. 초기화할 폴더 경로를 직접 입력해 주세요.",
+                        ),
+                        cx,
+                    );
                 });
             }
         })
         .detach();
+    }
+
+    pub fn init_repo_from_input(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = expand_user_path(raw) else {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language
+                    .t("Please enter a folder path", "폴더 경로를 입력해 주세요"),
+                cx,
+            );
+            return;
+        };
+        self.init_and_open_path(path, window, cx);
     }
 
     pub fn init_and_open_path(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -3229,58 +3313,102 @@ impl GitHedgehogApp {
             prompt: Some(prompt),
         });
 
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(mut paths))) => {
+                if let Some(parent) = paths.pop() {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.clone_repository_into_parent(url, parent, window, cx);
+                    });
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(_)) | Err(_) => {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    let default_dir = default_folder_hint();
+                    app.open_input_modal(
+                        ModalKind::CloneDestinationPath { url },
+                        &default_dir,
+                        "",
+                        window,
+                        cx,
+                    );
+                    app.notify_toast(
+                        ToastKind::Info,
+                        app.language.t(
+                            "System folder picker is unavailable. Enter the parent folder path manually.",
+                            "시스템 폴더 선택기를 사용할 수 없습니다. 클론할 상위 폴더 경로를 직접 입력해 주세요.",
+                        ),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn clone_repository_from_input(
+        &mut self,
+        url: String,
+        raw_parent: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = expand_user_path(raw_parent) else {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter a destination folder path",
+                    "대상 폴더 경로를 입력해 주세요",
+                ),
+                cx,
+            );
+            return;
+        };
+        self.clone_repository_into_parent(url, parent, window, cx);
+    }
+
+    fn clone_repository_into_parent(
+        &mut self,
+        url: String,
+        parent: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Handle both HTTPS (`.../org/repo.git`) and SCP SSH (`git@host:org/repo.git` or `git@host:repo.git`).
+        let raw_name = url
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\', ':'])
+            .next()
+            .unwrap_or("cloned-repo")
+            .trim_end_matches(".git");
+        let sanitized: String = raw_name
+            .chars()
+            .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control())
+            .collect();
+        let repo_name = if sanitized.trim_matches('.').is_empty() {
+            "cloned-repo".to_string()
+        } else {
+            sanitized
+        };
+        let dest = parent.join(&repo_name);
+        let label = match self.language {
+            crate::i18n::AppLanguage::En => format!("Cloning {repo_name}..."),
+            crate::i18n::AppLanguage::Ko => format!("{repo_name} 저장소를 클론하는 중..."),
+        };
+        let overlay_tok = self.push_overlay_loading(label.clone());
+        self.modal = ModalKind::None;
+        self.begin_busy(label, cx);
+
         let token = self.github_token.clone();
         let rt = Arc::clone(&self.runtime);
+        let dest_c = dest.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(mut paths))) = rx.await else {
-                return;
-            };
-            let Some(parent) = paths.pop() else {
-                return;
-            };
-
-            // Handle both HTTPS (`.../org/repo.git`) and SCP SSH (`git@host:org/repo.git` or `git@host:repo.git`).
-            let raw_name = url
-                .trim_end_matches(['/', '\\'])
-                .rsplit(['/', '\\', ':'])
-                .next()
-                .unwrap_or("cloned-repo")
-                .trim_end_matches(".git");
-            let sanitized: String = raw_name
-                .chars()
-                .filter(|c| {
-                    !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control()
-                })
-                .collect();
-            let repo_name = if sanitized.trim_matches('.').is_empty() {
-                "cloned-repo".to_string()
-            } else {
-                sanitized
-            };
-            let dest = parent.join(&repo_name);
-
-            let overlay_tok = this
-                .update(cx, |app, cx| {
-                    let label = match app.language {
-                        crate::i18n::AppLanguage::En => format!("Cloning {repo_name}..."),
-                        crate::i18n::AppLanguage::Ko => format!("{repo_name} 저장소를 클론하는 중..."),
-                    };
-                    let tok = app.push_overlay_loading(label.clone());
-                    app.modal = ModalKind::None;
-                    app.begin_busy(label, cx);
-                    tok
-                })
-                .ok();
-
-            let dest_c = dest.clone();
             let res = rt
                 .spawn_blocking(move || GitEngine::clone_repo(&url, &dest_c, token.as_deref()))
                 .await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.end_busy();
-                if let Some(tok) = overlay_tok {
-                    app.pop_overlay_loading(tok);
-                }
+                app.pop_overlay_loading(overlay_tok);
                 match res {
                     Ok(Ok(_)) => app.open_repo_path(dest, window, cx),
                     Ok(Err(e)) => app.notify_toast(ToastKind::Error, format!("Clone failed: {e}"), cx),
@@ -5865,6 +5993,7 @@ impl GitHedgehogApp {
     /// can verify the target and explicitly click Push Tag.
     pub fn handle_push_tag_search_enter(&mut self, cx: &mut Context<Self>) {
         self.sync_push_tag_filter(cx);
+        let raw_query = self.modal_primary_input.read(cx).value().trim().to_string();
         let query = self.push_tag_filter_query.clone();
         let filtered = self.push_tag_filtered_indices.clone();
         if let ModalKind::PushTag {
@@ -5875,7 +6004,7 @@ impl GitHedgehogApp {
             ref mut tag_oid,
             ..
         } = self.modal
-            && let Some(idx) = resolve_push_tag_enter_selection(tags, filtered.as_deref(), &query)
+            && let Some(idx) = resolve_push_tag_enter_selection(tags, filtered.as_deref(), &raw_query, &query)
             && let Some(entry) = tags.get(idx)
         {
             *selected_idx = Some(idx);
@@ -5912,10 +6041,7 @@ impl GitHedgehogApp {
             .or_else(|| (repo.remotes.len() == 1).then(|| repo.remotes[0].name.clone()));
         // Reuse background-precomputed PushTagEntry Arc (O(1) on UI thread even with 50k+ tags).
         let tags = Arc::clone(&repo.cached_push_tags);
-        let selected_idx = tag_full_ref
-            .as_deref()
-            .and_then(|req| tags.iter().position(|t| t.full_ref == req || t.name == req))
-            .or_else(|| (tags.len() == 1).then_some(0));
+        let selected_idx = resolve_initial_push_tag_selection(&tags, tag_full_ref.as_deref());
         let (sel_full, sel_name, sel_oid) = match selected_idx.and_then(|i| tags.get(i)) {
             Some(entry) => (
                 Some(entry.full_ref.clone()),
@@ -6840,7 +6966,7 @@ impl GitHedgehogApp {
         .detach();
     }
 
-    pub fn add_worktree(&mut self, branch: &str, cx: &mut Context<Self>) {
+    pub fn add_worktree(&mut self, branch: &str, window: &mut Window, cx: &mut Context<Self>) {
         let branch = branch.trim().to_string();
         if branch.is_empty() || branch.contains("..") {
             self.notify_toast(
@@ -6862,42 +6988,98 @@ impl GitHedgehogApp {
             multiple: false,
             prompt: Some("Choose Directory for New Git Worktree".into()),
         });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(mut paths))) = rx.await else {
-                return;
-            };
-            let Some(folder) = paths.pop() else {
-                return;
-            };
-            let safe_dir_name: String = branch
-                .chars()
-                .map(|c| match c {
-                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
-                    _ => c,
-                })
-                .collect();
-            let wt_dir = folder.join(safe_dir_name.trim_matches('.'));
-            let setup = this
-                .update(cx, |app, cx| {
-                    let engine = app
-                        .open_repos
-                        .iter()
-                        .find(|r| r.engine.repo_path == origin_root)
-                        .map(|r| r.engine.clone())?;
-                    app.modal = ModalKind::None;
-                    app.begin_busy(
-                        app.language
-                            .t("Creating worktree...", "작업 트리를 생성하는 중..."),
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(mut paths))) => {
+                if let Some(folder) = paths.pop() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.create_worktree_in_folder(origin_root, branch, folder, cx);
+                    });
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(_)) | Err(_) => {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    let default_dir = origin_root
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(default_folder_hint);
+                    app.open_input_modal(
+                        ModalKind::AddWorktreePath {
+                            origin_root,
+                            branch,
+                        },
+                        &default_dir,
+                        "",
+                        window,
                         cx,
                     );
-                    Some((engine, Arc::clone(&app.runtime)))
-                })
-                .ok()
-                .flatten();
-            let Some((engine, rt)) = setup else {
-                return;
-            };
-            let wt_for_git = wt_dir.clone();
+                    app.notify_toast(
+                        ToastKind::Info,
+                        app.language.t(
+                            "System folder picker is unavailable. Enter the parent folder path manually.",
+                            "시스템 폴더 선택기를 사용할 수 없습니다. 작업 트리를 만들 상위 폴더 경로를 직접 입력해 주세요.",
+                        ),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn create_worktree_from_input(
+        &mut self,
+        origin_root: PathBuf,
+        branch: String,
+        raw_folder: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = expand_user_path(raw_folder) else {
+            self.notify_toast(
+                ToastKind::Error,
+                self.language.t(
+                    "Please enter a destination folder path",
+                    "대상 폴더 경로를 입력해 주세요",
+                ),
+                cx,
+            );
+            return;
+        };
+        self.create_worktree_in_folder(origin_root, branch, folder, cx);
+    }
+
+    fn create_worktree_in_folder(
+        &mut self,
+        origin_root: PathBuf,
+        branch: String,
+        folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let safe_dir_name: String = branch
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+                _ => c,
+            })
+            .collect();
+        let wt_dir = folder.join(safe_dir_name.trim_matches('.'));
+        let Some(engine) = self
+            .open_repos
+            .iter()
+            .find(|r| r.engine.repo_path == origin_root)
+            .map(|r| r.engine.clone())
+        else {
+            return;
+        };
+        self.modal = ModalKind::None;
+        self.begin_busy(
+            self.language
+                .t("Creating worktree...", "작업 트리를 생성하는 중..."),
+            cx,
+        );
+        let rt = Arc::clone(&self.runtime);
+        let wt_for_git = wt_dir.clone();
+        cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || engine.add_worktree(&wt_for_git, &branch, true))
                 .await;
@@ -7177,11 +7359,11 @@ impl GitHedgehogApp {
         {
             // Dropping TerminalSession kills and reaps the child process asynchronously.
             repo.terminals.remove(idx);
-            if repo.terminals.is_empty() {
-                repo.active_terminal_idx = 0;
+            let remaining = repo.terminals.len();
+            repo.active_terminal_idx =
+                next_active_terminal_after_close(repo.active_terminal_idx, idx, remaining);
+            if remaining == 0 {
                 hide_panel = true;
-            } else if repo.active_terminal_idx >= repo.terminals.len() {
-                repo.active_terminal_idx = repo.terminals.len() - 1;
             }
             repo.last_terminal_version = 0;
         }
@@ -8833,6 +9015,66 @@ fn resolve_repository(dir: &std::path::Path) -> hedgehog_core::Result<Option<Git
     }
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+}
+
+fn default_folder_hint() -> String {
+    user_home_dir()
+        .or_else(|| std::env::current_dir().ok())
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+}
+
+fn expand_user_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return user_home_dir().or_else(|| Some(PathBuf::from(trimmed)));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = user_home_dir()
+    {
+        return Some(home.join(rest));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn next_active_terminal_after_close(active: usize, closed: usize, remaining_len: usize) -> usize {
+    if remaining_len == 0 {
+        0
+    } else if closed < active {
+        active - 1
+    } else if active >= remaining_len {
+        remaining_len - 1
+    } else {
+        active
+    }
+}
+
+fn resolve_initial_push_tag_selection(tags: &[PushTagEntry], requested: Option<&str>) -> Option<usize> {
+    if let Some(req) = requested {
+        // Always check exact `full_ref` first so a tag literally named `refs/tags/v1`
+        // (`refs/tags/refs/tags/v1`) can never hijack selecting `refs/tags/v1`.
+        if let Some(idx) = tags.iter().position(|t| t.full_ref == req) {
+            return Some(idx);
+        }
+        if !req.starts_with("refs/tags/") {
+            let mut by_name = tags
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| (t.name == req).then_some(i));
+            if let (Some(idx), None) = (by_name.next(), by_name.next()) {
+                return Some(idx);
+            }
+        }
+        return None;
+    }
+    (tags.len() == 1).then_some(0)
+}
+
 fn resolve_restart_terminal_cwd(saved_cwd: &std::path::Path, repo_root: &std::path::Path) -> PathBuf {
     if saved_cwd.is_dir() {
         saved_cwd.to_path_buf()
@@ -8881,6 +9123,7 @@ fn is_push_tag_index_visible(
 fn resolve_push_tag_enter_selection(
     tags: &[PushTagEntry],
     filtered: Option<&[usize]>,
+    raw_query: &str,
     query_lower: &str,
 ) -> Option<usize> {
     match filtered {
@@ -8889,11 +9132,27 @@ fn resolve_push_tag_enter_selection(
             if query_lower.is_empty() {
                 return None;
             }
-            let mut exact = indices
+            // Prefer an exact case-sensitive `full_ref` or `name` match before falling back
+            // to case-insensitive matching so `v1.0` and `V1.0` can be disambiguated cleanly.
+            let mut exact_ref = indices
+                .iter()
+                .copied()
+                .filter(|&i| tags.get(i).is_some_and(|t| t.full_ref == raw_query));
+            if let (Some(idx), None) = (exact_ref.next(), exact_ref.next()) {
+                return Some(idx);
+            }
+            let mut exact_case = indices
+                .iter()
+                .copied()
+                .filter(|&i| tags.get(i).is_some_and(|t| t.name == raw_query));
+            if let (Some(idx), None) = (exact_case.next(), exact_case.next()) {
+                return Some(idx);
+            }
+            let mut exact_lower = indices
                 .iter()
                 .copied()
                 .filter(|&i| tags.get(i).is_some_and(|t| t.name_lower == query_lower));
-            match (exact.next(), exact.next()) {
+            match (exact_lower.next(), exact_lower.next()) {
                 (Some(idx), None) => Some(idx),
                 _ => None,
             }
@@ -8906,6 +9165,7 @@ fn resolve_push_tag_enter_selection(
 mod tests {
     use super::{
         PushTagEntry, editor_content, filter_push_tag_indices, is_push_tag_index_visible,
+        next_active_terminal_after_close, resolve_initial_push_tag_selection,
         resolve_push_tag_enter_selection, resolve_restart_terminal_cwd,
     };
 
@@ -8962,7 +9222,7 @@ mod tests {
         ));
         // Multiple matches ("v2") do not auto-select anything on Enter.
         assert_eq!(
-            resolve_push_tag_enter_selection(&tags, Some(&v2_filtered), "v2"),
+            resolve_push_tag_enter_selection(&tags, Some(&v2_filtered), "v2", "v2"),
             None
         );
 
@@ -8970,7 +9230,7 @@ mod tests {
         let exact_filtered = filter_push_tag_indices(&tags, "v2.0.0").unwrap();
         assert_eq!(&*exact_filtered, &[1, 2]);
         assert_eq!(
-            resolve_push_tag_enter_selection(&tags, Some(&exact_filtered), "v2.0.0"),
+            resolve_push_tag_enter_selection(&tags, Some(&exact_filtered), "v2.0.0", "v2.0.0"),
             Some(1)
         );
 
@@ -8978,7 +9238,7 @@ mod tests {
         let unique_filtered = filter_push_tag_indices(&tags, "rc.1").unwrap();
         assert_eq!(&*unique_filtered, &[2]);
         assert_eq!(
-            resolve_push_tag_enter_selection(&tags, Some(&unique_filtered), "rc.1"),
+            resolve_push_tag_enter_selection(&tags, Some(&unique_filtered), "rc.1", "rc.1"),
             Some(2)
         );
         assert!(is_push_tag_index_visible(
@@ -8987,6 +9247,49 @@ mod tests {
             Some(2),
             "refs/tags/v2.0.0-rc.1"
         ));
+
+        // Overlapping tag names (`refs/tags/refs/tags/v1` before `refs/tags/v1`) and cased tags (`v1` vs `V1`).
+        let tricky = vec![
+            PushTagEntry::new(
+                "refs/tags/refs/tags/v1".into(),
+                "refs/tags/v1".into(),
+                "11111111".into(),
+            ),
+            PushTagEntry::new("refs/tags/v1".into(), "v1".into(), "22222222".into()),
+            PushTagEntry::new("refs/tags/V1".into(), "V1".into(), "33333333".into()),
+        ];
+        assert_eq!(
+            resolve_initial_push_tag_selection(&tricky, Some("refs/tags/v1")),
+            Some(1),
+            "exact full_ref match must never be hijacked by a tag whose short name is `refs/tags/v1`"
+        );
+        assert_eq!(
+            resolve_initial_push_tag_selection(&tricky, Some("refs/tags/refs/tags/v1")),
+            Some(0)
+        );
+        let f_v1 = filter_push_tag_indices(&tricky, "v1").unwrap();
+        assert_eq!(
+            resolve_push_tag_enter_selection(&tricky, Some(&f_v1), "V1", "v1"),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_push_tag_enter_selection(&tricky, Some(&f_v1), "v1", "v1"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn closing_earlier_terminal_tab_preserves_active_terminal() {
+        // Tabs [T0, T1, T2]: active=T2 (idx 2), close T0 (idx 0) -> remaining=2, active becomes 1 (still T2!).
+        assert_eq!(next_active_terminal_after_close(2, 0, 2), 1);
+        // Active=T1 (idx 1), close T0 (idx 0) -> remaining=2, active becomes 0 (still T1!).
+        assert_eq!(next_active_terminal_after_close(1, 0, 2), 0);
+        // Active=T1 (idx 1), close T2 (idx 2) -> remaining=2, active stays 1 (still T1!).
+        assert_eq!(next_active_terminal_after_close(1, 2, 2), 1);
+        // Active=T2 (idx 2), close T2 (idx 2) -> remaining=2, clamps to 1.
+        assert_eq!(next_active_terminal_after_close(2, 2, 2), 1);
+        // Closing last tab -> 0.
+        assert_eq!(next_active_terminal_after_close(0, 0, 0), 0);
     }
 
     #[test]

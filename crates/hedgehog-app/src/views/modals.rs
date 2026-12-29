@@ -792,7 +792,57 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
             app.language.t("Pick Folder & Create", "폴더 선택 후 생성"),
             app,
             cx,
-            |this, branch, _, cx| this.add_worktree(&branch, cx),
+            |this, branch, window, cx| this.add_worktree(&branch, window, cx),
+        )
+        .into_any_element(),
+        ModalKind::AddWorktreePath { origin_root, branch } => render_simple_input_modal(
+            app.language
+                .t("Enter Worktree Parent Folder", "작업 트리 상위 폴더 경로 입력"),
+            app.language.t(
+                "Destination parent directory path",
+                "작업 트리를 만들 상위 폴더 경로",
+            ),
+            app.language.t("Create Worktree", "작업 트리 생성"),
+            app,
+            cx,
+            move |this, folder, _, cx| {
+                this.create_worktree_from_input(origin_root.clone(), branch.clone(), &folder, cx)
+            },
+        )
+        .into_any_element(),
+        ModalKind::OpenRepoPath => render_simple_input_modal(
+            app.language.t("Open Repository by Path", "경로로 저장소 열기"),
+            app.language.t("Repository folder path", "저장소 폴더 경로"),
+            app.language.t("Open Repository", "저장소 열기"),
+            app,
+            cx,
+            |this, path, window, cx| this.open_repo_from_input(&path, window, cx),
+        )
+        .into_any_element(),
+        ModalKind::InitRepoPath => render_simple_input_modal(
+            app.language
+                .t("Initialize Repository by Path", "경로로 새 저장소 초기화"),
+            app.language
+                .t("Folder path to initialize", "Git 저장소로 초기화할 폴더 경로"),
+            app.language.t("Initialize", "초기화"),
+            app,
+            cx,
+            |this, path, window, cx| this.init_repo_from_input(&path, window, cx),
+        )
+        .into_any_element(),
+        ModalKind::CloneDestinationPath { url } => render_simple_input_modal(
+            app.language
+                .t("Choose Clone Parent Folder", "클론할 상위 폴더 경로 입력"),
+            app.language.t(
+                "Parent folder where the repository will be cloned",
+                "저장소를 클론할 상위 폴더 경로",
+            ),
+            app.language.t("Clone Here", "여기에 클론"),
+            app,
+            cx,
+            move |this, folder, window, cx| {
+                this.clone_repository_from_input(url.clone(), &folder, window, cx)
+            },
         )
         .into_any_element(),
         ModalKind::CreateCloudPatch => render_two_input_modal(
