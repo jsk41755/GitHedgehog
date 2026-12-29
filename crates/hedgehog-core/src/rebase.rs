@@ -196,30 +196,28 @@ pub fn execute_interactive_rebase_for_head(
     let mut reword_count: usize = 0;
     let mut protected_messages: Vec<String> = Vec::new();
 
-    // Fetch all commit bodies & full messages in ONE single `git log` invocation instead of
-    // spawning `git show` N times (cuts 100-commit Squash prep from ~7.5s to <0.05s) and covers
-    // Reword, Squash, Pick, and Edit so `#`-prefixed subjects are never stripped on conflict continue.
+    // Fetch all commit bodies & full messages in ONE single `git log -z` invocation using NUL
+    // delimiters (`%x00`), which Git forbids in commit objects, so bodies containing `\x1e`,
+    // `\x1f`, `\r`, `#`, or arbitrary punctuation are never truncated or mis-split.
     let mut commit_msgs: std::collections::HashMap<String, (String, String)> =
         std::collections::HashMap::new();
     {
         let range = format!("{onto}..HEAD");
         let raw = engine.run_git(&[
             "log",
+            "-z",
             "--no-show-signature",
             "--no-notes",
-            "--format=%H%x1f%b%x1f%B%x1e",
+            "--format=%H%x00%b%x00%B",
             "--end-of-options",
             &range,
             "--",
         ])?;
-        for record in raw.split('\x1e') {
-            let trimmed = record.trim_start_matches(['\n', '\r']);
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut parts = trimmed.splitn(3, '\x1f');
-            if let (Some(oid), Some(body), Some(full)) = (parts.next(), parts.next(), parts.next()) {
-                commit_msgs.insert(oid.trim().to_string(), (body.to_string(), full.to_string()));
+        let mut fields = raw.split('\0');
+        while let (Some(oid), Some(body), Some(full)) = (fields.next(), fields.next(), fields.next()) {
+            let oid = oid.trim();
+            if !oid.is_empty() {
+                commit_msgs.insert(oid.to_string(), (body.to_string(), full.to_string()));
             }
         }
     }
@@ -280,16 +278,20 @@ pub fn execute_interactive_rebase_for_head(
 }
 
 fn pick_safe_comment_char(messages: &[String]) -> char {
-    [
-        '#', ';', '@', '!', '$', '%', '^', '&', '|', ':', '~', '+', '=', '?', '*', '`', ',', '.',
-    ]
-    .into_iter()
-    .find(|&candidate| {
+    let preferred = [
+        '#', ';', '@', '!', '$', '%', '^', '&', '|', ':', '~', '+', '=', '?', '*', '`', ',', '.', '(', ')',
+        '[', ']', '{', '}', '<', '>', '/', '\\', '\'', '"', '_', '-',
+    ];
+    let is_unused = |candidate: char| {
         !messages
             .iter()
             .any(|msg| msg.lines().any(|line| line.starts_with(candidate)))
-    })
-    .unwrap_or('#')
+    };
+    preferred
+        .into_iter()
+        .find(|&c| is_unused(c))
+        .or_else(|| (0x21u8..=0x7Eu8).map(char::from).find(|&c| is_unused(c)))
+        .unwrap_or('#')
 }
 
 fn saved_comment_char(engine: &GitEngine) -> Option<char> {
@@ -604,5 +606,39 @@ mod tests {
             "USER_DATA\n"
         );
         std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
+
+    #[test]
+    fn reword_preserves_bodies_with_control_delimiters_and_many_punctuation_prefixes() {
+        let engine = repo();
+        std::fs::write(engine.repo_path.join("special.txt"), "special\n").unwrap();
+        engine.stage_all().unwrap();
+        let body = concat!(
+            "line with \x1e record-sep and \x1f unit-sep\n",
+            "# hash\n; semi\n@ at\n! bang\n$ dollar\n% pct\n^ caret\n& amp\n",
+            "| pipe\n: colon\n~ tilde\n+ plus\n= eq\n? q\n* star\n` tick\n, comma\n. dot\n",
+        );
+        engine
+            .commit(&format!("original subject\n\n{body}"), false, false)
+            .unwrap();
+
+        let mut items = plan_interactive_rebase(&engine, "HEAD~1").unwrap();
+        items[0].action = RebaseAction::Reword;
+        items[0].new_message = Some("reworded subject".into());
+        execute_interactive_rebase(&engine, "HEAD~1", &items).unwrap();
+
+        let full = engine.run_git(&["log", "-1", "--format=%B", "HEAD"]).unwrap();
+        assert!(full.starts_with("reworded subject\n\n"), "got: {full:?}");
+        assert!(
+            full.contains("line with \x1e record-sep and \x1f unit-sep"),
+            "control chars lost from reworded body: {full:?}"
+        );
+        for expected in ["# hash", "; semi", ". dot", "` tick"] {
+            assert!(
+                full.contains(expected),
+                "punctuation-prefixed line '{expected}' stripped during reword: {full:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(engine.repo_path);
     }
 }

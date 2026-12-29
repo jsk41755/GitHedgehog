@@ -254,6 +254,60 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
     }
 }
 
+/// Fast 64-bit hash for commit OIDs (works for both SHA hex strings and short test OIDs).
+#[inline]
+fn fast_oid_hash(oid: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in oid.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    // SplitMix64 finalizer so 4 independent 13-bit Bloom indices are uniformly distributed.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Immutable per-page OID index pairing a 1 KiB (8,192-bit, 4-hash) Bloom filter (~0.22% FP rate
+/// at 500 commits/page) with an exact `HashMap<String, usize>`.
+/// Shared via `Arc` so cloning 200k-commit history stays O(num_pages) (~0.005ms) while
+/// `contains_oid` / `append_page` skip >99.7% of pages in ~1ns per page.
+#[derive(Debug)]
+struct PageOidIndex {
+    bloom: [u64; 128],
+    map: HashMap<String, usize>,
+}
+
+impl PageOidIndex {
+    fn from_map(map: HashMap<String, usize>) -> Self {
+        let mut bloom = [0u64; 128];
+        for oid in map.keys() {
+            let h = fast_oid_hash(oid);
+            for shift in [0u32, 13, 26, 39] {
+                let bit = ((h >> shift) & 8191) as usize;
+                bloom[bit >> 6] |= 1u64 << (bit & 63);
+            }
+        }
+        Self { bloom, map }
+    }
+
+    #[inline]
+    fn might_contain(&self, hash: u64) -> bool {
+        let b0 = (hash & 8191) as usize;
+        let b1 = ((hash >> 13) & 8191) as usize;
+        let b2 = ((hash >> 26) & 8191) as usize;
+        let b3 = ((hash >> 39) & 8191) as usize;
+        ((self.bloom[b0 >> 6] >> (b0 & 63))
+            & (self.bloom[b1 >> 6] >> (b1 & 63))
+            & (self.bloom[b2 >> 6] >> (b2 & 63))
+            & (self.bloom[b3 >> 6] >> (b3 & 63))
+            & 1)
+            != 0
+    }
+}
+
 /// Page-oriented, `Arc`-shared commit history with incremental checkpointed graph layout.
 /// - Cloning the handle on the UI thread copies only O(num_pages) `Arc` pointers (~100 pointers
 ///   at 50,000 commits, ~400 at 200,000 commits) with ZERO per-commit `String`/`HashMap` cloning.
@@ -262,8 +316,8 @@ pub fn compute_commit_graph_layout(commits: &mut [CommitNode]) {
 #[derive(Debug, Clone, Default)]
 pub struct PagedCommitHistory {
     pages: Vec<Arc<[Arc<CommitNode>]>>,
-    /// Per-page `Arc`-shared OID -> local index maps (O(num_pages) clone, O(num_pages) hash lookup).
-    oid_pages: Vec<Arc<HashMap<String, usize>>>,
+    /// Per-page `Arc`-shared Bloom + exact OID -> local index maps.
+    oid_pages: Vec<Arc<PageOidIndex>>,
     layout_pages: Vec<Arc<[CommitGraphRow]>>,
     page_max_lanes: Vec<usize>,
     page_offsets: Vec<usize>,
@@ -299,7 +353,11 @@ impl PagedCommitHistory {
     }
 
     pub fn contains_oid(&self, oid: &str) -> bool {
-        self.oid_pages.iter().rev().any(|map| map.contains_key(oid))
+        let h = fast_oid_hash(oid);
+        self.oid_pages
+            .iter()
+            .rev()
+            .any(|idx| idx.might_contain(h) && idx.map.contains_key(oid))
     }
 
     pub fn get(&self, idx: usize) -> Option<(&Arc<CommitNode>, &CommitGraphRow)> {
@@ -326,8 +384,11 @@ impl PagedCommitHistory {
     }
 
     pub fn position_by_oid(&self, oid: &str) -> Option<usize> {
-        for (page_idx, map) in self.oid_pages.iter().enumerate() {
-            if let Some(&local) = map.get(oid) {
+        let h = fast_oid_hash(oid);
+        for (page_idx, idx) in self.oid_pages.iter().enumerate() {
+            if idx.might_contain(h)
+                && let Some(&local) = idx.map.get(oid)
+            {
                 return Some(self.page_offsets[page_idx] + local);
             }
         }
@@ -364,11 +425,11 @@ impl PagedCommitHistory {
         self.page_offsets.push(base_offset);
         self.total_len += page_len;
         self.pages.push(new_commits.into());
-        self.oid_pages.push(Arc::new(new_oids));
+        self.oid_pages.push(Arc::new(PageOidIndex::from_map(new_oids)));
 
         let mut dirty_page = new_page_idx;
         if let Some(last_oids) = self.oid_pages.last() {
-            for oid in last_oids.keys() {
+            for oid in last_oids.map.keys() {
                 if let Some(earliest) = self.unresolved_parents.remove(oid.as_str()) {
                     dirty_page = dirty_page.min(earliest);
                 }
@@ -387,7 +448,7 @@ impl PagedCommitHistory {
 
         let mut visible: HashSet<&str> = self.oid_pages[start_page..]
             .iter()
-            .flat_map(|map| map.keys().map(String::as_str))
+            .flat_map(|idx| idx.map.keys().map(String::as_str))
             .collect();
 
         for page_idx in start_page..self.pages.len() {

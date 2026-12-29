@@ -1869,4 +1869,114 @@ mod integration_tests {
         let _ = std::fs::remove_dir_all(&origin_dir);
         let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
+
+    #[test]
+    fn dir_rename_merge_cherry_pick_atomic_editor_save_and_remote_rollback_pull_rebase() {
+        // 1. Directory rename (`old_dir/` -> `new_dir/`) on HEAD while incoming branch/commit
+        //    adds `old_dir/secret.env`: BOTH merge and cherry-pick must protect ignored `new_dir/secret.env`.
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("old_dir")).unwrap();
+        std::fs::write(engine.repo_path.join("old_dir/a.txt"), "a\n").unwrap();
+        std::fs::write(engine.repo_path.join("old_dir/b.txt"), "b\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base old_dir", false, false).unwrap();
+
+        engine.create_branch("feat-old-dir", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("old_dir/secret.env"), "FROM_FEAT\n").unwrap();
+        engine.run_git(&["add", "-f", "old_dir/secret.env"]).unwrap();
+        engine.commit("add secret in old_dir", false, false).unwrap();
+        let feat_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        engine.checkout("main").unwrap();
+        engine.run_git(&["mv", "old_dir", "new_dir"]).unwrap();
+        engine.commit("move old_dir to new_dir", false, false).unwrap();
+        std::fs::write(engine.repo_path.join("new_dir/secret.env"), "LOCAL_KEEP\n").unwrap();
+
+        let m_err = engine
+            .merge("feat-old-dir", false)
+            .expect_err("merge with directory rename must protect ignored new_dir/secret.env");
+        assert!(m_err.to_string().contains("new_dir/secret.env"), "got: {m_err}");
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("new_dir/secret.env")).unwrap(),
+            "LOCAL_KEEP\n"
+        );
+
+        let cp_err = engine
+            .cherry_pick(&feat_oid)
+            .expect_err("cherry-pick with directory rename must protect ignored new_dir/secret.env");
+        assert!(cp_err.to_string().contains("new_dir/secret.env"), "got: {cp_err}");
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("new_dir/secret.env")).unwrap(),
+            "LOCAL_KEEP\n"
+        );
+        std::fs::remove_file(engine.repo_path.join("new_dir/secret.env")).unwrap();
+
+        // 2. Atomic check-and-write (`save_working_file_if_unchanged`) never clobbers external edits.
+        let target = "new_dir/a.txt";
+        let orig = engine.read_working_file(target).unwrap();
+        assert_eq!(orig, "a\n");
+        std::fs::write(engine.repo_path.join(target), "external-edit\n").unwrap();
+        let wrote = engine
+            .save_working_file_if_unchanged(target, &orig, "editor-edit\n")
+            .unwrap();
+        assert!(!wrote, "must refuse overwrite when disk changed externally");
+        assert_eq!(engine.read_working_file(target).unwrap(), "external-edit\n");
+        assert!(
+            engine
+                .save_working_file_if_unchanged(target, "external-edit\n", "merged-edit\n")
+                .unwrap()
+        );
+        assert_eq!(engine.read_working_file(target).unwrap(), "merged-edit\n");
+        engine.run_git(&["checkout", "--", target]).unwrap();
+
+        // 3. Remote branch rolled back directly to an earlier ancestor `A` (no replacement commit):
+        //    PullMode::Rebase must drop retracted `B` rather than falsely saying "Already up to date."
+        let origin_dir =
+            std::env::temp_dir().join(format!("hedgehog_rollback_origin_{}", uuid::Uuid::new_v4()));
+        engine
+            .run_git(&["init", "--bare", "-b", "main", origin_dir.to_str().unwrap()])
+            .unwrap();
+        engine.add_remote("origin", origin_dir.to_str().unwrap()).unwrap();
+        engine.push_branch("origin", "main", "main", true).unwrap();
+        let a_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let peer_dir = std::env::temp_dir().join(format!("hedgehog_rollback_peer_{}", uuid::Uuid::new_v4()));
+        GitEngine::clone_repo(origin_dir.to_str().unwrap(), &peer_dir).unwrap();
+        let peer = GitEngine::open(&peer_dir).unwrap();
+        for (k, v) in [
+            ("user.name", "Peer"),
+            ("user.email", "peer@example.com"),
+            ("commit.gpgSign", "false"),
+        ] {
+            peer.run_git(&["config", k, v]).unwrap();
+        }
+
+        // Peer pushes commit B, engine pulls B and adds local commit L.
+        std::fs::write(peer_dir.join("retracted_b.txt"), "bad B\n").unwrap();
+        peer.stage_all().unwrap();
+        peer.commit("commit B retracted", false, false).unwrap();
+        peer.push_branch("origin", "main", "main", false).unwrap();
+
+        engine.pull(PullMode::FastForwardOnly).unwrap();
+        assert!(engine.repo_path.join("retracted_b.txt").exists());
+        std::fs::write(engine.repo_path.join("local_only.txt"), "keep L\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("local L", false, false).unwrap();
+
+        // Peer rolls remote `main` strictly back to `A` (an ancestor of engine's HEAD!).
+        peer.reset(&a_oid, ResetMode::Hard).unwrap();
+        peer.run_git(&["push", "--force", "origin", "main:main"]).unwrap();
+
+        engine.pull(PullMode::Rebase).unwrap();
+        assert!(engine.repo_path.join("local_only.txt").exists());
+        assert!(
+            !engine.repo_path.join("retracted_b.txt").exists(),
+            "PullMode::Rebase must drop retracted commit B when remote rolled back to ancestor A"
+        );
+
+        let _ = std::fs::remove_dir_all(&peer_dir);
+        let _ = std::fs::remove_dir_all(&origin_dir);
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
 }

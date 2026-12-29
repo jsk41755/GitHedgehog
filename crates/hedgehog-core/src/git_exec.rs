@@ -7,7 +7,7 @@ use crate::models::{
     WorkingTreeStatus, WorktreeInfo,
 };
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -1112,14 +1112,8 @@ impl GitEngine {
     }
 
     /// Returns the original path if `path` is currently the destination of a staged rename
-    /// (`R`) in the index relative to `HEAD`, using an index-only diff (never stats worktree).
+    /// (`R`) in the index relative to `HEAD`, using a single index-only diff (never stats worktree).
     fn staged_rename_source(&self, path: &str) -> Option<String> {
-        if self
-            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
-            .is_err()
-        {
-            return None;
-        }
         let raw = self
             .file_command(&[
                 "-c",
@@ -1367,6 +1361,20 @@ impl GitEngine {
 
     /// Returns the diff of a single working tree file (staged or unstaged).
     pub fn file_diff(&self, path: &str, staged: bool, is_untracked: bool) -> Result<FileDiff> {
+        self.file_diff_with_old_path(path, None, staged, is_untracked)
+    }
+
+    /// Loads the unified diff for a working-tree or staged file.
+    /// Passing `old_path` from `WorkingTreeStatus` avoids extra rename-detection Git processes
+    /// on staged renames; when `old_path` is omitted, normal modified/deleted staged files still
+    /// run only a single `git diff --cached` subprocess (querying renames only for newly added paths).
+    pub fn file_diff_with_old_path(
+        &self,
+        path: &str,
+        old_path: Option<&str>,
+        staged: bool,
+        is_untracked: bool,
+    ) -> Result<FileDiff> {
         if is_untracked {
             let bytes = read_preview(std::fs::File::open(self.working_file_path(path)?)?)?;
             let content = std::str::from_utf8(&bytes).ok().filter(|s| !s.contains('\0'));
@@ -1415,70 +1423,84 @@ impl GitEngine {
             });
         }
 
-        let rename_source = if staged {
-            self.staged_rename_source(path)
-        } else {
-            None
-        };
-        let mut args = vec![
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "-U3",
-        ];
-        if staged {
-            args.push("--cached");
-            if rename_source.is_some() {
-                args.push("-M");
+        let run_diff = |rename_src: Option<&str>| -> Result<FileDiff> {
+            let mut args = vec![
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "-U3",
+            ];
+            if staged {
+                args.push("--cached");
+                if rename_src.is_some() {
+                    args.push("-M");
+                }
             }
-        }
-        args.push("--");
-        if let Some(ref src) = rename_source {
-            args.push(src.as_str());
-        }
-        args.push(path);
-        let bytes = self.preview_command(&args)?;
-        // A lossy conversion could stage replacement characters into an
-        // otherwise valid patch. Treat non-UTF-8 as binary instead.
-        let raw = std::str::from_utf8(&bytes).ok().filter(|s| !s.contains('\0'));
-        let mut parsed = raw.map(parse_unified_diff).unwrap_or_default();
-        let mut diff = if let Some(ref src) = rename_source {
-            parsed
-                .into_iter()
-                .find(|d| d.path == path && d.old_path.as_deref() == Some(src.as_str()))
-                .unwrap_or(FileDiff {
-                    path: path.to_owned(),
-                    old_path: Some(src.clone()),
+            args.push("--");
+            if let Some(src) = rename_src {
+                args.push(src);
+            }
+            args.push(path);
+            let bytes = self.preview_command(&args)?;
+            // A lossy conversion could stage replacement characters into an
+            // otherwise valid patch. Treat non-UTF-8 as binary instead.
+            let raw = std::str::from_utf8(&bytes).ok().filter(|s| !s.contains('\0'));
+            let mut parsed = raw.map(parse_unified_diff).unwrap_or_default();
+            let mut diff = if let Some(src) = rename_src {
+                parsed
+                    .into_iter()
+                    .find(|d| d.path == path && d.old_path.as_deref() == Some(src))
+                    .unwrap_or(FileDiff {
+                        path: path.to_owned(),
+                        old_path: Some(src.to_owned()),
+                        header_lines: Vec::new(),
+                        is_binary: raw.is_none(),
+                        hunks: Vec::new(),
+                        additions: 0,
+                        deletions: 0,
+                    })
+            } else {
+                if parsed.len() > 1 {
+                    return Err(HedgehogError::InvalidOperation(format!(
+                        "Expected one file: {path}"
+                    )));
+                }
+                parsed.pop().unwrap_or(FileDiff {
+                    path: String::new(),
+                    old_path: None,
                     header_lines: Vec::new(),
                     is_binary: raw.is_none(),
                     hunks: Vec::new(),
                     additions: 0,
                     deletions: 0,
                 })
-        } else {
-            if parsed.len() > 1 {
-                return Err(HedgehogError::InvalidOperation(format!(
-                    "Expected one file: {path}"
-                )));
-            }
-            parsed.pop().unwrap_or(FileDiff {
-                path: String::new(),
-                old_path: None,
-                header_lines: Vec::new(),
-                is_binary: raw.is_none(),
-                hunks: Vec::new(),
-                additions: 0,
-                deletions: 0,
-            })
+            };
+            // The machine-readable status path is authoritative, even if Git
+            // quoted the patch header or appended a tab to a path with spaces.
+            diff.path = path.to_owned();
+            Ok(diff)
         };
-        // The machine-readable status path is authoritative, even if Git
-        // quoted the patch header or appended a tab to a path with spaces.
-        diff.path = path.to_owned();
+
+        if staged && let Some(src) = old_path {
+            return run_diff(Some(src));
+        }
+
+        let diff = run_diff(None)?;
+        if staged
+            && old_path.is_none()
+            && diff
+                .header_lines
+                .iter()
+                .any(|h| h == "--- /dev/null" || h.starts_with("new file mode "))
+            && let Some(src) = self.staged_rename_source(path)
+        {
+            return run_diff(Some(&src));
+        }
         Ok(diff)
     }
 
@@ -1979,6 +2001,7 @@ impl GitEngine {
             }
         };
         self.check_ignored_file_conflicts(&resolved)?;
+        self.check_merge_tree_ignored_file_conflicts(None, &resolved)?;
         // Pass `--ff` explicitly when `!no_ff` so global `merge.ff=only` never breaks Merge.
         let mut args = vec!["merge", "--no-edit", "--commit", "--no-squash"];
         if no_ff {
@@ -2002,6 +2025,15 @@ impl GitEngine {
     pub fn cherry_pick(&self, oid: &str) -> Result<String> {
         validate_non_flag(oid, "commit OID")?;
         self.check_commit_delta_ignored_file_conflicts(oid, false)?;
+        if let Ok(parent) = self.run_git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{oid}^1^{{commit}}"),
+        ]) {
+            self.check_merge_tree_ignored_file_conflicts(Some(parent.trim()), oid)?;
+        }
         self.run_git(&["cherry-pick", oid])
     }
 
@@ -2018,6 +2050,15 @@ impl GitEngine {
         validate_non_flag(oid, "commit OID")?;
         // Reverting a commit that deleted a file restores that path; guard deleted paths too.
         self.check_commit_delta_ignored_file_conflicts(oid, true)?;
+        if let Ok(parent) = self.run_git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{oid}^1^{{commit}}"),
+        ]) {
+            self.check_merge_tree_ignored_file_conflicts(Some(oid), parent.trim())?;
+        }
         self.run_git(&["revert", "--no-edit", oid])
     }
 
@@ -2117,6 +2158,7 @@ impl GitEngine {
             // `branch.<name>.mergeoptions` (`--squash` / `--no-commit`) never override Merge.
             PullMode::Merge => {
                 self.check_ignored_file_conflicts(&target_oid)?;
+                self.check_merge_tree_ignored_file_conflicts(None, &target_oid)?;
                 self.run_git(&[
                     "merge",
                     "--ff",
@@ -2138,16 +2180,9 @@ impl GitEngine {
                 ])
             }
             PullMode::Rebase => {
-                // If `target_oid` is already in HEAD's ancestry, local is purely ahead/synced.
-                if self
-                    .run_git(&["merge-base", "--is-ancestor", &target_oid, "HEAD"])
-                    .is_ok()
-                {
-                    return Ok("Already up to date.".into());
-                }
-
                 // Match `git pull --rebase` fork-point detection so commits retracted/rewritten
-                // on the remote are NOT resurrected when replaying local commits onto `target_oid`.
+                // on the remote (including force-pushing back to an earlier ancestor of HEAD)
+                // are dropped rather than treated as "Already up to date." or resurrected.
                 // Only use `--onto target_oid fork_oid` when:
                 //   1) `fork_oid` is NOT an ancestor of `target_oid` (remote actually rewrote/retracted it), AND
                 //   2) every `merge-base --all target_oid HEAD` is an ancestor of `fork_oid`
@@ -2198,6 +2233,14 @@ impl GitEngine {
                         &fork_oid,
                     ])
                 } else {
+                    // Only short-circuit as up-to-date when no retracted fork-point exists AND
+                    // `target_oid` is already an ancestor of `HEAD`.
+                    if self
+                        .run_git(&["merge-base", "--is-ancestor", &target_oid, "HEAD"])
+                        .is_ok()
+                    {
+                        return Ok("Already up to date.".into());
+                    }
                     self.check_rebase_onto_ignored_file_conflicts(&target_oid, None, true)?;
                     self.run_git(&["-c", "rebase.autoStash=false", "rebase", &target_oid])
                 }
@@ -2363,6 +2406,70 @@ impl GitEngine {
             filter,
             "-z",
             oid,
+            "--",
+        ])?;
+        self.check_untracked_conflicts_for_paths(raw.split('\0').filter(|p| !p.is_empty()))
+    }
+
+    /// Simulates a 3-way merge in memory via `git merge-tree --write-tree` (Git 2.38+) to catch
+    /// paths synthesized by Git's `ort` directory-rename detection (e.g., `old_dir/` moved to
+    /// `new_dir/` on `HEAD` while the incoming commit adds `old_dir/secret.env`, which `ort`
+    /// writes to `new_dir/secret.env`). Never touches the working tree or index.
+    fn check_merge_tree_ignored_file_conflicts(
+        &self,
+        merge_base: Option<&str>,
+        other_rev: &str,
+    ) -> Result<()> {
+        if self
+            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_err()
+        {
+            return Ok(());
+        }
+        let Ok(other_oid_raw) = self.run_git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{other_rev}^{{commit}}"),
+        ]) else {
+            return Ok(());
+        };
+        let other_oid = other_oid_raw.trim();
+        let mut cmd = base_command(self.git_binary());
+        cmd.current_dir(&self.repo_path)
+            .args(["merge-tree", "--write-tree", "--no-messages"]);
+        if let Some(base) = merge_base {
+            cmd.arg(format!("--merge-base={base}"));
+        }
+        cmd.args(["HEAD", other_oid]);
+        let Ok(output) = cmd.output() else {
+            return Ok(());
+        };
+        // `git merge-tree --write-tree` exits 0 on clean merge and 1 on conflict while STILL
+        // printing the merged tree OID on line 1. Exit codes > 1 indicate unsupported syntax
+        // (older Git < 2.38) or unrelated histories; leave those to direct checks & Git itself.
+        let code = output.status.code().unwrap_or(2);
+        if code > 1 {
+            return Ok(());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(tree_oid) = stdout.lines().next().map(str::trim) else {
+            return Ok(());
+        };
+        if !(tree_oid.len() == 40 || tree_oid.len() == 64) || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok(());
+        }
+        let raw = self.run_git(&[
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--name-only",
+            "--diff-filter=ACMRT",
+            "-z",
+            "HEAD",
+            tree_oid,
             "--",
         ])?;
         self.check_untracked_conflicts_for_paths(raw.split('\0').filter(|p| !p.is_empty()))
@@ -3235,46 +3342,116 @@ impl GitEngine {
         Ok(content)
     }
 
-    pub fn write_working_file(&self, rel_path: &str, content: &str) -> Result<()> {
+    /// Atomically verifies that `rel_path` on disk still exactly matches `expected_original`
+    /// and writes `content` while holding an exclusive handle/lock so concurrent external edits
+    /// can never be silently clobbered (eliminating the read -> sync -> rename TOCTOU race).
+    /// Returns `Ok(true)` if written, `Ok(false)` if the file changed, is binary/non-UTF-8,
+    /// or is exclusively locked by another process.
+    pub fn save_working_file_if_unchanged(
+        &self,
+        rel_path: &str,
+        expected_original: &str,
+        content: &str,
+    ) -> Result<bool> {
+        if content.contains('\0') {
+            return Err(HedgehogError::InvalidOperation("Binary content".into()));
+        }
         let target = self.working_file_path(rel_path)?;
-        let target_perms = target.metadata()?.permissions();
-        if target_perms.readonly() {
+        let initial_meta = std::fs::symlink_metadata(&target)?;
+        if initial_meta.file_type().is_symlink() || !initial_meta.is_file() {
+            return Err(HedgehogError::InvalidOperation(
+                "Only regular files can be edited".into(),
+            ));
+        }
+        if initial_meta.permissions().readonly() {
             return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
         }
-        // Validate existing target is readable UTF-8 and non-binary before atomic replacement.
-        let bytes = read_preview(std::fs::File::open(&target)?)?;
-        let existing = String::from_utf8(bytes)
-            .map_err(|_| HedgehogError::InvalidOperation("File is not UTF-8".into()))?;
-        if existing.contains('\0') {
-            return Err(HedgehogError::InvalidOperation("Binary file".into()));
-        }
-        let parent = target
-            .parent()
-            .ok_or_else(|| HedgehogError::InvalidOperation("Missing parent directory".into()))?;
-        let tmp = parent.join(format!(".githedgehog-tmp-{}", uuid::Uuid::new_v4()));
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut file = match std::fs::OpenOptions::new()
+                .read(true)
                 .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-            let _ = std::fs::set_permissions(&tmp, target_perms);
-            drop(file);
-            std::fs::rename(&tmp, &target)?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            #[cfg(target_os = "windows")]
-            #[allow(clippy::permissions_set_readonly_false)]
-            if let Ok(mut perms) = std::fs::metadata(&tmp).map(|m| m.permissions())
-                && perms.readonly()
+                .share_mode(0)
+                .open(&target)
             {
-                perms.set_readonly(false);
-                let _ = std::fs::set_permissions(&tmp, perms);
+                Ok(f) => f,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(32) | Some(33)) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if file.metadata()?.permissions().readonly() {
+                return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
             }
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
+            let bytes = match read_preview(&mut file) {
+                Ok(b) => b,
+                Err(_) => return Ok(false),
+            };
+            let Ok(existing) = String::from_utf8(bytes) else {
+                return Ok(false);
+            };
+            if existing.contains('\0') || existing != expected_original {
+                return Ok(false);
+            }
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(content.as_bytes())?;
+            file.set_len(content.len() as u64)?;
+            file.sync_all()?;
+            Ok(true)
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&target)?;
+            file.lock()?;
+            let fd_meta = file.metadata()?;
+            if fd_meta.permissions().readonly() {
+                return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
+            }
+            let path_meta = std::fs::symlink_metadata(&target)?;
+            if path_meta.file_type().is_symlink()
+                || path_meta.dev() != fd_meta.dev()
+                || path_meta.ino() != fd_meta.ino()
+            {
+                return Ok(false);
+            }
+            let bytes = match read_preview(&mut file) {
+                Ok(b) => b,
+                Err(_) => return Ok(false),
+            };
+            let Ok(existing) = String::from_utf8(bytes) else {
+                return Ok(false);
+            };
+            if existing.contains('\0') || existing != expected_original {
+                return Ok(false);
+            }
+            let path_meta2 = std::fs::symlink_metadata(&target)?;
+            if path_meta2.file_type().is_symlink()
+                || path_meta2.dev() != fd_meta.dev()
+                || path_meta2.ino() != fd_meta.ino()
+            {
+                return Ok(false);
+            }
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(content.as_bytes())?;
+            file.set_len(content.len() as u64)?;
+            file.sync_all()?;
+            Ok(true)
+        }
+    }
+
+    pub fn write_working_file(&self, rel_path: &str, content: &str) -> Result<()> {
+        let existing = self.read_working_file(rel_path)?;
+        if !self.save_working_file_if_unchanged(rel_path, &existing, content)? {
+            return Err(HedgehogError::InvalidOperation(
+                "File changed or locked by another program while writing".into(),
+            ));
         }
         Ok(())
     }
