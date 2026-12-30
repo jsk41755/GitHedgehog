@@ -2334,6 +2334,16 @@ impl GitEngine {
         upstream_base: Option<&str>,
         skip_if_ancestor: bool,
     ) -> Result<()> {
+        self.check_rebase_onto_ignored_file_conflicts_ex(onto_rev, upstream_base, skip_if_ancestor, false)
+    }
+
+    pub(crate) fn check_rebase_onto_ignored_file_conflicts_ex(
+        &self,
+        onto_rev: &str,
+        upstream_base: Option<&str>,
+        skip_if_ancestor: bool,
+        commits_reordered: bool,
+    ) -> Result<()> {
         let Ok(onto_oid_raw) = self.run_git(&[
             "rev-parse",
             "--verify",
@@ -2378,9 +2388,7 @@ impl GitEngine {
                 will_replay = true;
                 let range_base = upstream_base.unwrap_or(onto_oid);
                 let range = format!("{range_base}..HEAD");
-                let log_raw = self.run_git(&[
-                    "-c",
-                    "diff.renames=true",
+                let log_raw = self.run_git_with_full_renames(&[
                     "log",
                     "--no-show-signature",
                     "--format=",
@@ -2390,13 +2398,8 @@ impl GitEngine {
                     &range,
                     "--",
                 ])?;
-                let mut local_dir_renames = std::collections::HashSet::new();
-                let mut local_touched = std::collections::HashSet::new();
-                parse_name_status_z(&log_raw, &mut local_dir_renames, &mut local_touched);
-                candidates.extend(local_touched.iter().cloned());
-                // Also project replayed commits through each other's directory renames
-                // (guards interactive rebase commit reordering).
-                project_paths_through_dir_renames(&local_touched, &local_dir_renames, &mut candidates);
+                let local_ns = parse_name_status_z(&log_raw);
+                candidates.extend(local_ns.touched_paths.iter().cloned());
 
                 effective_base = if let Some(ub) = upstream_base {
                     self.run_git(&[
@@ -2416,10 +2419,25 @@ impl GitEngine {
                         .filter(|s| !s.is_empty())
                 };
 
-                if let Some(ref base_oid) = effective_base {
-                    let onto_ns = self.run_git(&[
-                        "-c",
-                        "diff.renames=true",
+                // Only project local commits through local directory renames when an interactive
+                // rebase actually reorders commits; non-reordering rebases replay in original order.
+                if commits_reordered && !local_ns.dir_move_counts.is_empty() {
+                    let local_dir_renames = self.resolve_dir_renames(
+                        &local_ns.dir_move_counts,
+                        &local_ns.added_paths,
+                        DestTreeSpec::Rev("HEAD"),
+                    )?;
+                    project_paths_through_dir_renames(
+                        &local_ns.added_paths,
+                        &local_dir_renames,
+                        &mut candidates,
+                    );
+                }
+
+                if let Some(ref base_oid) = effective_base
+                    && base_oid != onto_oid
+                {
+                    let onto_raw_ns = self.run_git_with_full_renames(&[
                         "diff",
                         "--name-status",
                         "-M",
@@ -2428,11 +2446,29 @@ impl GitEngine {
                         onto_oid,
                         "--",
                     ])?;
-                    let mut onto_dir_renames = std::collections::HashSet::new();
-                    let mut onto_touched = std::collections::HashSet::new();
-                    parse_name_status_z(&onto_ns, &mut onto_dir_renames, &mut onto_touched);
-                    project_paths_through_dir_renames(&local_touched, &onto_dir_renames, &mut candidates);
-                    project_paths_through_dir_renames(&onto_touched, &local_dir_renames, &mut candidates);
+                    let onto_parsed = parse_name_status_z(&onto_raw_ns);
+                    let onto_dir_renames = self.resolve_dir_renames(
+                        &onto_parsed.dir_move_counts,
+                        &onto_parsed.added_paths,
+                        DestTreeSpec::Rev(onto_oid),
+                    )?;
+                    project_paths_through_dir_renames(
+                        &local_ns.added_paths,
+                        &onto_dir_renames,
+                        &mut candidates,
+                    );
+                    if !local_ns.dir_move_counts.is_empty() {
+                        let local_dir_renames = self.resolve_dir_renames(
+                            &local_ns.dir_move_counts,
+                            &local_ns.added_paths,
+                            DestTreeSpec::Rev("HEAD"),
+                        )?;
+                        project_paths_through_dir_renames(
+                            &onto_parsed.added_paths,
+                            &local_dir_renames,
+                            &mut candidates,
+                        );
+                    }
                 }
             }
         }
@@ -2591,20 +2627,9 @@ impl GitEngine {
             }
         };
 
-        let head_ns = self.run_git(&[
-            "-c",
-            "diff.renames=true",
-            "diff",
-            "--name-status",
-            "-M",
-            "-z",
-            &base_oid,
-            "HEAD",
-            "--",
-        ])?;
-        let other_ns = self.run_git(&[
-            "-c",
-            "diff.renames=true",
+        let head_ns =
+            self.run_git_with_full_renames(&["diff", "--name-status", "-M", "-z", &base_oid, "HEAD", "--"])?;
+        let other_ns = self.run_git_with_full_renames(&[
             "diff",
             "--name-status",
             "-M",
@@ -2613,26 +2638,132 @@ impl GitEngine {
             other_oid,
             "--",
         ])?;
-        let mut head_dir_renames = std::collections::HashSet::new();
-        let mut head_touched = std::collections::HashSet::new();
-        parse_name_status_z(&head_ns, &mut head_dir_renames, &mut head_touched);
+        let head_parsed = parse_name_status_z(&head_ns);
+        let other_parsed = parse_name_status_z(&other_ns);
 
-        let mut other_dir_renames = std::collections::HashSet::new();
-        let mut other_touched = std::collections::HashSet::new();
-        parse_name_status_z(&other_ns, &mut other_dir_renames, &mut other_touched);
+        let head_dir_renames = self.resolve_dir_renames(
+            &head_parsed.dir_move_counts,
+            &head_parsed.added_paths,
+            DestTreeSpec::Rev("HEAD"),
+        )?;
+        let other_dir_renames = self.resolve_dir_renames(
+            &other_parsed.dir_move_counts,
+            &other_parsed.added_paths,
+            DestTreeSpec::Rev(other_oid),
+        )?;
 
         let mut projected = std::collections::HashSet::new();
-        project_paths_through_dir_renames(&other_touched, &head_dir_renames, &mut projected);
-        project_paths_through_dir_renames(&head_touched, &other_dir_renames, &mut projected);
+        project_paths_through_dir_renames(&other_parsed.added_paths, &head_dir_renames, &mut projected);
+        project_paths_through_dir_renames(&head_parsed.added_paths, &other_dir_renames, &mut projected);
         if projected.is_empty() {
             return Ok(());
         }
         self.check_untracked_conflicts_for_paths(projected.iter().map(String::as_str))
     }
 
+    /// Runs `git diff` / `git log` with rename detection forced ON and `diff.renameLimit=0`
+    /// (bypassing restrictive user `diff.renameLimit` configs and Git 2.34's low default of 400).
+    /// If Git still warns on stderr that rename detection was skipped (>32,767 files), retries
+    /// with a higher explicit limit so legacy-Git guards never silently miss directory renames.
+    fn run_git_with_full_renames(&self, args: &[&str]) -> Result<String> {
+        let mut cmd = base_command(self.git_binary());
+        cmd.current_dir(&self.repo_path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "diff.renames=true", "-c", "diff.renameLimit=0"])
+            .args(args);
+        let output = cmd.output()?;
+        if !output.status.success() {
+            return Err(HedgehogError::GitCommandFailed {
+                command: format!("git {}", args.join(" ")),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("rename detection was skipped") {
+            let mut retry = base_command(self.git_binary());
+            retry
+                .current_dir(&self.repo_path)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["-c", "diff.renames=true", "-c", "diff.renameLimit=1000000"])
+                .args(args);
+            return exec_checked(retry, &format!("git {}", args.join(" ")));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Validates raw directory move counts against Git's majority + surviving-file heuristic:
+    /// a directory `old_dir` is mapped to `best_new_dir` only when `best_new_dir` is the strict
+    /// majority target (`best_count * 2 > total_moved`) AND strictly exceeds the number of
+    /// non-newly-added tracked files still remaining in `old_dir` in `dest`.
+    fn resolve_dir_renames(
+        &self,
+        dir_move_counts: &HashMap<String, HashMap<String, usize>>,
+        added_paths: &std::collections::HashSet<String>,
+        dest: DestTreeSpec<'_>,
+    ) -> Result<HashMap<String, String>> {
+        let mut candidates: HashMap<&str, (&str, usize)> = HashMap::new();
+        for (old_dir, targets) in dir_move_counts {
+            let total_moved: usize = targets.values().sum();
+            if let Some((best_new, &best_count)) = targets.iter().max_by_key(|&(_, count)| *count)
+                && best_count.saturating_mul(2) > total_moved
+            {
+                candidates.insert(old_dir.as_str(), (best_new.as_str(), best_count));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let need_full_tree = candidates.contains_key("") || candidates.len() > 16;
+        let raw_tree = match dest {
+            DestTreeSpec::Rev(rev) => {
+                let mut args = vec!["ls-tree", "-r", "--name-only", "-z", rev, "--"];
+                if !need_full_tree {
+                    args.extend(candidates.keys().copied());
+                }
+                self.run_git(&args)?
+            }
+            DestTreeSpec::Index => {
+                let mut args = vec!["ls-files", "--cached", "-z", "--"];
+                if !need_full_tree {
+                    args.extend(candidates.keys().copied());
+                }
+                self.run_git(&args)?
+            }
+        };
+
+        let mut stayed: HashMap<&str, usize> = HashMap::new();
+        for file in raw_tree.split('\0').filter(|p| !p.is_empty()) {
+            if added_paths.contains(file) {
+                continue;
+            }
+            if candidates.contains_key("") {
+                *stayed.entry("").or_insert(0) += 1;
+            }
+            let mut split_pos = file.rfind('/');
+            while let Some(pos) = split_pos {
+                let dir = &file[..pos];
+                if let Some((&k, _)) = candidates.get_key_value(dir) {
+                    *stayed.entry(k).or_insert(0) += 1;
+                }
+                split_pos = dir.rfind('/');
+            }
+        }
+
+        let mut resolved = HashMap::with_capacity(candidates.len());
+        for (old_dir, (best_new, best_count)) in candidates {
+            let remaining = stayed.get(old_dir).copied().unwrap_or(0);
+            if best_count > remaining {
+                resolved.insert(old_dir.to_string(), best_new.to_string());
+            }
+        }
+        Ok(resolved)
+    }
+
     /// Guards `stash apply` and `stash pop` against silently overwriting ignored/untracked local
     /// files from the stashed tracked tree (`stash^1..stash`), stashed untracked tree (`stash^3`),
-    /// AND 3-way directory-rename projections (both committed in `HEAD` and staged in the index).
+    /// AND 3-way directory-rename projections against BOTH `HEAD` and the current index (handling
+    /// multi-step directory moves such as `dir_a -> dir_b` committed + `dir_b -> dir_c` staged).
     fn check_stash_ignored_file_conflicts(&self, stash_ref: &str) -> Result<()> {
         let Ok(stash_oid_raw) = self.run_git(&[
             "rev-parse",
@@ -2646,11 +2777,8 @@ impl GitEngine {
         let stash_oid = stash_oid_raw.trim();
         let base_ref = format!("{stash_oid}^1");
         let mut candidates = std::collections::HashSet::new();
-        let mut stash_dir_renames = std::collections::HashSet::new();
-        let mut stash_touched = std::collections::HashSet::new();
-        if let Ok(tracked) = self.run_git(&[
-            "-c",
-            "diff.renames=true",
+
+        let tracked = self.run_git_with_full_renames(&[
             "diff",
             "--name-status",
             "-M",
@@ -2658,10 +2786,10 @@ impl GitEngine {
             &base_ref,
             stash_oid,
             "--",
-        ]) {
-            parse_name_status_z(&tracked, &mut stash_dir_renames, &mut stash_touched);
-            candidates.extend(stash_touched.iter().cloned());
-        }
+        ])?;
+        let stash_parsed = parse_name_status_z(&tracked);
+        candidates.extend(stash_parsed.touched_paths.iter().cloned());
+
         let untracked_parent = format!("{stash_oid}^3");
         if self
             .run_git(&["rev-parse", "--verify", "--quiet", &untracked_parent])
@@ -2676,14 +2804,47 @@ impl GitEngine {
                     .map(str::to_string),
             );
         }
-        // Also guard against uncommitted staged directory renames (`git mv old_dir new_dir`)
-        // that `git merge-tree HEAD <stash>` would not see because they live only in the index.
+
+        // Compare `stash^1` directly against the CURRENT INDEX (`git diff --cached <stash^1>`)
+        // because `git stash apply` merges `stash^1 -> INDEX` with `stash^1 -> stash`. This catches
+        // single moves AND chained moves (`dir_a -> dir_b` committed + `dir_b -> dir_c` staged)
+        // in one shot, and we also compose `stash^1..HEAD` with `HEAD..INDEX` for double moves
+        // where intermediate edits reduced direct `stash^1..INDEX` similarity.
+        let stash_dir_renames = self.resolve_dir_renames(
+            &stash_parsed.dir_move_counts,
+            &stash_parsed.added_paths,
+            DestTreeSpec::Rev(stash_oid),
+        )?;
+        let index_vs_base_raw = self.run_git_with_full_renames(&[
+            "diff",
+            "--cached",
+            "--name-status",
+            "-M",
+            "-z",
+            &base_ref,
+            "--",
+        ])?;
+        let index_parsed = parse_name_status_z(&index_vs_base_raw);
+        let mut index_dir_renames = self.resolve_dir_renames(
+            &index_parsed.dir_move_counts,
+            &index_parsed.added_paths,
+            DestTreeSpec::Index,
+        )?;
+
         if self
             .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
             .is_ok()
-            && let Ok(staged_ns) = self.run_git(&[
-                "-c",
-                "diff.renames=true",
+        {
+            let head_vs_base_raw = self.run_git_with_full_renames(&[
+                "diff",
+                "--name-status",
+                "-M",
+                "-z",
+                &base_ref,
+                "HEAD",
+                "--",
+            ])?;
+            let staged_vs_head_raw = self.run_git_with_full_renames(&[
                 "diff",
                 "--cached",
                 "--name-status",
@@ -2691,14 +2852,29 @@ impl GitEngine {
                 "-z",
                 "HEAD",
                 "--",
-            ])
-        {
-            let mut staged_dir_renames = std::collections::HashSet::new();
-            let mut staged_touched = std::collections::HashSet::new();
-            parse_name_status_z(&staged_ns, &mut staged_dir_renames, &mut staged_touched);
-            project_paths_through_dir_renames(&stash_touched, &staged_dir_renames, &mut candidates);
-            project_paths_through_dir_renames(&staged_touched, &stash_dir_renames, &mut candidates);
+            ])?;
+            let head_parsed = parse_name_status_z(&head_vs_base_raw);
+            let staged_parsed = parse_name_status_z(&staged_vs_head_raw);
+            if !head_parsed.dir_move_counts.is_empty() && !staged_parsed.dir_move_counts.is_empty() {
+                let head_dir_renames = self.resolve_dir_renames(
+                    &head_parsed.dir_move_counts,
+                    &head_parsed.added_paths,
+                    DestTreeSpec::Rev("HEAD"),
+                )?;
+                let staged_dir_renames = self.resolve_dir_renames(
+                    &staged_parsed.dir_move_counts,
+                    &staged_parsed.added_paths,
+                    DestTreeSpec::Index,
+                )?;
+                for (old_dir, final_dir) in compose_dir_renames(&head_dir_renames, &staged_dir_renames) {
+                    index_dir_renames.entry(old_dir).or_insert(final_dir);
+                }
+            }
         }
+
+        project_paths_through_dir_renames(&stash_parsed.added_paths, &index_dir_renames, &mut candidates);
+        project_paths_through_dir_renames(&index_parsed.added_paths, &stash_dir_renames, &mut candidates);
+
         self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str))?;
         self.check_merge_tree_ignored_file_conflicts(Some(&base_ref), stash_oid)
     }
@@ -4136,29 +4312,53 @@ fn char_to_change_kind(c: char) -> FileChangeKind {
     }
 }
 
-/// Records directory rename pairs implied by moving `old_path` -> `new_path`, including
-/// peeling matching trailing directory components (e.g. `old_dir/sub/f` -> `new_dir/sub/f`
-/// records both `("old_dir/sub", "new_dir/sub")` and `("old_dir", "new_dir")`).
-fn record_dir_rename_pairs(
+#[derive(Clone, Copy)]
+enum DestTreeSpec<'a> {
+    Rev(&'a str),
+    Index,
+}
+
+#[derive(Default)]
+struct ParsedNameStatus {
+    dir_move_counts: HashMap<String, HashMap<String, usize>>,
+    touched_paths: std::collections::HashSet<String>,
+    /// Paths newly placed into their destination directory (`A`, `C` dest, `R` dest) — the only
+    /// paths Git's directory-rename detection ever relocates (never existing modified `M` files).
+    added_paths: std::collections::HashSet<String>,
+}
+
+/// Tallies directory rename votes implied by moving `old_path` -> `new_path`, peeling matching
+/// trailing directory components (e.g. `old_dir/sub/f` -> `new_dir/sub/f` votes for both
+/// `old_dir/sub -> new_dir/sub` and `old_dir -> new_dir`).
+fn record_dir_rename_counts(
     old_path: &str,
     new_path: &str,
-    out: &mut std::collections::HashSet<(String, String)>,
+    out: &mut HashMap<String, HashMap<String, usize>>,
 ) {
     let mut old_dir = old_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let mut new_dir = new_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     while old_dir != new_dir {
-        out.insert((old_dir.to_string(), new_dir.to_string()));
+        *out.entry(old_dir.to_string())
+            .or_default()
+            .entry(new_dir.to_string())
+            .or_insert(0) += 1;
         match (old_dir.rsplit_once('/'), new_dir.rsplit_once('/')) {
             (Some((old_parent, old_leaf)), Some((new_parent, new_leaf))) if old_leaf == new_leaf => {
                 old_dir = old_parent;
                 new_dir = new_parent;
             }
             (Some((old_parent, old_leaf)), None) if old_leaf == new_dir && !new_dir.is_empty() => {
-                out.insert((old_parent.to_string(), String::new()));
+                *out.entry(old_parent.to_string())
+                    .or_default()
+                    .entry(String::new())
+                    .or_insert(0) += 1;
                 break;
             }
             (None, Some((new_parent, new_leaf))) if new_leaf == old_dir && !old_dir.is_empty() => {
-                out.insert((String::new(), new_parent.to_string()));
+                *out.entry(String::new())
+                    .or_default()
+                    .entry(new_parent.to_string())
+                    .or_insert(0) += 1;
                 break;
             }
             _ => break,
@@ -4167,12 +4367,10 @@ fn record_dir_rename_pairs(
 }
 
 /// Parses NUL-delimited output of `git diff --name-status -M -z` or
-/// `git log --format= --name-status -M -z` into directory rename pairs and touched paths.
-fn parse_name_status_z(
-    raw: &str,
-    dir_renames: &mut std::collections::HashSet<(String, String)>,
-    touched_paths: &mut std::collections::HashSet<String>,
-) {
+/// `git log --format= --name-status -M -z` into directory move votes, all touched paths,
+/// and newly placed (`A`/`C`/`R` dest) paths.
+fn parse_name_status_z(raw: &str) -> ParsedNameStatus {
+    let mut parsed = ParsedNameStatus::default();
     let mut iter = raw.split('\0');
     while let Some(token) = iter.next() {
         let status = token.trim_start_matches(['\n', '\r']);
@@ -4188,48 +4386,110 @@ fn parse_name_status_z(
                 break;
             };
             if first == b'R' && !old_p.is_empty() && !new_p.is_empty() {
-                record_dir_rename_pairs(old_p, new_p, dir_renames);
+                record_dir_rename_counts(old_p, new_p, &mut parsed.dir_move_counts);
             }
             if !new_p.is_empty() {
-                touched_paths.insert(new_p.to_string());
+                let s = new_p.to_string();
+                parsed.added_paths.insert(s.clone());
+                parsed.touched_paths.insert(s);
             }
         } else {
             let Some(p) = iter.next() else {
                 break;
             };
-            if matches!(first, b'A' | b'M' | b'T') && !p.is_empty() {
-                touched_paths.insert(p.to_string());
+            if first == b'A' && !p.is_empty() {
+                let s = p.to_string();
+                parsed.added_paths.insert(s.clone());
+                parsed.touched_paths.insert(s);
+            } else if matches!(first, b'M' | b'T') && !p.is_empty() {
+                parsed.touched_paths.insert(p.to_string());
             }
         }
     }
+    parsed
 }
 
-/// Projects `paths` through every matching `(old_dir -> new_dir)` rename pair so
-/// ignored/untracked files at the destination of a directory rename are detected
-/// even on older Git versions (< 2.38) that do not support `git merge-tree --write-tree`.
+/// Composes two sequential directory rename maps (`a -> b` followed by `b -> c` or `b/sub -> ...`),
+/// capturing chained moves such as `dir_a -> dir_b` committed + `dir_b -> dir_c` staged.
+fn compose_dir_renames(
+    first: &HashMap<String, String>,
+    second: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut composed = HashMap::new();
+    for (old_dir, mid_dir) in first {
+        if let Some(final_dir) = second.get(mid_dir) {
+            if final_dir != old_dir {
+                composed.insert(old_dir.clone(), final_dir.clone());
+            }
+            continue;
+        }
+        // Also handle moving a parent of `mid_dir` in the second step (e.g. `a -> p/b`, then `p -> q`).
+        let mut split_pos = mid_dir.rfind('/');
+        while let Some(pos) = split_pos {
+            let parent = &mid_dir[..pos];
+            if let Some(mapped_parent) = second.get(parent) {
+                let tail = &mid_dir[pos + 1..];
+                let final_dir = if mapped_parent.is_empty() {
+                    tail.to_string()
+                } else {
+                    format!("{mapped_parent}/{tail}")
+                };
+                if &final_dir != old_dir {
+                    composed.insert(old_dir.clone(), final_dir);
+                }
+                break;
+            }
+            split_pos = parent.rfind('/');
+        }
+    }
+    composed
+}
+
+/// Projects `paths` through validated `old_dir -> new_dir` directory renames in O(|paths| * depth)
+/// time (strictly linear in file count, never quadratic O(N^2)), following chained multi-step
+/// directory moves (`dir_a -> dir_b -> dir_c`) up to a bounded hop count.
 fn project_paths_through_dir_renames(
     paths: &std::collections::HashSet<String>,
-    dir_renames: &std::collections::HashSet<(String, String)>,
+    dir_renames: &HashMap<String, String>,
     out: &mut std::collections::HashSet<String>,
 ) {
+    if dir_renames.is_empty() {
+        return;
+    }
+    let project_once = |p: &str| -> Option<String> {
+        let mut split_pos = p.rfind('/');
+        while let Some(pos) = split_pos {
+            let dir = &p[..pos];
+            if let Some(new_dir) = dir_renames.get(dir) {
+                let suffix = &p[pos + 1..];
+                return Some(if new_dir.is_empty() {
+                    suffix.to_string()
+                } else {
+                    format!("{new_dir}/{suffix}")
+                });
+            }
+            split_pos = dir.rfind('/');
+        }
+        if let Some(new_dir) = dir_renames.get("")
+            && !new_dir.is_empty()
+            && p != new_dir
+            && !p.starts_with(&format!("{new_dir}/"))
+        {
+            return Some(format!("{new_dir}/{p}"));
+        }
+        None
+    };
+
     for p in paths {
-        for (old_dir, new_dir) in dir_renames {
-            let suffix = if old_dir.is_empty() {
-                if !new_dir.is_empty() && (p == new_dir || p.starts_with(&format!("{new_dir}/"))) {
-                    continue;
-                }
-                p.as_str()
-            } else if let Some(rest) = p.strip_prefix(old_dir.as_str()).and_then(|r| r.strip_prefix('/')) {
-                rest
-            } else {
-                continue;
+        let mut cur = p.as_str().to_string();
+        for _ in 0..8 {
+            let Some(next) = project_once(&cur) else {
+                break;
             };
-            let projected = if new_dir.is_empty() {
-                suffix.to_string()
-            } else {
-                format!("{new_dir}/{suffix}")
-            };
-            out.insert(projected);
+            if next == cur || !out.insert(next.clone()) {
+                break;
+            }
+            cur = next;
         }
     }
 }

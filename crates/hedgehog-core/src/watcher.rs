@@ -1,8 +1,9 @@
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -11,6 +12,113 @@ const MAX_LINUX_WATCHED_DIRS: usize = 4096;
 const MAX_PENDING_NEW_DIRS: usize = 256;
 
 const NOISY_WORKTREE_DIRS: &[&str] = &["target", "node_modules", "dist", ".next", ".venv", "__pycache__"];
+
+/// Git-tracked files and their ancestor directories that live under otherwise noisy
+/// directory names (e.g., a Git-tracked `dist/bundle.js` or `target/config.toml`).
+/// Paths present here bypass the build-artifact noise filter so edits auto-refresh immediately
+/// while untracked build output (`target/debug/...`, `node_modules/...`) stays filtered.
+#[derive(Debug, Default)]
+struct TrackedNoisyPaths {
+    files: HashSet<String>,
+    dirs: HashSet<String>,
+}
+
+impl TrackedNoisyPaths {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dirs.is_empty()
+    }
+
+    fn normalize_rel(rel: &Path) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(s) => {
+                    let text = s.to_string_lossy();
+                    if cfg!(target_os = "windows") {
+                        parts.push(text.to_ascii_lowercase());
+                    } else {
+                        parts.push(text.into_owned());
+                    }
+                }
+                Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("/"))
+        }
+    }
+
+    fn insert_git_path(&mut self, git_rel: &str) {
+        let trimmed = git_rel.trim_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        if !trimmed.split('/').any(is_noisy_worktree_dir) {
+            return;
+        }
+        let norm = if cfg!(target_os = "windows") {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        };
+        let mut split_pos = norm.rfind('/');
+        while let Some(pos) = split_pos {
+            let dir = &norm[..pos];
+            self.dirs.insert(dir.to_string());
+            split_pos = dir.rfind('/');
+        }
+        self.files.insert(norm);
+    }
+
+    fn contains_tracked_rel(&self, rel: &Path) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let Some(norm) = Self::normalize_rel(rel) else {
+            return false;
+        };
+        self.files.contains(&norm) || self.dirs.contains(&norm)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn contains_tracked_dir_rel(&self, rel: &Path) -> bool {
+        if self.dirs.is_empty() {
+            return false;
+        }
+        let Some(norm) = Self::normalize_rel(rel) else {
+            return false;
+        };
+        self.dirs.contains(&norm)
+    }
+}
+
+fn load_tracked_noisy_paths(repo_path: &Path) -> TrackedNoisyPaths {
+    let mut tracked = TrackedNoisyPaths::default();
+    if !repo_path.join(".git").exists() {
+        return tracked;
+    }
+    let Ok(git_bin) = crate::git_exec::detect_git_binary() else {
+        return tracked;
+    };
+    let mut cmd = crate::git_exec::base_command(&git_bin);
+    cmd.current_dir(repo_path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["ls-files", "--cached", "-z"]);
+    let Ok(output) = cmd.output() else {
+        return tracked;
+    };
+    if !output.status.success() {
+        return tracked;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for path in stdout.split('\0').filter(|p| !p.is_empty()) {
+        tracked.insert_git_path(path);
+    }
+    tracked
+}
 
 /// Low-overhead filesystem watcher for automatic repository status/graph refresh.
 /// - Uses a lock-free `AtomicBool` flag instead of an unbounded channel so large checkouts
@@ -32,6 +140,9 @@ pub struct RepoWatcher {
     watcher: Mutex<RecommendedWatcher>,
     #[cfg(not(target_os = "linux"))]
     _watcher: RecommendedWatcher,
+    repo_path: PathBuf,
+    tracked_noisy: Arc<RwLock<TrackedNoisyPaths>>,
+    index_dirty: Arc<AtomicBool>,
     change_seq: Arc<AtomicU64>,
     acked_seq: AtomicU64,
     meta_seq: Arc<AtomicU64>,
@@ -42,7 +153,7 @@ pub struct RepoWatcher {
     #[cfg(target_os = "linux")]
     pending_removed_dirs: Arc<Mutex<Vec<PathBuf>>>,
     #[cfg(target_os = "linux")]
-    watched_dirs: Mutex<std::collections::HashSet<PathBuf>>,
+    watched_dirs: Mutex<HashSet<PathBuf>>,
 }
 
 impl RepoWatcher {
@@ -59,6 +170,10 @@ impl RepoWatcher {
         let change_seq_cb = Arc::clone(&change_seq);
         let meta_seq = Arc::new(AtomicU64::new(0));
         let meta_seq_cb = Arc::clone(&meta_seq);
+        let tracked_noisy = Arc::new(RwLock::new(load_tracked_noisy_paths(repo_path)));
+        let tracked_cb = Arc::clone(&tracked_noisy);
+        let index_dirty = Arc::new(AtomicBool::new(false));
+        let index_dirty_cb = Arc::clone(&index_dirty);
 
         let root_owned = repo_path.to_path_buf();
         let git_dir_owned = git_dir.map(Path::to_path_buf);
@@ -80,6 +195,12 @@ impl RepoWatcher {
         let cb_removed = Arc::clone(&pending_removed_dirs);
 
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if is_git_index_event(&res, &cb_root, cb_git.as_deref(), cb_common.as_deref()) {
+                index_dirty_cb.store(true, Ordering::Release);
+            }
+            let tracked_guard = tracked_cb.read().ok();
+            let tracked_ref = tracked_guard.as_deref();
+
             #[cfg(target_os = "linux")]
             if let Ok(ref event) = res {
                 if matches!(event.kind, EventKind::Create(_))
@@ -89,8 +210,13 @@ impl RepoWatcher {
                         if pending.len() >= MAX_PENDING_NEW_DIRS {
                             break;
                         }
-                        if !is_noisy_path(p, &cb_root, cb_git.as_deref(), cb_common.as_deref())
-                            && p.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink())
+                        if !is_noisy_path_with_tracked(
+                            p,
+                            &cb_root,
+                            cb_git.as_deref(),
+                            cb_common.as_deref(),
+                            tracked_ref,
+                        ) && p.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink())
                         {
                             pending.push(p.clone());
                         }
@@ -107,7 +233,13 @@ impl RepoWatcher {
                 }
             }
 
-            if should_trigger_refresh(&res, &cb_root, cb_git.as_deref(), cb_common.as_deref()) {
+            if should_trigger_refresh_with_tracked(
+                &res,
+                &cb_root,
+                cb_git.as_deref(),
+                cb_common.as_deref(),
+                tracked_ref,
+            ) {
                 change_seq_cb.fetch_add(1, Ordering::Release);
                 if is_git_meta_event(&res, &cb_root, cb_git.as_deref(), cb_common.as_deref()) {
                     meta_seq_cb.fetch_add(1, Ordering::Release);
@@ -117,8 +249,9 @@ impl RepoWatcher {
 
         #[cfg(target_os = "linux")]
         let watched_dirs = {
-            let mut dirs = std::collections::HashSet::new();
-            watch_linux_filtered(&mut watcher, repo_path, &mut dirs)?;
+            let mut dirs = HashSet::new();
+            let tracked_guard = tracked_noisy.read().ok();
+            watch_linux_filtered(&mut watcher, repo_path, &mut dirs, tracked_guard.as_deref())?;
             if let Some(gd) = git_dir_owned.as_deref()
                 && gd.is_dir()
                 && !gd.starts_with(repo_path)
@@ -156,6 +289,9 @@ impl RepoWatcher {
             watcher: Mutex::new(watcher),
             #[cfg(not(target_os = "linux"))]
             _watcher: watcher,
+            repo_path: root_owned,
+            tracked_noisy,
+            index_dirty,
             change_seq,
             acked_seq: AtomicU64::new(0),
             meta_seq,
@@ -216,6 +352,31 @@ impl RepoWatcher {
     /// Returns `true` if at least one relevant FS mutation occurred after the last acknowledged
     /// sequence and the cooldown elapsed.
     pub fn poll_changed(&self) -> bool {
+        if self.index_dirty.swap(false, Ordering::AcqRel) {
+            let refreshed = load_tracked_noisy_paths(&self.repo_path);
+            #[cfg(target_os = "linux")]
+            let new_tracked_dirs: Vec<PathBuf> = refreshed
+                .dirs
+                .iter()
+                .map(|rel| self.repo_path.join(rel))
+                .filter(|p| p.is_dir())
+                .collect();
+            if let Ok(mut guard) = self.tracked_noisy.write() {
+                *guard = refreshed;
+            }
+            #[cfg(target_os = "linux")]
+            if !new_tracked_dirs.is_empty()
+                && let Ok(mut pending) = self.pending_new_dirs.lock()
+            {
+                for d in new_tracked_dirs {
+                    if pending.len() >= MAX_PENDING_NEW_DIRS {
+                        break;
+                    }
+                    pending.push(d);
+                }
+            }
+        }
+
         #[cfg(target_os = "linux")]
         self.register_pending_linux_dirs();
 
@@ -256,6 +417,7 @@ impl RepoWatcher {
         let Ok(mut watcher) = self.watcher.lock() else {
             return;
         };
+        let tracked_guard = self.tracked_noisy.read().ok();
         for rem in removed {
             watched.retain(|p| !p.starts_with(&rem));
         }
@@ -267,16 +429,33 @@ impl RepoWatcher {
             if watched.len() >= MAX_LINUX_WATCHED_DIRS {
                 break;
             }
-            watch_linux_subtree(&mut watcher, &dir, &mut watched);
+            watch_linux_subtree(
+                &mut watcher,
+                &dir,
+                &self.repo_path,
+                &mut watched,
+                tracked_guard.as_deref(),
+            );
         }
     }
 }
 
+#[cfg(test)]
 fn should_trigger_refresh(
     res: &notify::Result<Event>,
     repo_root: &Path,
     git_dir: Option<&Path>,
     git_common_dir: Option<&Path>,
+) -> bool {
+    should_trigger_refresh_with_tracked(res, repo_root, git_dir, git_common_dir, None)
+}
+
+fn should_trigger_refresh_with_tracked(
+    res: &notify::Result<Event>,
+    repo_root: &Path,
+    git_dir: Option<&Path>,
+    git_common_dir: Option<&Path>,
+    tracked_noisy: Option<&TrackedNoisyPaths>,
 ) -> bool {
     let Ok(event) = res else {
         // Watcher errors (such as kernel event queue overflows) must trigger a rescan.
@@ -302,7 +481,49 @@ fn should_trigger_refresh(
     !event
         .paths
         .iter()
-        .all(|p| is_noisy_path(p, repo_root, git_dir, git_common_dir))
+        .all(|p| is_noisy_path_with_tracked(p, repo_root, git_dir, git_common_dir, tracked_noisy))
+}
+
+fn is_git_index_rel(rel: &Path) -> bool {
+    let mut comps = rel.components().filter_map(|c| match c {
+        Component::Normal(s) => Some(s.to_string_lossy()),
+        _ => None,
+    });
+    matches!((comps.next(), comps.next()), (Some(first), None) if first.eq_ignore_ascii_case("index"))
+}
+
+fn is_git_index_event(
+    res: &notify::Result<Event>,
+    repo_root: &Path,
+    git_dir: Option<&Path>,
+    git_common_dir: Option<&Path>,
+) -> bool {
+    let Ok(event) = res else {
+        return true;
+    };
+    if event.need_rescan() {
+        return true;
+    }
+    event.paths.iter().any(|path| {
+        if let Some(gd) = git_dir
+            && let Some(rel) = strip_root_prefix(path, gd)
+        {
+            return is_git_index_rel(&rel);
+        }
+        if let Some(gc) = git_common_dir
+            && let Some(rel) = strip_root_prefix(path, gc)
+        {
+            return is_git_index_rel(&rel);
+        }
+        if let Some(rel) = strip_root_prefix(path, repo_root)
+            && let Some(Component::Normal(first)) = rel.components().next()
+            && first.to_string_lossy().eq_ignore_ascii_case(".git")
+        {
+            let after_git: PathBuf = rel.components().skip(1).collect();
+            return is_git_index_rel(&after_git);
+        }
+        false
+    })
 }
 
 fn is_git_meta_rel(rel: &Path) -> bool {
@@ -425,11 +646,22 @@ fn is_noisy_worktree_dir(name: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn is_noisy_path(
     path: &Path,
     repo_root: &Path,
     git_dir: Option<&Path>,
     git_common_dir: Option<&Path>,
+) -> bool {
+    is_noisy_path_with_tracked(path, repo_root, git_dir, git_common_dir, None)
+}
+
+fn is_noisy_path_with_tracked(
+    path: &Path,
+    repo_root: &Path,
+    git_dir: Option<&Path>,
+    git_common_dir: Option<&Path>,
+    tracked_noisy: Option<&TrackedNoisyPaths>,
 ) -> bool {
     if let Some(gd) = git_dir
         && let Some(rel) = strip_root_prefix(path, gd)
@@ -453,20 +685,20 @@ fn is_noisy_path(
             let after_git: PathBuf = rel.components().skip(1).collect();
             return is_noisy_git_rel(&after_git);
         }
-        if is_noisy_worktree_dir(first.as_ref()) {
+        if is_noisy_worktree_dir(first.as_ref()) || comps.any(|c| is_noisy_worktree_dir(c.as_ref())) {
+            // Never suppress auto-refresh for files/directories explicitly tracked in Git's index
+            // (such as committed `dist/bundle.js` or `src/target/mod.rs`).
+            if tracked_noisy.is_some_and(|t| t.contains_tracked_rel(&rel)) {
+                return false;
+            }
             return true;
         }
-        return comps.any(|c| is_noisy_worktree_dir(c.as_ref()));
     }
     false
 }
 
 #[cfg(target_os = "linux")]
-fn watch_linux_git_dir(
-    watcher: &mut RecommendedWatcher,
-    git_dir: &Path,
-    watched: &mut std::collections::HashSet<PathBuf>,
-) {
+fn watch_linux_git_dir(watcher: &mut RecommendedWatcher, git_dir: &Path, watched: &mut HashSet<PathBuf>) {
     if watched.len() >= MAX_LINUX_WATCHED_DIRS {
         return;
     }
@@ -475,7 +707,7 @@ fn watch_linux_git_dir(
     }
     let refs = git_dir.join("refs");
     if refs.is_dir() && watched.len() < MAX_LINUX_WATCHED_DIRS {
-        watch_linux_subtree(watcher, &refs, watched);
+        watch_linux_subtree(watcher, &refs, git_dir, watched, None);
     }
 }
 
@@ -483,7 +715,9 @@ fn watch_linux_git_dir(
 fn watch_linux_subtree(
     watcher: &mut RecommendedWatcher,
     root: &Path,
-    watched: &mut std::collections::HashSet<PathBuf>,
+    repo_root: &Path,
+    watched: &mut HashSet<PathBuf>,
+    tracked_noisy: Option<&TrackedNoisyPaths>,
 ) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -505,10 +739,18 @@ fn watch_linux_subtree(
             }
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
-            if NOISY_WORKTREE_DIRS.contains(&name_s.as_ref()) || name_s == ".git" {
+            if name_s == ".git" {
                 continue;
             }
-            stack.push(entry.path());
+            let child = entry.path();
+            if NOISY_WORKTREE_DIRS.contains(&name_s.as_ref()) {
+                let keep = strip_root_prefix(&child, repo_root)
+                    .is_some_and(|rel| tracked_noisy.is_some_and(|t| t.contains_tracked_dir_rel(&rel)));
+                if !keep {
+                    continue;
+                }
+            }
+            stack.push(child);
         }
     }
 }
@@ -517,7 +759,8 @@ fn watch_linux_subtree(
 fn watch_linux_filtered(
     watcher: &mut RecommendedWatcher,
     root: &Path,
-    watched: &mut std::collections::HashSet<PathBuf>,
+    watched: &mut HashSet<PathBuf>,
+    tracked_noisy: Option<&TrackedNoisyPaths>,
 ) -> notify::Result<()> {
     watcher.watch(root, RecursiveMode::NonRecursive)?;
     watched.insert(root.to_path_buf());
@@ -543,13 +786,17 @@ fn watch_linux_filtered(
             }
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
-            if NOISY_WORKTREE_DIRS.contains(&name_s.as_ref()) {
-                continue;
-            }
             let child = entry.path();
             if name_s == ".git" {
                 watch_linux_git_dir(watcher, &child, watched);
                 continue;
+            }
+            if NOISY_WORKTREE_DIRS.contains(&name_s.as_ref()) {
+                let keep = strip_root_prefix(&child, root)
+                    .is_some_and(|rel| tracked_noisy.is_some_and(|t| t.contains_tracked_dir_rel(&rel)));
+                if !keep {
+                    continue;
+                }
             }
             stack.push(child);
         }
@@ -690,5 +937,88 @@ mod tests {
         );
         assert!(!watcher.poll_changed());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tracked_dist_and_target_files_trigger_auto_refresh_while_untracked_stay_noisy() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_watcher_tracked_{}", uuid::Uuid::new_v4()));
+        let engine = crate::GitEngine::init_repo(&dir, "main").unwrap();
+        for (k, v) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgSign", "false"),
+        ] {
+            engine.run_git(&["config", k, v]).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("dist/bundle.js"), "console.log('v1');\n").unwrap();
+        std::fs::write(dir.join("target/config.toml"), "mode = 'v1'\n").unwrap();
+        engine.stage_all().unwrap();
+        engine
+            .commit("track dist and target files", false, false)
+            .unwrap();
+
+        let tracked = load_tracked_noisy_paths(&dir);
+        assert!(tracked.contains_tracked_rel(Path::new("dist/bundle.js")));
+        assert!(tracked.contains_tracked_rel(Path::new("target/config.toml")));
+        assert!(!tracked.contains_tracked_rel(Path::new("target/debug/app.o")));
+
+        let ev_dist = Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(dir.join("dist/bundle.js"));
+        let ev_target = Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(dir.join("target/config.toml"));
+        let ev_build = Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(dir.join("target/debug/app.o"));
+        let ev_nm = Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(dir.join("node_modules/pkg/index.js"));
+
+        assert!(
+            should_trigger_refresh_with_tracked(&Ok(ev_dist), &dir, None, None, Some(&tracked)),
+            "tracked dist/bundle.js edit must trigger auto-refresh"
+        );
+        assert!(
+            should_trigger_refresh_with_tracked(&Ok(ev_target), &dir, None, None, Some(&tracked)),
+            "tracked target/config.toml edit must trigger auto-refresh"
+        );
+        assert!(
+            !should_trigger_refresh_with_tracked(&Ok(ev_build), &dir, None, None, Some(&tracked)),
+            "untracked target/debug build artifact must remain filtered"
+        );
+        assert!(
+            !should_trigger_refresh_with_tracked(&Ok(ev_nm), &dir, None, None, Some(&tracked)),
+            "untracked node_modules file must remain filtered"
+        );
+
+        // Live OS watcher check on tracked `dist/bundle.js`
+        let watcher = RepoWatcher::watch(&dir).unwrap();
+        watcher.clear();
+        std::fs::write(dir.join("dist/bundle.js"), "console.log('v2');\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_change = false;
+        while Instant::now() < deadline {
+            if let Ok(mut last) = watcher.last_fired.lock() {
+                *last = Instant::now() - Duration::from_secs(5);
+            }
+            if watcher.poll_changed() {
+                saw_change = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            saw_change,
+            "live RepoWatcher must detect edits to Git-tracked dist/bundle.js"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

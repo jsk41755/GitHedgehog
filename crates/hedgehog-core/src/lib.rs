@@ -2197,4 +2197,238 @@ mod integration_tests {
         let _ = std::fs::remove_dir_all(&origin_dir);
         let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
+
+    #[test]
+    fn double_dir_move_stash_legacy_rename_limit_unrelated_rebase_and_linear_scale() {
+        // 1. Folder moved TWICE (`dir_a -> dir_b` committed, then `dir_b -> dir_c` staged):
+        //    BOTH stash_apply and stash_pop MUST protect ignored `dir_c/secret.env` (default AND legacy Git).
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("dir_a")).unwrap();
+        std::fs::write(engine.repo_path.join("dir_a/keep.txt"), "keep-content\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base dir_a", false, false).unwrap();
+
+        std::fs::write(engine.repo_path.join("dir_a/secret.env"), "FROM_STASH\n").unwrap();
+        engine.run_git(&["add", "-f", "dir_a/secret.env"]).unwrap();
+        engine.stash_push(Some("stash in dir_a"), false).unwrap();
+
+        // First move: commit `dir_a -> dir_b`
+        engine.run_git(&["mv", "dir_a", "dir_b"]).unwrap();
+        engine.commit("move dir_a to dir_b", false, false).unwrap();
+        // Second move: stage `dir_b -> dir_c` (uncommitted in index!)
+        engine.run_git(&["mv", "dir_b", "dir_c"]).unwrap();
+        std::fs::write(engine.repo_path.join("dir_c/secret.env"), "LOCAL_DOUBLE_KEEP\n").unwrap();
+
+        let legacy_engine = engine.clone().with_legacy_merge_guard_for_test();
+        for (label, eng) in [("default", &engine), ("legacy-git-2.34", &legacy_engine)] {
+            let err_a = eng.stash_apply(0).expect_err(&format!(
+                "{label}: double-moved stash_apply must protect dir_c/secret.env"
+            ));
+            assert!(
+                err_a.to_string().contains("dir_c/secret.env"),
+                "{label} stash_apply err: {err_a}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("dir_c/secret.env")).unwrap(),
+                "LOCAL_DOUBLE_KEEP\n"
+            );
+
+            let err_p = eng.stash_pop(0).expect_err(&format!(
+                "{label}: double-moved stash_pop must protect dir_c/secret.env"
+            ));
+            assert!(
+                err_p.to_string().contains("dir_c/secret.env"),
+                "{label} stash_pop err: {err_p}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("dir_c/secret.env")).unwrap(),
+                "LOCAL_DOUBLE_KEEP\n"
+            );
+        }
+        // Commit the second move (`dir_b -> dir_c`) and confirm double-committed stash apply/pop is also guarded.
+        engine.commit("move dir_b to dir_c", false, false).unwrap();
+        for (label, eng) in [
+            ("default-committed", &engine),
+            ("legacy-committed", &legacy_engine),
+        ] {
+            let err = eng.stash_apply(0).expect_err(&format!(
+                "{label}: double-committed stash_apply must protect dir_c/secret.env"
+            ));
+            assert!(err.to_string().contains("dir_c/secret.env"), "{label}: {err}");
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("dir_c/secret.env")).unwrap(),
+                "LOCAL_DOUBLE_KEEP\n"
+            );
+        }
+        engine.stash_drop(0).unwrap();
+        std::fs::remove_file(engine.repo_path.join("dir_c/secret.env")).unwrap();
+
+        // 2. Legacy Git fallback MUST detect inexact directory renames even when repo has low `diff.renameLimit=1`!
+        let rlim_repo = file_test_repo();
+        std::fs::write(rlim_repo.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(rlim_repo.repo_path.join("old_mod")).unwrap();
+        for i in 1..=4 {
+            std::fs::write(
+                rlim_repo.repo_path.join(format!("old_mod/src_{i}.txt")),
+                format!("alpha\nbeta\ngamma\ndelta\nepsilon\nitem_{i}\n"),
+            )
+            .unwrap();
+        }
+        rlim_repo.stage_all().unwrap();
+        rlim_repo.commit("base old_mod", false, false).unwrap();
+
+        rlim_repo.create_branch("feat-rlim", None, true).unwrap();
+        std::fs::write(rlim_repo.repo_path.join("old_mod/secret.env"), "FROM_FEAT\n").unwrap();
+        rlim_repo.run_git(&["add", "-f", "old_mod/secret.env"]).unwrap();
+        rlim_repo.commit("add secret in old_mod", false, false).unwrap();
+        let feat_rlim_oid = rlim_repo
+            .run_git(&["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        rlim_repo.checkout("main").unwrap();
+        std::fs::create_dir_all(rlim_repo.repo_path.join("new_mod")).unwrap();
+        for i in 1..=4 {
+            rlim_repo
+                .run_git(&[
+                    "mv",
+                    &format!("old_mod/src_{i}.txt"),
+                    &format!("new_mod/dst_{i}.txt"),
+                ])
+                .unwrap();
+            std::fs::write(
+                rlim_repo.repo_path.join(format!("new_mod/dst_{i}.txt")),
+                format!("alpha\nbeta\ngamma\ndelta\nepsilon\nitem_{i}\nedited\n"),
+            )
+            .unwrap();
+        }
+        rlim_repo.stage_all().unwrap();
+        rlim_repo
+            .commit("move and rename old_mod to new_mod", false, false)
+            .unwrap();
+        // Force a restrictive `diff.renameLimit=1` so `git diff -M` without `-c diff.renameLimit=0` would miss all 4 renames!
+        rlim_repo.run_git(&["config", "diff.renameLimit", "1"]).unwrap();
+        std::fs::write(
+            rlim_repo.repo_path.join("new_mod/secret.env"),
+            "LOCAL_RLIM_KEEP\n",
+        )
+        .unwrap();
+
+        let legacy_rlim = rlim_repo.clone().with_legacy_merge_guard_for_test();
+        let m_err = legacy_rlim.merge("feat-rlim", false).expect_err(
+            "legacy Git merge fallback must bypass diff.renameLimit=1 and protect new_mod/secret.env",
+        );
+        assert!(m_err.to_string().contains("new_mod/secret.env"), "got: {m_err}");
+        let cp_err = legacy_rlim
+            .cherry_pick(&feat_rlim_oid)
+            .expect_err("legacy Git cherry-pick fallback must bypass diff.renameLimit=1");
+        assert!(cp_err.to_string().contains("new_mod/secret.env"), "got: {cp_err}");
+        assert_eq!(
+            std::fs::read_to_string(rlim_repo.repo_path.join("new_mod/secret.env")).unwrap(),
+            "LOCAL_RLIM_KEEP\n"
+        );
+        let _ = std::fs::remove_dir_all(&rlim_repo.repo_path);
+
+        // 3. Unrelated ignored file MUST NOT falsely block Pull Rebase (e.g. moving 1 file `a.txt -> sub/a.txt`
+        //    while other files stay at root, and remote adds `unrelated.env` at root while ignored `sub/unrelated.env` exists).
+        let un_repo = file_test_repo();
+        std::fs::write(un_repo.repo_path.join(".gitignore"), "sub/*.env\n").unwrap();
+        std::fs::write(un_repo.repo_path.join("a.txt"), "move me\n").unwrap();
+        std::fs::write(un_repo.repo_path.join("stay1.txt"), "stay 1\n").unwrap();
+        std::fs::write(un_repo.repo_path.join("stay2.txt"), "stay 2\n").unwrap();
+        un_repo.stage_all().unwrap();
+        un_repo.commit("base root files", false, false).unwrap();
+
+        let origin_un =
+            std::env::temp_dir().join(format!("hedgehog_unrelated_origin_{}", uuid::Uuid::new_v4()));
+        un_repo
+            .run_git(&["init", "--bare", "-b", "main", origin_un.to_str().unwrap()])
+            .unwrap();
+        un_repo.add_remote("origin", origin_un.to_str().unwrap()).unwrap();
+        un_repo.push_branch("origin", "main", "main", true).unwrap();
+
+        let peer_un = std::env::temp_dir().join(format!("hedgehog_unrelated_peer_{}", uuid::Uuid::new_v4()));
+        GitEngine::clone_repo(origin_un.to_str().unwrap(), &peer_un).unwrap();
+        let peer = GitEngine::open(&peer_un).unwrap();
+        for (k, v) in [
+            ("user.name", "Peer"),
+            ("user.email", "peer@example.com"),
+            ("commit.gpgSign", "false"),
+        ] {
+            peer.run_git(&["config", k, v]).unwrap();
+        }
+        std::fs::write(peer_un.join("unrelated.env"), "FROM_REMOTE_ROOT\n").unwrap();
+        peer.run_git(&["add", "-f", "unrelated.env"]).unwrap();
+        peer.commit("remote adds root unrelated.env", false, false)
+            .unwrap();
+        peer.push_branch("origin", "main", "main", false).unwrap();
+
+        // Local moves only `a.txt -> sub/a.txt` (leaving stay1/stay2/.gitignore at root) and keeps ignored `sub/unrelated.env`.
+        std::fs::create_dir_all(un_repo.repo_path.join("sub")).unwrap();
+        un_repo.run_git(&["mv", "a.txt", "sub/a.txt"]).unwrap();
+        un_repo.commit("move single file to sub", false, false).unwrap();
+        std::fs::write(
+            un_repo.repo_path.join("sub/unrelated.env"),
+            "LOCAL_UNRELATED_KEEP\n",
+        )
+        .unwrap();
+
+        un_repo
+            .pull(PullMode::Rebase)
+            .expect("unrelated ignored sub/unrelated.env must NOT falsely block Pull Rebase");
+        assert_eq!(
+            std::fs::read_to_string(un_repo.repo_path.join("sub/unrelated.env")).unwrap(),
+            "LOCAL_UNRELATED_KEEP\n"
+        );
+        assert!(un_repo.repo_path.join("unrelated.env").exists());
+
+        // 4. Linear O(N) guard check when moving 160 files into 160 distinct directories (must not blow up N^2!).
+        let scale_repo = file_test_repo();
+        for i in 0..160 {
+            std::fs::write(
+                scale_repo.repo_path.join(format!("item_{i:03}.txt")),
+                format!("payload for item {i:03}\n"),
+            )
+            .unwrap();
+        }
+        scale_repo.stage_all().unwrap();
+        scale_repo.commit("add 160 root files", false, false).unwrap();
+        let base_oid = scale_repo
+            .run_git(&["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        for i in 0..160 {
+            let dir = scale_repo.repo_path.join(format!("d_{i:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::rename(
+                scale_repo.repo_path.join(format!("item_{i:03}.txt")),
+                dir.join(format!("item_{i:03}.txt")),
+            )
+            .unwrap();
+        }
+        scale_repo.stage_all().unwrap();
+        scale_repo
+            .commit("move 160 files into 160 dirs", false, false)
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        scale_repo
+            .check_rebase_onto_ignored_file_conflicts(&base_oid, None, false)
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "160-file distinct-dir rebase guard must run in O(N), took {elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&scale_repo.repo_path);
+        let _ = std::fs::remove_dir_all(&peer_un);
+        let _ = std::fs::remove_dir_all(&origin_un);
+        let _ = std::fs::remove_dir_all(&un_repo.repo_path);
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
 }
