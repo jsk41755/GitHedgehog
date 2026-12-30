@@ -294,7 +294,7 @@ impl RepoWatcher {
         #[cfg(target_os = "linux")]
         let cb_removed = Arc::clone(&pending_removed_dirs);
         #[cfg(target_os = "linux")]
-        let watcher_slot: Arc<std::sync::OnceLock<Arc<Mutex<RecommendedWatcher>>>> =
+        let watcher_slot: Arc<std::sync::OnceLock<std::sync::Weak<Mutex<RecommendedWatcher>>>> =
             Arc::new(std::sync::OnceLock::new());
         #[cfg(target_os = "linux")]
         let cb_watcher_slot = Arc::clone(&watcher_slot);
@@ -309,7 +309,7 @@ impl RepoWatcher {
                 // Start reloading tracked noisy paths immediately rather than waiting for the
                 // next UI `poll_changed()` tick so edits right after `git add` are not missed.
                 #[cfg(target_os = "linux")]
-                if let Some(w_arc) = cb_watcher_slot.get() {
+                if let Some(w_arc) = cb_watcher_slot.get().and_then(std::sync::Weak::upgrade) {
                     spawn_index_reload_if_needed(
                         &cb_root,
                         &tracked_cb,
@@ -317,7 +317,7 @@ impl RepoWatcher {
                         &in_flight_cb,
                         &saw_noisy_cb,
                         &change_seq_cb,
-                        w_arc,
+                        &w_arc,
                         &cb_watched,
                     );
                 }
@@ -406,7 +406,7 @@ impl RepoWatcher {
                 }
             }
             let arc = Arc::new(Mutex::new(watcher));
-            let _ = watcher_slot.set(Arc::clone(&arc));
+            let _ = watcher_slot.set(Arc::downgrade(&arc));
             spawn_index_reload_if_needed(
                 repo_path,
                 &tracked_noisy,

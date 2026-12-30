@@ -3068,22 +3068,35 @@ mod integration_tests {
         let oid_s2 = list[1].oid.clone();
         let oid_s1 = list[2].oid.clone();
 
-        // Drop middle stash `oid_s2` while another thread concurrently pushes from linked worktree.
+        // Drop middle stash `oid_s2` while another thread concurrently stores a new stash from
+        // the linked worktree. Pre-create the external stash object with `git stash create` so
+        // `ext_oid` is exact (never raced on `rev-parse stash@{0}`), and retry `stash store` on
+        // transient `refs/stash.lock` contention just like real concurrent Git clients.
+        std::fs::write(wt_path.join("a.txt"), "EXT_WT_WORK\n").unwrap();
+        let ext_oid = wt
+            .run_git(&["stash", "create", "ext-wt-stash"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(!ext_oid.is_empty());
         let wt_clone = wt.clone();
-        let wt_path_clone = wt_path.clone();
+        let ext_oid_clone = ext_oid.clone();
         let handle = std::thread::spawn(move || {
-            std::fs::write(wt_path_clone.join("a.txt"), "EXT_WT_WORK\n").unwrap();
-            wt_clone
-                .run_git(&["stash", "push", "-m", "ext-wt-stash"])
-                .unwrap();
-            wt_clone
-                .run_git(&["rev-parse", "stash@{0}"])
-                .unwrap()
-                .trim()
-                .to_string()
+            for attempt in 0..10 {
+                if wt_clone
+                    .run_git(&["stash", "store", "--message=ext-wt-stash", &ext_oid_clone])
+                    .is_ok()
+                {
+                    return;
+                }
+                if attempt + 1 < 10 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            panic!("external worktree stash store failed after retries");
         });
         repo.drop_stash_by_oid(&oid_s2, 1).unwrap();
-        let ext_oid = handle.join().unwrap();
+        handle.join().unwrap();
 
         let after: Vec<(String, String)> = repo
             .list_stashes()

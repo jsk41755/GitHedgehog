@@ -4384,7 +4384,7 @@ impl GitEngine {
     ///    retries). Because `git stash store` appends to the reflog, any external push landing
     ///    after step 2 is preserved intact alongside the remaining stashes — never deleted!
     pub(crate) fn drop_stash_by_oid(&self, stash_oid: &str, min_index: usize) -> Result<String> {
-        for _ in 0..6 {
+        for _ in 0..12 {
             let list_out = self
                 .run_git(&["stash", "list", "--no-show-signature", "--format=%H%x1f%gs"])
                 .unwrap_or_default();
@@ -4417,7 +4417,7 @@ impl GitEngine {
                 .is_err()
             {
                 // Concurrent external push/drop moved `refs/stash`; retry with fresh snapshot.
-                std::thread::sleep(std::time::Duration::from_millis(15));
+                std::thread::sleep(std::time::Duration::from_millis(20));
                 continue;
             }
             for (idx, (oid, msg)) in entries.iter().enumerate().rev() {
