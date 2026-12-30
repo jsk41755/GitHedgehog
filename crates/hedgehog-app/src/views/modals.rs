@@ -548,8 +548,7 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                                 .small()
                                 .label(l.t("Cancel", "취소"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.modal = ModalKind::None;
-                                    cx.notify();
+                                    this.close_active_modal(cx);
                                 })),
                         )
                         .child(

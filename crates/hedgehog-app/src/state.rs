@@ -1302,6 +1302,9 @@ pub struct GitHedgehogApp {
     pub show_terminal: bool,
     pub allow_window_close: bool,
     pub modal: ModalKind,
+    /// Stashed modal (e.g. `ModalKind::EditConflictHunk`) restored if the user cancels a
+    /// close-confirmation dialog instead of discarding unsaved edits.
+    pub suspended_modal: Option<ModalKind>,
     pub push_tag_scroll_handle: UniformListScrollHandle,
     pub push_tag_filter_query: String,
     pub push_tag_filtered_indices: Option<Arc<[usize]>>,
@@ -1694,6 +1697,7 @@ impl GitHedgehogApp {
             show_terminal: false,
             allow_window_close: false,
             modal: ModalKind::None,
+            suspended_modal: None,
             push_tag_scroll_handle: UniformListScrollHandle::new(),
             push_tag_filter_query: String::new(),
             push_tag_filtered_indices: None,
@@ -2107,16 +2111,24 @@ impl GitHedgehogApp {
         cx.notify();
     }
 
+    fn repo_unsaved_editor_count(&self, idx: usize, cx: &App) -> usize {
+        let Some(repo) = self.open_repos.get(idx) else {
+            return 0;
+        };
+        let mut count = repo.unsaved_editor_count(cx);
+        let editing_conflict = is_editing_conflict_modal(&self.modal, self.suspended_modal.as_ref());
+        let active_idx = (!self.show_new_tab).then_some(self.active_repo_idx);
+        if count == 0 && editing_conflict && active_idx == Some(idx) {
+            count = 1;
+        }
+        count
+    }
+
     pub fn total_unsaved_editor_count(&self, cx: &App) -> (usize, usize) {
         let mut total_files = 0usize;
         let mut affected_repos = 0usize;
-        let editing_conflict_modal = matches!(self.modal, ModalKind::EditConflictHunk { .. });
-        let active_idx = (!self.show_new_tab).then_some(self.active_repo_idx);
-        for (idx, repo) in self.open_repos.iter().enumerate() {
-            let mut count = repo.unsaved_editor_count(cx);
-            if count == 0 && editing_conflict_modal && active_idx == Some(idx) {
-                count = 1;
-            }
+        for idx in 0..self.open_repos.len() {
+            let count = self.repo_unsaved_editor_count(idx, cx);
             if count > 0 {
                 total_files += count;
                 affected_repos += 1;
@@ -2128,26 +2140,34 @@ impl GitHedgehogApp {
     /// Invoked by OS window-close hooks (`on_window_should_close` and Linux TitleBar close button).
     /// Returns `true` to allow closing immediately, or `false` after opening a confirmation modal
     /// when any open repository tab has unsaved editor or merge-conflict edits.
+    /// Preserves any currently open modal (such as `EditConflictHunk`) in `suspended_modal` so
+    /// cancelling the close dialog restores the user's in-progress conflict draft intact.
     pub fn request_window_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (unsaved_files, affected_repos) = self.total_unsaved_editor_count(cx);
         if !should_block_window_close(self.allow_window_close, unsaved_files) {
             return true;
         }
-        let target_root = self
-            .active_repo()
-            .filter(|r| r.unsaved_editor_count(cx) > 0)
-            .or_else(|| self.open_repos.iter().find(|r| r.unsaved_editor_count(cx) > 0))
+        let target_root = (0..self.open_repos.len())
+            .find(|&i| {
+                !self.show_new_tab && i == self.active_repo_idx && self.repo_unsaved_editor_count(i, cx) > 0
+            })
+            .or_else(|| (0..self.open_repos.len()).find(|&i| self.repo_unsaved_editor_count(i, cx) > 0))
+            .and_then(|i| self.open_repos.get(i))
             .or_else(|| self.active_repo())
             .map(|r| r.engine.repo_path.clone())
             .unwrap_or_default();
         self.commit_context_menu = None;
-        self.modal = ModalKind::Confirm {
-            root: target_root,
-            action: DestructiveAction::CloseWindowWithUnsavedEdits {
-                repo_count: affected_repos,
-                file_count: unsaved_files,
+        suspend_modal_for_confirm(
+            &mut self.modal,
+            &mut self.suspended_modal,
+            ModalKind::Confirm {
+                root: target_root,
+                action: DestructiveAction::CloseWindowWithUnsavedEdits {
+                    repo_count: affected_repos,
+                    file_count: unsaved_files,
+                },
             },
-        };
+        );
         cx.notify();
         false
     }
@@ -2156,15 +2176,18 @@ impl GitHedgehogApp {
         let Some(repo) = self.open_repos.get(idx) else {
             return;
         };
-        let unsaved = repo.unsaved_editor_count(cx);
+        let unsaved = self.repo_unsaved_editor_count(idx, cx);
         if unsaved > 0 {
-            self.modal = ModalKind::Confirm {
-                root: repo.engine.repo_path.clone(),
-                action: DestructiveAction::CloseTabWithUnsavedEdits {
-                    name: repo.summary.name.clone(),
-                    count: unsaved,
+            let root = repo.engine.repo_path.clone();
+            let name = repo.summary.name.clone();
+            suspend_modal_for_confirm(
+                &mut self.modal,
+                &mut self.suspended_modal,
+                ModalKind::Confirm {
+                    root,
+                    action: DestructiveAction::CloseTabWithUnsavedEdits { name, count: unsaved },
                 },
-            };
+            );
             cx.notify();
             return;
         }
@@ -2205,7 +2228,7 @@ impl GitHedgehogApp {
     }
 
     pub fn close_active_modal(&mut self, cx: &mut Context<Self>) {
-        self.modal = ModalKind::None;
+        dismiss_modal_or_restore_suspended(&mut self.modal, &mut self.suspended_modal);
         self.clear_push_tag_filter_cache();
         self.stash_preview = None;
         self.command_palette_selected_idx = 0;
@@ -4588,6 +4611,7 @@ impl GitHedgehogApp {
         let ModalKind::Confirm { root, action } = std::mem::replace(&mut self.modal, ModalKind::None) else {
             return;
         };
+        self.suspended_modal = None;
         cx.notify();
         if let DestructiveAction::CloseWindowWithUnsavedEdits { .. } = action {
             self.allow_window_close = true;
@@ -8812,6 +8836,30 @@ fn should_block_window_close(allow_window_close: bool, unsaved_files: usize) -> 
     !allow_window_close && unsaved_files > 0
 }
 
+fn is_editing_conflict_modal(modal: &ModalKind, suspended: Option<&ModalKind>) -> bool {
+    matches!(modal, ModalKind::EditConflictHunk { .. })
+        || matches!(suspended, Some(ModalKind::EditConflictHunk { .. }))
+}
+
+fn suspend_modal_for_confirm(modal: &mut ModalKind, suspended: &mut Option<ModalKind>, confirm: ModalKind) {
+    if !matches!(modal, ModalKind::None | ModalKind::Confirm { .. }) && suspended.is_none() {
+        *suspended = Some(std::mem::replace(modal, confirm));
+    } else {
+        *modal = confirm;
+    }
+}
+
+fn dismiss_modal_or_restore_suspended(modal: &mut ModalKind, suspended: &mut Option<ModalKind>) {
+    if matches!(modal, ModalKind::Confirm { .. })
+        && let Some(prev) = suspended.take()
+    {
+        *modal = prev;
+    } else {
+        *modal = ModalKind::None;
+        *suspended = None;
+    }
+}
+
 fn next_active_terminal_after_close(active: usize, closed: usize, remaining_len: usize) -> usize {
     if remaining_len == 0 {
         0
@@ -9253,5 +9301,39 @@ mod tests {
         assert!(should_block_window_close(false, 3));
         assert!(!should_block_window_close(false, 0));
         assert!(!should_block_window_close(true, 3));
+
+        // Cancelling a close confirmation opened while editing a conflict hunk MUST restore EditConflictHunk.
+        use super::{
+            DestructiveAction, ModalKind, dismiss_modal_or_restore_suspended, is_editing_conflict_modal,
+            suspend_modal_for_confirm,
+        };
+        let mut modal = ModalKind::EditConflictHunk { hunk_id: 2 };
+        let mut suspended = None;
+        assert!(is_editing_conflict_modal(&modal, suspended.as_ref()));
+
+        let confirm = ModalKind::Confirm {
+            root: std::path::PathBuf::from("/repo"),
+            action: DestructiveAction::CloseWindowWithUnsavedEdits {
+                repo_count: 1,
+                file_count: 1,
+            },
+        };
+        suspend_modal_for_confirm(&mut modal, &mut suspended, confirm.clone());
+        assert_eq!(modal, confirm);
+        assert_eq!(suspended, Some(ModalKind::EditConflictHunk { hunk_id: 2 }));
+        // Clicking close a second time while Confirm is open must STILL detect the suspended conflict edit!
+        assert!(is_editing_conflict_modal(&modal, suspended.as_ref()));
+        suspend_modal_for_confirm(&mut modal, &mut suspended, confirm.clone());
+        assert_eq!(suspended, Some(ModalKind::EditConflictHunk { hunk_id: 2 }));
+
+        // Cancelling (or pressing Escape) restores EditConflictHunk intact without discarding the draft!
+        dismiss_modal_or_restore_suspended(&mut modal, &mut suspended);
+        assert_eq!(modal, ModalKind::EditConflictHunk { hunk_id: 2 });
+        assert_eq!(suspended, None);
+
+        // Dismissing EditConflictHunk itself closes normally to None.
+        dismiss_modal_or_restore_suspended(&mut modal, &mut suspended);
+        assert_eq!(modal, ModalKind::None);
+        assert_eq!(suspended, None);
     }
 }
