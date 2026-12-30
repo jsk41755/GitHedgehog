@@ -6902,8 +6902,11 @@ impl GitHedgehogApp {
         cx.spawn(async move |this, cx| {
             let result = rt
                 .spawn_blocking(move || {
+                    let head_before = engine.head_snapshot();
                     let result = action();
-                    (result, engine.detect_repo_state())
+                    let head_after = engine.head_snapshot();
+                    let state = engine.detect_repo_state();
+                    (result, state, head_before, head_after)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -6911,9 +6914,11 @@ impl GitHedgehogApp {
                 app.end_busy();
                 let l = app.language;
                 if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == path)
-                    && let Ok((res, state)) = &result
+                    && let Ok((res, state, head_before, head_after)) = &result
                 {
-                    repo.undo.clear();
+                    if should_clear_undo_after_operation(res.is_ok(), *state, head_before, head_after) {
+                        repo.undo.clear();
+                    }
                     repo.summary.state = *state;
                     if *state == hedgehog_core::RepoState::Rebasing {
                         repo.workspace_view = WorkspaceView::InteractiveRebase;
@@ -6927,7 +6932,7 @@ impl GitHedgehogApp {
                 }
                 app.refresh_repo_by_path(&path, cx);
                 match result {
-                    Ok((Ok(_), hedgehog_core::RepoState::Rebasing)) => app.notify_toast(
+                    Ok((Ok(_), hedgehog_core::RepoState::Rebasing, _, _)) => app.notify_toast(
                         ToastKind::Info,
                         l.t(
                             "Rebase paused. Edit the commit, then continue.",
@@ -6935,12 +6940,12 @@ impl GitHedgehogApp {
                         ),
                         cx,
                     ),
-                    Ok((Ok(_), _)) => app.notify_toast(
+                    Ok((Ok(_), _, _, _)) => app.notify_toast(
                         ToastKind::Success,
                         l.t("Rebase operation finished", "리베이스 작업이 끝났습니다"),
                         cx,
                     ),
-                    Ok((Err(e), _)) => app.notify_toast(ToastKind::Error, format!("Rebase: {e}"), cx),
+                    Ok((Err(e), _, _, _)) => app.notify_toast(ToastKind::Error, format!("Rebase: {e}"), cx),
                     Err(e) => app.notify_toast(ToastKind::Error, format!("Rebase: {e}"), cx),
                 }
             });
@@ -7257,20 +7262,34 @@ impl GitHedgehogApp {
         let k_run = kind_owned.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn_blocking(move || match k_run.as_str() {
-                    "feature" => GitFlow::finish_feature(&engine, &trimmed, true),
-                    "release" => GitFlow::finish_release(&engine, &trimmed),
-                    _ => GitFlow::finish_hotfix(&engine, &trimmed),
+                .spawn_blocking(move || {
+                    let head_before = engine.head_snapshot();
+                    let outcome = match k_run.as_str() {
+                        "feature" => GitFlow::finish_feature(&engine, &trimmed, true),
+                        "release" => GitFlow::finish_release(&engine, &trimmed),
+                        _ => GitFlow::finish_hotfix(&engine, &trimmed),
+                    };
+                    let head_after = engine.head_snapshot();
+                    let state = engine.detect_repo_state();
+                    (outcome, state, head_before, head_after)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root)
+                    && let Ok((outcome, state, head_before, head_after)) = &res
+                    && should_clear_undo_after_operation(
+                        outcome.is_ok(),
+                        *state,
+                        head_before,
+                        head_after,
+                    )
+                {
                     repo.undo.clear();
                 }
                 app.refresh_repo_by_path(&root, cx);
                 match res {
-                    Ok(Ok(outcome)) => {
+                    Ok((Ok(outcome), _, _, _)) => {
                         if let Some(warn) = outcome.cleanup_warning {
                             app.notify_toast(
                                 ToastKind::Info,
@@ -7301,7 +7320,7 @@ impl GitHedgehogApp {
                             );
                         }
                     }
-                    Ok(Err(e)) => app.notify_toast(
+                    Ok((Err(e), _, _, _)) => app.notify_toast(
                         ToastKind::Error,
                         format!(
                             "{}: {e}",
@@ -8988,6 +9007,18 @@ fn resolve_push_tag_enter_selection(
     }
 }
 
+/// Returns `true` iff a rebase or GitFlow finish actually mutated repository state (succeeded,
+/// entered an in-progress merge/rebase state, or moved `HEAD`), so rejected pre-checks never
+/// wipe the user's Undo history.
+pub(crate) fn should_clear_undo_after_operation(
+    succeeded: bool,
+    state_after: hedgehog_core::RepoState,
+    head_before: &(Option<String>, Option<String>),
+    head_after: &(Option<String>, Option<String>),
+) -> bool {
+    succeeded || state_after != hedgehog_core::RepoState::Clean || head_before != head_after
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -9335,5 +9366,34 @@ mod tests {
         dismiss_modal_or_restore_suspended(&mut modal, &mut suspended);
         assert_eq!(modal, ModalKind::None);
         assert_eq!(suspended, None);
+
+        // Undo stack must survive rejected rebase / GitFlow pre-checks and clear only on real mutation.
+        use super::should_clear_undo_after_operation;
+        let same_head = (Some("main".to_string()), Some("aaaa1111".to_string()));
+        let moved_head = (Some("main".to_string()), Some("bbbb2222".to_string()));
+        assert!(!should_clear_undo_after_operation(
+            false,
+            hedgehog_core::RepoState::Clean,
+            &same_head,
+            &same_head,
+        ));
+        assert!(should_clear_undo_after_operation(
+            true,
+            hedgehog_core::RepoState::Clean,
+            &same_head,
+            &same_head,
+        ));
+        assert!(should_clear_undo_after_operation(
+            false,
+            hedgehog_core::RepoState::Rebasing,
+            &same_head,
+            &same_head,
+        ));
+        assert!(should_clear_undo_after_operation(
+            false,
+            hedgehog_core::RepoState::Clean,
+            &same_head,
+            &moved_head,
+        ));
     }
 }
