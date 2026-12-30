@@ -869,4 +869,54 @@ mod tests {
         );
         std::fs::remove_dir_all(engine.repo_path).unwrap();
     }
+
+    #[test]
+    fn discard_patch_undo_and_redo_succeed_when_diff_context_is_zero() {
+        let engine = repo();
+        engine
+            .write_working_file("file", "line1\nline2\nline3\nline4\nline5\n")
+            .unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("multiline base", false, false).unwrap();
+
+        // Force `diff.context=0`: `discard_patch` MUST still capture `-U3` context so Undo works.
+        engine.run_git(&["config", "diff.context", "0"]).unwrap();
+        engine
+            .write_working_file("file", "line1\nline2\nEDITED\nline4\nline5\n")
+            .unwrap();
+
+        let patch = engine.discard_patch("file").unwrap();
+        assert!(
+            patch.contains(" line1\n"),
+            "discard_patch must override diff.context=0 with explicit -U3 context: {patch:?}"
+        );
+        let (branch, head_oid) = engine.head_snapshot();
+        engine.discard_file("file", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("file")).unwrap(),
+            "line1\nline2\nline3\nline4\nline5\n"
+        );
+
+        let mut history = UndoManager::new();
+        history.push(
+            "discard file",
+            UndoActionKind::DiscardPatch {
+                file_path: "file".into(),
+                patch,
+                branch,
+                head_oid,
+            },
+        );
+        history.undo(&engine).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("file")).unwrap(),
+            "line1\nline2\nEDITED\nline4\nline5\n"
+        );
+        history.redo(&engine).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("file")).unwrap(),
+            "line1\nline2\nline3\nline4\nline5\n"
+        );
+        std::fs::remove_dir_all(engine.repo_path).unwrap();
+    }
 }

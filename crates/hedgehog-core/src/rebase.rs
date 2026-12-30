@@ -377,7 +377,136 @@ fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn git_path_in_repo(engine: &GitEngine, rel: &str) -> PathBuf {
+    if let Ok(out) = engine.run_git(&["rev-parse", "--git-path", rel]) {
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return if p.is_absolute() {
+                p
+            } else {
+                engine.repo_path.join(p)
+            };
+        }
+    }
+    engine.git_dir().join(rel)
+}
+
+fn active_rebase_comment_char(engine: &GitEngine) -> char {
+    saved_comment_char(engine)
+        .or_else(|| {
+            engine
+                .run_git(&["config", "--get", "core.commentChar"])
+                .ok()
+                .and_then(|raw| {
+                    let t = raw.trim();
+                    if t.chars().count() == 1 {
+                        t.chars().next()
+                    } else {
+                        None
+                    }
+                })
+        })
+        .unwrap_or('#')
+}
+
+/// Parses remaining executable commits (and any `reset` targets) from `rebase-merge/git-rebase-todo`,
+/// or remaining patch target paths from legacy `rebase-apply/0001..NNNN`.
+fn collect_pending_rebase_steps(engine: &GitEngine, is_skip: bool) -> (Vec<String>, Vec<String>) {
+    let mut oids = Vec::new();
+    let mut extra_paths = Vec::new();
+
+    let merge_todo = git_path_in_repo(engine, "rebase-merge/git-rebase-todo");
+    if let Ok(content) = read_text_long_path(&merge_todo) {
+        let comment_char = active_rebase_comment_char(engine);
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with(comment_char) || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(cmd) = parts.next() else {
+                continue;
+            };
+            match cmd {
+                "pick" | "p" | "reword" | "r" | "edit" | "e" | "squash" | "s" | "fixup" | "f" => {
+                    // `fixup` may carry `-C` or `-c` before the commit OID.
+                    let mut token = parts.next();
+                    while let Some(arg) = token {
+                        if arg.starts_with('-') {
+                            token = parts.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(rev) = token
+                        && let Ok(resolved) = engine.run_git(&[
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            "--end-of-options",
+                            &format!("{rev}^{{commit}}"),
+                        ])
+                    {
+                        let trimmed = resolved.trim();
+                        if !trimmed.is_empty() {
+                            oids.push(trimmed.to_string());
+                        }
+                    }
+                }
+                "reset" | "t" => {
+                    if let Some(target) = parts.next()
+                        && let Ok(diff) = engine.run_git(&[
+                            "diff",
+                            "--name-only",
+                            "--diff-filter=ACMRT",
+                            "-z",
+                            "HEAD",
+                            target,
+                            "--",
+                        ])
+                    {
+                        extra_paths.extend(diff.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return (oids, extra_paths);
+    }
+
+    // Legacy `git rebase --apply` queue fallback (`rebase-apply/next..last`).
+    let apply_next = git_path_in_repo(engine, "rebase-apply/next");
+    let apply_last = git_path_in_repo(engine, "rebase-apply/last");
+    if let (Ok(next_s), Ok(last_s)) = (read_text_long_path(&apply_next), read_text_long_path(&apply_last))
+        && let (Ok(next), Ok(last)) = (next_s.trim().parse::<usize>(), last_s.trim().parse::<usize>())
+    {
+        let start = if is_skip { next.saturating_add(1) } else { next };
+        for i in start..=last {
+            let patch_path = git_path_in_repo(engine, &format!("rebase-apply/{i:04}"));
+            if let Ok(patch) = read_text_long_path(&patch_path) {
+                for line in patch.lines() {
+                    if let Some(p) = line
+                        .strip_prefix("+++ b/")
+                        .or_else(|| line.strip_prefix("rename to "))
+                        .or_else(|| line.strip_prefix("copy to "))
+                    {
+                        let p = p.trim();
+                        if !p.is_empty() && p != "/dev/null" {
+                            extra_paths.push(p.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (oids, extra_paths)
+}
+
 pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
+    let (remaining_oids, extra_paths) = collect_pending_rebase_steps(engine, false);
+    engine.check_rebase_resume_ignored_file_conflicts(&remaining_oids, &extra_paths, false)?;
     let mut cmd = base_command(engine.git_binary());
     if let Some(ch) = saved_comment_char(engine) {
         cmd.args(["-c", &format!("core.commentChar={ch}")]);
@@ -389,6 +518,8 @@ pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
 }
 
 pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
+    let (remaining_oids, extra_paths) = collect_pending_rebase_steps(engine, true);
+    engine.check_rebase_resume_ignored_file_conflicts(&remaining_oids, &extra_paths, true)?;
     let mut cmd = base_command(engine.git_binary());
     if let Some(ch) = saved_comment_char(engine) {
         cmd.args(["-c", &format!("core.commentChar={ch}")]);
@@ -400,6 +531,14 @@ pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
 }
 
 pub fn rebase_abort(engine: &GitEngine) -> Result<String> {
+    let orig_head = read_text_long_path(&git_path_in_repo(engine, "rebase-merge/orig-head"))
+        .or_else(|_| read_text_long_path(&git_path_in_repo(engine, "rebase-apply/orig-head")))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref orig) = orig_head {
+        engine.check_rebase_abort_ignored_file_conflicts(orig)?;
+    }
     #[cfg(target_os = "windows")]
     return engine.run_git(&["-c", "core.longpaths=true", "rebase", "--abort"]);
     #[cfg(not(target_os = "windows"))]
@@ -710,6 +849,110 @@ mod tests {
         assert!(!engine.git_dir().join("rebase-merge").exists());
 
         let _ = std::fs::remove_dir_all(&plan_dir);
+        let _ = std::fs::remove_dir_all(engine.repo_path);
+    }
+
+    #[test]
+    fn ignored_file_created_during_rebase_edit_is_protected_by_continue_skip_and_abort() {
+        let engine = repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("old_dir")).unwrap();
+        std::fs::write(engine.repo_path.join("old_dir/keep.txt"), "keep\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base edit guard", false, false).unwrap();
+        let base_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // C1: edit pause commit
+        std::fs::write(engine.repo_path.join("step1.txt"), "step1\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("c1 edit stop", false, false).unwrap();
+
+        // C2: adds tracked `secret.env` AND `old_dir/relocated.env`
+        std::fs::write(engine.repo_path.join("secret.env"), "FROM_C2\n").unwrap();
+        std::fs::write(engine.repo_path.join("old_dir/relocated.env"), "FROM_C2_OLD\n").unwrap();
+        engine
+            .run_git(&["add", "-f", "secret.env", "old_dir/relocated.env"])
+            .unwrap();
+        engine.commit("c2 add secret files", false, false).unwrap();
+
+        let mut plan = plan_interactive_rebase(&engine, &base_oid).unwrap();
+        assert_eq!(plan.len(), 2);
+        plan[0].action = RebaseAction::Edit;
+        execute_interactive_rebase(&engine, &base_oid, &plan).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+        assert!(!engine.repo_path.join("secret.env").exists());
+
+        // While paused at Edit (C1), user creates ignored `secret.env` on disk.
+        std::fs::write(engine.repo_path.join("secret.env"), "EDIT_LOCAL_KEEP\n").unwrap();
+
+        let legacy = engine.clone().with_legacy_merge_guard_for_test();
+        for (label, eng) in [("default", &engine), ("legacy-2.34", &legacy)] {
+            let err_cont =
+                rebase_continue(eng).expect_err(&format!("{label}: rebase_continue must protect secret.env"));
+            assert!(
+                err_cont.to_string().contains("secret.env"),
+                "{label} cont: {err_cont}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+                "EDIT_LOCAL_KEEP\n"
+            );
+
+            let err_skip =
+                rebase_skip(eng).expect_err(&format!("{label}: rebase_skip must protect secret.env"));
+            assert!(
+                err_skip.to_string().contains("secret.env"),
+                "{label} skip: {err_skip}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+                "EDIT_LOCAL_KEEP\n"
+            );
+
+            let err_abort =
+                rebase_abort(eng).expect_err(&format!("{label}: rebase_abort must protect secret.env"));
+            assert!(
+                err_abort.to_string().contains("secret.env"),
+                "{label} abort: {err_abort}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+                "EDIT_LOCAL_KEEP\n"
+            );
+        }
+
+        // Also test directory-rename relocation during Edit: user moves `old_dir -> new_dir` in the
+        // index during Edit, removes `secret.env`, creates ignored `new_dir/relocated.env`, and
+        // tries `rebase_continue` -> C2's `old_dir/relocated.env` would relocate to `new_dir/relocated.env`!
+        std::fs::remove_file(engine.repo_path.join("secret.env")).unwrap();
+        engine.run_git(&["mv", "old_dir", "new_dir"]).unwrap();
+        std::fs::write(
+            engine.repo_path.join("new_dir/relocated.env"),
+            "EDIT_RENAMED_KEEP\n",
+        )
+        .unwrap();
+        for (label, eng) in [("default", &engine), ("legacy-2.34", &legacy)] {
+            let err_cont = rebase_continue(eng).expect_err(&format!(
+                "{label}: rebase_continue must protect dir-rename-relocated new_dir/relocated.env"
+            ));
+            assert!(
+                err_cont.to_string().contains("new_dir/relocated.env"),
+                "{label} dir-rename cont: {err_cont}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("new_dir/relocated.env")).unwrap(),
+                "EDIT_RENAMED_KEEP\n"
+            );
+        }
+
+        // Verify real `.git/index` was NOT corrupted by `rebase_continue`'s TempObjDir index commit!
+        let fsck = engine.run_git(&["fsck", "--full"]).unwrap();
+        assert!(!fsck.contains("invalid sha1 pointer"), "fsck: {fsck}");
+
+        // Once the ignored file is moved out of the way, abort succeeds cleanly.
+        std::fs::remove_file(engine.repo_path.join("new_dir/relocated.env")).unwrap();
+        rebase_abort(&engine).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
         let _ = std::fs::remove_dir_all(engine.repo_path);
     }
 }

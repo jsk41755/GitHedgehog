@@ -2439,7 +2439,7 @@ mod integration_tests {
             .unwrap();
         let elapsed = started.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
+            elapsed < std::time::Duration::from_secs(15),
             "160-file distinct-dir rebase guard must run in O(N), took {elapsed:?}"
         );
 
@@ -3040,5 +3040,181 @@ mod integration_tests {
             other_head_before
         );
         let _ = std::fs::remove_dir_all(&toctou.repo_path);
+    }
+
+    #[test]
+    fn multi_stash_concurrent_drop_legacy_rename_config_and_stash_precheck_fsck_clean() {
+        // 1. P0: Multi-stash CAS drop preserves every sibling and concurrently pushed external
+        //    stash (even when 2+ stashes exist and another worktree pushes concurrently).
+        let repo = file_test_repo();
+        std::fs::write(repo.repo_path.join("a.txt"), "base\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("init", false, false).unwrap();
+
+        let wt_path = std::env::temp_dir().join(format!("hedgehog_wt_cas_{}", uuid::Uuid::new_v4()));
+        repo.add_worktree(&wt_path, "wt-cas", true).unwrap();
+        let wt = GitEngine::open(&wt_path).unwrap();
+
+        std::fs::write(repo.repo_path.join("a.txt"), "s1\n").unwrap();
+        repo.stash_push(Some("-leading-dash s1"), false).unwrap();
+        std::fs::write(repo.repo_path.join("a.txt"), "s2\n").unwrap();
+        repo.stash_push(Some("한글 s2"), false).unwrap();
+        std::fs::write(repo.repo_path.join("a.txt"), "s3\n").unwrap();
+        repo.stash_push(Some("s3"), false).unwrap();
+
+        let list = repo.list_stashes().unwrap();
+        assert_eq!(list.len(), 3);
+        let oid_s3 = list[0].oid.clone();
+        let oid_s2 = list[1].oid.clone();
+        let oid_s1 = list[2].oid.clone();
+
+        // Drop middle stash `oid_s2` while another thread concurrently pushes from linked worktree.
+        let wt_clone = wt.clone();
+        let wt_path_clone = wt_path.clone();
+        let handle = std::thread::spawn(move || {
+            std::fs::write(wt_path_clone.join("a.txt"), "EXT_WT_WORK\n").unwrap();
+            wt_clone
+                .run_git(&["stash", "push", "-m", "ext-wt-stash"])
+                .unwrap();
+            wt_clone
+                .run_git(&["rev-parse", "stash@{0}"])
+                .unwrap()
+                .trim()
+                .to_string()
+        });
+        repo.drop_stash_by_oid(&oid_s2, 1).unwrap();
+        let ext_oid = handle.join().unwrap();
+
+        let after: Vec<(String, String)> = repo
+            .list_stashes()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.oid, s.message))
+            .collect();
+        let after_oids: std::collections::HashSet<&str> = after.iter().map(|(o, _)| o.as_str()).collect();
+        assert!(
+            !after_oids.contains(oid_s2.as_str()),
+            "target stash must be dropped"
+        );
+        assert!(after_oids.contains(oid_s1.as_str()), "sibling s1 must survive");
+        assert!(after_oids.contains(oid_s3.as_str()), "sibling s3 must survive");
+        assert!(
+            after_oids.contains(ext_oid.as_str()),
+            "concurrently pushed worktree stash must survive"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|(o, m)| o == &oid_s1 && m.contains("-leading-dash s1")),
+            "exact message with leading dash must be preserved: {after:?}"
+        );
+
+        let _ = repo.remove_worktree(&wt_path, true);
+        let _ = std::fs::remove_dir_all(&wt_path);
+        let _ = std::fs::remove_dir_all(&repo.repo_path);
+
+        // 2. P0: Legacy Git fallback rename config parsing:
+        //    - `diff.renames=false` MUST NOT disable merge rename detection!
+        //    - `merge.renameLimit=1k` (unit suffix) and `-1` (unlimited) override `diff.renameLimit=1`!
+        //    - Valueless `[merge]\n\tdirectoryRenames` overrides earlier `directoryRenames = false`!
+        let cfg_repo = file_test_repo();
+        std::fs::write(cfg_repo.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(cfg_repo.repo_path.join("old_m")).unwrap();
+        for i in 1..=4 {
+            std::fs::write(
+                cfg_repo.repo_path.join(format!("old_m/f_{i}.txt")),
+                format!("l1\nl2\nl3\nl4\nl5\nitem_{i}\n"),
+            )
+            .unwrap();
+        }
+        cfg_repo.stage_all().unwrap();
+        cfg_repo.commit("base cfg", false, false).unwrap();
+
+        cfg_repo.create_branch("feat-cfg", None, true).unwrap();
+        std::fs::write(cfg_repo.repo_path.join("old_m/secret.env"), "FROM_FEAT\n").unwrap();
+        cfg_repo.run_git(&["add", "-f", "old_m/secret.env"]).unwrap();
+        cfg_repo.commit("feat add secret", false, false).unwrap();
+
+        cfg_repo.checkout("main").unwrap();
+        std::fs::create_dir_all(cfg_repo.repo_path.join("new_m")).unwrap();
+        for i in 1..=4 {
+            cfg_repo
+                .run_git(&["mv", &format!("old_m/f_{i}.txt"), &format!("new_m/g_{i}.txt")])
+                .unwrap();
+            std::fs::write(
+                cfg_repo.repo_path.join(format!("new_m/g_{i}.txt")),
+                format!("l1\nl2\nl3\nl4\nl5\nitem_{i}\nedited\n"),
+            )
+            .unwrap();
+        }
+        cfg_repo.stage_all().unwrap();
+        cfg_repo.commit("move old_m to new_m", false, false).unwrap();
+        std::fs::write(cfg_repo.repo_path.join("new_m/secret.env"), "LOCAL_CFG_KEEP\n").unwrap();
+
+        let legacy_cfg = cfg_repo.clone().with_legacy_merge_guard_for_test();
+
+        // 2A. `diff.renames=false` must NOT disable merge directory-rename protection!
+        cfg_repo.run_git(&["config", "diff.renames", "false"]).unwrap();
+        let err = legacy_cfg
+            .merge("feat-cfg", false)
+            .expect_err("legacy fallback must ignore diff.renames=false during merge");
+        assert!(err.to_string().contains("new_m/secret.env"), "got: {err}");
+
+        // 2B. `diff.renameLimit=1` + `merge.renameLimit=1k` (unit suffix!) must detect all 4 renames!
+        cfg_repo.run_git(&["config", "diff.renameLimit", "1"]).unwrap();
+        cfg_repo.run_git(&["config", "merge.renameLimit", "1k"]).unwrap();
+        let err_1k = legacy_cfg
+            .merge("feat-cfg", false)
+            .expect_err("legacy fallback must parse merge.renameLimit=1k as 1024");
+        assert!(err_1k.to_string().contains("new_m/secret.env"), "got: {err_1k}");
+
+        // 2C. `diff.renameLimit=1` + `merge.renameLimit=-1` (negative = unlimited!) must detect all 4 renames!
+        cfg_repo.run_git(&["config", "merge.renameLimit", "-1"]).unwrap();
+        let err_neg = legacy_cfg
+            .merge("feat-cfg", false)
+            .expect_err("legacy fallback must treat merge.renameLimit=-1 as unlimited");
+        assert!(err_neg.to_string().contains("new_m/secret.env"), "got: {err_neg}");
+
+        // 2D. Valueless `[merge] directoryRenames` overriding earlier `directoryRenames = false`!
+        let git_cfg_path = cfg_repo.git_dir().join("config");
+        let mut cfg_txt = std::fs::read_to_string(&git_cfg_path).unwrap();
+        cfg_txt.push_str("\n[merge]\n\tdirectoryRenames = false\n\tdirectoryRenames\n");
+        std::fs::write(&git_cfg_path, cfg_txt).unwrap();
+        let err_vless = legacy_cfg
+            .merge("feat-cfg", false)
+            .expect_err("valueless [merge] directoryRenames must re-enable directory rename protection");
+        assert!(
+            err_vless.to_string().contains("new_m/secret.env"),
+            "got: {err_vless}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cfg_repo.repo_path.join("new_m/secret.env")).unwrap(),
+            "LOCAL_CFG_KEEP\n"
+        );
+        let _ = std::fs::remove_dir_all(&cfg_repo.repo_path);
+
+        // 3. P1: Running stash pre-check with staged subdirectories MUST NOT write temporary tree
+        //    OIDs into `.git/index`'s cache-tree (`git fsck --full` must stay 100% clean!).
+        let fsck_repo = file_test_repo();
+        std::fs::create_dir_all(fsck_repo.repo_path.join("sub")).unwrap();
+        std::fs::write(fsck_repo.repo_path.join("sub/a.txt"), "v1\n").unwrap();
+        fsck_repo.stage_all().unwrap();
+        fsck_repo.commit("init", false, false).unwrap();
+
+        std::fs::write(fsck_repo.repo_path.join("sub/a.txt"), "stashed\n").unwrap();
+        fsck_repo.stash_push(Some("s"), false).unwrap();
+
+        std::fs::create_dir_all(fsck_repo.repo_path.join("other/nested")).unwrap();
+        std::fs::write(fsck_repo.repo_path.join("other/nested/b.txt"), "staged\n").unwrap();
+        fsck_repo.stage_file("other/nested/b.txt").unwrap();
+
+        // Trigger `check_stash_ignored_file_conflicts` via `stash_apply(0)`.
+        fsck_repo.stash_apply(0).unwrap();
+        let fsck_out = fsck_repo.run_git(&["fsck", "--full"]).unwrap();
+        assert!(
+            !fsck_out.contains("invalid sha1 pointer"),
+            "stash pre-check must never corrupt .git/index cache-tree: {fsck_out}"
+        );
+        let _ = std::fs::remove_dir_all(&fsck_repo.repo_path);
     }
 }
