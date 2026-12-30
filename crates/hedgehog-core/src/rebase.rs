@@ -51,7 +51,7 @@ pub fn plan_interactive_rebase(engine: &GitEngine, onto_ref: &str) -> Result<Vec
     Ok(items)
 }
 
-fn validate_plan(engine: &GitEngine, onto: &str, items: &[RebaseTodoItem]) -> Result<bool> {
+fn validate_plan(engine: &GitEngine, onto: &str, items: &[RebaseTodoItem]) -> Result<Vec<String>> {
     if engine.detect_repo_state() != RepoState::Clean {
         return Err(HedgehogError::InvalidOperation(
             "Finish the current Git operation first".into(),
@@ -67,10 +67,6 @@ fn validate_plan(engine: &GitEngine, onto: &str, items: &[RebaseTodoItem]) -> Re
             "History changed. Reopen the rebase plan.".into(),
         ));
     }
-    let reordered = current
-        .iter()
-        .map(|item| item.oid.as_str())
-        .ne(items.iter().map(|item| item.oid.as_str()));
     let mut has_previous = false;
     for item in items {
         match item.action {
@@ -96,7 +92,7 @@ fn validate_plan(engine: &GitEngine, onto: &str, items: &[RebaseTodoItem]) -> Re
     if !has_previous {
         return Err(HedgehogError::InvalidOperation("Keep at least one commit".into()));
     }
-    Ok(reordered)
+    Ok(current.into_iter().map(|item| item.oid).collect())
 }
 
 // Git invokes these fixed shell commands using its own shell on all platforms,
@@ -177,10 +173,10 @@ pub fn execute_interactive_rebase_for_head(
         &format!("{onto_ref}^{{commit}}"),
     ])?;
     let onto = base.trim();
-    let reordered = validate_plan(engine, onto, items)?;
-    // Guard untracked/ignored local files BEFORE starting `git rebase -i`, since moving to
-    // `onto` and replaying commits (including Squash/Drop) can overwrite or delete them.
-    engine.check_rebase_onto_ignored_file_conflicts_ex(onto, None, false, reordered)?;
+    let original_oids = validate_plan(engine, onto, items)?;
+    // Guard untracked/ignored local files BEFORE starting `git rebase -i`, including when
+    // folder-move commits are Dropped or reordered (triggering forward or reverse directory renames).
+    engine.check_interactive_rebase_plan_ignored_file_conflicts(onto, &original_oids, items)?;
     let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
     let path = std::env::temp_dir().join(format!("hhr_{short_id}"));
     let builder = std::fs::DirBuilder::new();

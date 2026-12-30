@@ -2324,6 +2324,305 @@ impl GitEngine {
         self.check_untracked_conflicts_for_paths(raw_paths.split('\0').filter(|p| !p.is_empty()))
     }
 
+    /// Guards an interactive rebase plan (`onto`, `original_oids`, `items`) against overwriting
+    /// or deleting untracked/ignored local files — including when folder-move commits are
+    /// `Drop`ped or reordered (triggering forward OR reverse directory-rename placement during
+    /// replay). Uses exact step-by-step `git merge-tree --write-tree` simulation on Git 2.38+
+    /// and a per-commit forward/reverse directory-rename fallback on older Git (< 2.38).
+    pub(crate) fn check_interactive_rebase_plan_ignored_file_conflicts(
+        &self,
+        onto_rev: &str,
+        original_oids: &[String],
+        items: &[crate::models::RebaseTodoItem],
+    ) -> Result<()> {
+        let has_drop = items
+            .iter()
+            .any(|item| item.action == crate::models::RebaseAction::Drop);
+        let reordered = original_oids
+            .iter()
+            .map(String::as_str)
+            .ne(items.iter().map(|item| item.oid.as_str()));
+
+        // Run standard direct + onto-vs-HEAD checks first.
+        self.check_rebase_onto_ignored_file_conflicts_ex(onto_rev, None, false, false)?;
+
+        if !has_drop && !reordered {
+            return Ok(());
+        }
+
+        let Ok(onto_oid_raw) = self.run_git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{onto_rev}^{{commit}}"),
+        ]) else {
+            return Ok(());
+        };
+        let onto_oid = onto_oid_raw.trim();
+        let kept_oids: Vec<&str> = items
+            .iter()
+            .filter(|item| item.action != crate::models::RebaseAction::Drop)
+            .map(|item| item.oid.as_str())
+            .collect();
+        if kept_oids.is_empty() {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        let skip_merge_tree = self.force_legacy_merge_guard;
+        #[cfg(not(test))]
+        let skip_merge_tree = false;
+
+        // 1. Exact step-by-step in-memory simulation via `git merge-tree --write-tree` (Git 2.38+)
+        //    using an isolated temporary `GIT_OBJECT_DIRECTORY` so real `.git/objects` stays
+        //    100% untouched while `commit-tree` wraps each intermediate tree for multi-step replays.
+        if !skip_merge_tree {
+            struct TempObjDir(PathBuf);
+            impl Drop for TempObjDir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let sim_dir = std::env::temp_dir().join(format!("hh_sim_{}", uuid::Uuid::new_v4().simple()));
+            let _sim_guard = std::fs::create_dir_all(&sim_dir)
+                .ok()
+                .map(|()| TempObjDir(sim_dir.clone()));
+            let real_objects = self.git_common_dir.join("objects");
+            let alt_sep = if cfg!(target_os = "windows") { ';' } else { ':' };
+            let alt_objects_str = real_objects.to_string_lossy();
+            let alt_env_val = if alt_objects_str.contains(alt_sep) {
+                format!("\"{alt_objects_str}\"")
+            } else {
+                alt_objects_str.into_owned()
+            };
+
+            let mut cur_commit = onto_oid.to_string();
+            let mut cur_tree = onto_oid.to_string();
+            let mut sim_paths = std::collections::HashSet::new();
+            let mut all_simulated = _sim_guard.is_some();
+
+            if all_simulated {
+                for (step_idx, &commit_oid) in kept_oids.iter().enumerate() {
+                    let Ok(parent_raw) = self.run_git(&[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        "--end-of-options",
+                        &format!("{commit_oid}^1^{{commit}}"),
+                    ]) else {
+                        all_simulated = false;
+                        break;
+                    };
+                    let parent_oid = parent_raw.trim();
+                    let mut cmd = base_command(self.git_binary());
+                    cmd.current_dir(&self.repo_path)
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .env("GIT_OBJECT_DIRECTORY", &sim_dir)
+                        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
+                        .args([
+                            "merge-tree",
+                            "--write-tree",
+                            "--no-messages",
+                            &format!("--merge-base={parent_oid}"),
+                            &cur_commit,
+                            commit_oid,
+                        ]);
+                    let Ok(output) = cmd.output() else {
+                        all_simulated = false;
+                        break;
+                    };
+                    let code = output.status.code().unwrap_or(2);
+                    if code > 1 {
+                        all_simulated = false;
+                        break;
+                    }
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let Some(next_tree) = stdout.lines().next().map(str::trim) else {
+                        all_simulated = false;
+                        break;
+                    };
+                    if !(next_tree.len() == 40 || next_tree.len() == 64)
+                        || !next_tree.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        all_simulated = false;
+                        break;
+                    }
+                    let mut diff_cmd = base_command(self.git_binary());
+                    diff_cmd
+                        .current_dir(&self.repo_path)
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .env("GIT_OBJECT_DIRECTORY", &sim_dir)
+                        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
+                        .args([
+                            "diff-tree",
+                            "-r",
+                            "--no-commit-id",
+                            "--name-only",
+                            "--diff-filter=ACMRT",
+                            "-z",
+                            &cur_tree,
+                            next_tree,
+                            "--",
+                        ]);
+                    let Ok(delta) = exec_checked(diff_cmd, "git diff-tree") else {
+                        all_simulated = false;
+                        break;
+                    };
+                    sim_paths.extend(delta.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
+                    cur_tree = next_tree.to_string();
+
+                    // Wrap `next_tree` in an ephemeral commit inside `sim_dir` for the next step.
+                    if step_idx + 1 < kept_oids.len() {
+                        let mut ct_cmd = base_command(self.git_binary());
+                        ct_cmd
+                            .current_dir(&self.repo_path)
+                            .env("GIT_TERMINAL_PROMPT", "0")
+                            .env("GIT_OBJECT_DIRECTORY", &sim_dir)
+                            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
+                            .args([
+                                "-c",
+                                "commit.gpgSign=false",
+                                "-c",
+                                "user.name=GitHedgehog",
+                                "-c",
+                                "user.email=sim@local",
+                                "commit-tree",
+                                &cur_tree,
+                                "-p",
+                                &cur_commit,
+                                "-m",
+                                "sim",
+                            ]);
+                        let Ok(next_commit) = exec_checked(ct_cmd, "git commit-tree") else {
+                            all_simulated = false;
+                            break;
+                        };
+                        cur_commit = next_commit.trim().to_string();
+                    }
+                }
+            }
+
+            if !sim_paths.is_empty() {
+                self.check_untracked_conflicts_for_paths(sim_paths.iter().map(String::as_str))?;
+            }
+            if all_simulated {
+                return Ok(());
+            }
+        }
+
+        // 2. Universal Git 2.20+ fallback when `merge-tree --write-tree` is unsupported (e.g. Git 2.34.1):
+        //    For every kept commit `K`:
+        //      - commits originally before `K` that are Dropped or moved AFTER `K` act in REVERSE
+        //        (`new_dir -> old_dir`) when `K` is replayed without them;
+        //      - commits originally after `K` that are moved BEFORE `K` act in FORWARD
+        //        (`old_dir -> new_dir`) when `K` is replayed after them.
+        let range = format!("{onto_oid}..HEAD");
+        let per_commit_raw = self.run_git_with_full_renames(&[
+            "log",
+            "--no-show-signature",
+            "--format=HEDGEHOG_COMMIT:%H%x00",
+            "--name-status",
+            "-M",
+            "-z",
+            &range,
+            "--",
+        ])?;
+        let per_commit = parse_per_commit_name_status_z(&per_commit_raw);
+
+        let orig_pos: HashMap<&str, usize> = original_oids
+            .iter()
+            .enumerate()
+            .map(|(idx, oid)| (oid.as_str(), idx))
+            .collect();
+        let new_pos: HashMap<&str, usize> = kept_oids
+            .iter()
+            .enumerate()
+            .map(|(idx, &oid)| (oid, idx))
+            .collect();
+
+        // Lazily resolve forward/reverse directory renames only for commits that actually move dirs.
+        let mut fwd_cache: HashMap<&str, HashMap<String, String>> = HashMap::new();
+        let mut rev_cache: HashMap<&str, HashMap<String, String>> = HashMap::new();
+        let mut projected = std::collections::HashSet::new();
+
+        for (k_new_idx, &k_oid) in kept_oids.iter().enumerate() {
+            let Some(&k_orig_idx) = orig_pos.get(k_oid) else {
+                continue;
+            };
+            let Some(k_ns) = per_commit.get(k_oid) else {
+                continue;
+            };
+            if k_ns.added_paths.is_empty() {
+                continue;
+            }
+
+            let mut active_rev: HashMap<String, String> = HashMap::new();
+            let mut active_fwd: HashMap<String, String> = HashMap::new();
+
+            for (c_orig_idx, c_oid_owned) in original_oids.iter().enumerate() {
+                let c_oid = c_oid_owned.as_str();
+                let Some(c_ns) = per_commit.get(c_oid) else {
+                    continue;
+                };
+                if c_ns.dir_move_counts.is_empty() {
+                    continue;
+                }
+                let c_new_idx = new_pos.get(c_oid).copied();
+
+                // Originally before K, now dropped or moved after K -> reverse dir rename applies to K!
+                if c_orig_idx < k_orig_idx && c_new_idx.is_none_or(|pos| pos > k_new_idx) {
+                    if !rev_cache.contains_key(c_oid) {
+                        let parent_ref = format!("{c_oid}^1");
+                        let rev_counts = invert_dir_move_counts(&c_ns.dir_move_counts);
+                        let resolved = if self
+                            .run_git(&[
+                                "rev-parse",
+                                "--verify",
+                                "--quiet",
+                                "--end-of-options",
+                                &format!("{parent_ref}^{{commit}}"),
+                            ])
+                            .is_ok()
+                        {
+                            self.resolve_dir_renames(&rev_counts, DestTreeSpec::Rev(&parent_ref))?
+                        } else {
+                            HashMap::new()
+                        };
+                        rev_cache.insert(c_oid, resolved);
+                    }
+                    if let Some(map) = rev_cache.get(c_oid) {
+                        for (src, dst) in map {
+                            active_rev.insert(src.clone(), dst.clone());
+                        }
+                    }
+                }
+
+                // Originally after K, now moved before K -> forward dir rename applies to K!
+                if c_orig_idx > k_orig_idx && c_new_idx.is_some_and(|pos| pos < k_new_idx) {
+                    if !fwd_cache.contains_key(c_oid) {
+                        let resolved =
+                            self.resolve_dir_renames(&c_ns.dir_move_counts, DestTreeSpec::Rev(c_oid))?;
+                        fwd_cache.insert(c_oid, resolved);
+                    }
+                    if let Some(map) = fwd_cache.get(c_oid) {
+                        for (src, dst) in map {
+                            active_fwd.insert(src.clone(), dst.clone());
+                        }
+                    }
+                }
+            }
+
+            project_paths_through_dir_renames(&k_ns.added_paths, &active_rev, &mut projected);
+            project_paths_through_dir_renames(&k_ns.added_paths, &active_fwd, &mut projected);
+        }
+
+        if !projected.is_empty() {
+            self.check_untracked_conflicts_for_paths(projected.iter().map(String::as_str))?;
+        }
+        Ok(())
+    }
+
     /// Guards `git rebase` (both non-interactive Pull Rebase and Interactive Rebase) against
     /// overwriting or deleting untracked/ignored local files when moving `HEAD` onto `onto_rev`,
     /// replaying every commit in `<range_base>..HEAD`, or synthesizing paths via directory-rename
@@ -2422,11 +2721,8 @@ impl GitEngine {
                 // Only project local commits through local directory renames when an interactive
                 // rebase actually reorders commits; non-reordering rebases replay in original order.
                 if commits_reordered && !local_ns.dir_move_counts.is_empty() {
-                    let local_dir_renames = self.resolve_dir_renames(
-                        &local_ns.dir_move_counts,
-                        &local_ns.added_paths,
-                        DestTreeSpec::Rev("HEAD"),
-                    )?;
+                    let local_dir_renames =
+                        self.resolve_dir_renames(&local_ns.dir_move_counts, DestTreeSpec::Rev("HEAD"))?;
                     project_paths_through_dir_renames(
                         &local_ns.added_paths,
                         &local_dir_renames,
@@ -2447,22 +2743,16 @@ impl GitEngine {
                         "--",
                     ])?;
                     let onto_parsed = parse_name_status_z(&onto_raw_ns);
-                    let onto_dir_renames = self.resolve_dir_renames(
-                        &onto_parsed.dir_move_counts,
-                        &onto_parsed.added_paths,
-                        DestTreeSpec::Rev(onto_oid),
-                    )?;
+                    let onto_dir_renames =
+                        self.resolve_dir_renames(&onto_parsed.dir_move_counts, DestTreeSpec::Rev(onto_oid))?;
                     project_paths_through_dir_renames(
                         &local_ns.added_paths,
                         &onto_dir_renames,
                         &mut candidates,
                     );
                     if !local_ns.dir_move_counts.is_empty() {
-                        let local_dir_renames = self.resolve_dir_renames(
-                            &local_ns.dir_move_counts,
-                            &local_ns.added_paths,
-                            DestTreeSpec::Rev("HEAD"),
-                        )?;
+                        let local_dir_renames =
+                            self.resolve_dir_renames(&local_ns.dir_move_counts, DestTreeSpec::Rev("HEAD"))?;
                         project_paths_through_dir_renames(
                             &onto_parsed.added_paths,
                             &local_dir_renames,
@@ -2641,16 +2931,10 @@ impl GitEngine {
         let head_parsed = parse_name_status_z(&head_ns);
         let other_parsed = parse_name_status_z(&other_ns);
 
-        let head_dir_renames = self.resolve_dir_renames(
-            &head_parsed.dir_move_counts,
-            &head_parsed.added_paths,
-            DestTreeSpec::Rev("HEAD"),
-        )?;
-        let other_dir_renames = self.resolve_dir_renames(
-            &other_parsed.dir_move_counts,
-            &other_parsed.added_paths,
-            DestTreeSpec::Rev(other_oid),
-        )?;
+        let head_dir_renames =
+            self.resolve_dir_renames(&head_parsed.dir_move_counts, DestTreeSpec::Rev("HEAD"))?;
+        let other_dir_renames =
+            self.resolve_dir_renames(&other_parsed.dir_move_counts, DestTreeSpec::Rev(other_oid))?;
 
         let mut projected = std::collections::HashSet::new();
         project_paths_through_dir_renames(&other_parsed.added_paths, &head_dir_renames, &mut projected);
@@ -2691,23 +2975,36 @@ impl GitEngine {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// Validates raw directory move counts against Git's majority + surviving-file heuristic:
-    /// a directory `old_dir` is mapped to `best_new_dir` only when `best_new_dir` is the strict
-    /// majority target (`best_count * 2 > total_moved`) AND strictly exceeds the number of
-    /// non-newly-added tracked files still remaining in `old_dir` in `dest`.
+    /// Validates raw directory move counts against Git `ort`'s exact plurality + emptied-source
+    /// heuristic: a directory `old_dir` is mapped to `best_new_dir` iff:
+    ///   1. `best_new_dir` has a strict unique plurality among moved destinations
+    ///      (`best_count > second_best_count` — matching split moves like 2->d1, 1->d2, 1->d3
+    ///      while rejecting ties such as 1->d1, 1->d2 or 320 files moved to 320 distinct dirs), AND
+    ///   2. `old_dir` no longer has any tracked files remaining in `dest` (for repo root `""`,
+    ///      no tracked files remain outside `best_new_dir/`).
     fn resolve_dir_renames(
         &self,
         dir_move_counts: &HashMap<String, HashMap<String, usize>>,
-        added_paths: &std::collections::HashSet<String>,
         dest: DestTreeSpec<'_>,
     ) -> Result<HashMap<String, String>> {
-        let mut candidates: HashMap<&str, (&str, usize)> = HashMap::new();
+        let mut candidates: HashMap<&str, &str> = HashMap::new();
         for (old_dir, targets) in dir_move_counts {
-            let total_moved: usize = targets.values().sum();
-            if let Some((best_new, &best_count)) = targets.iter().max_by_key(|&(_, count)| *count)
-                && best_count.saturating_mul(2) > total_moved
+            let mut best_new: Option<&str> = None;
+            let mut best_count: usize = 0;
+            let mut second_best: usize = 0;
+            for (dst, &count) in targets {
+                if count > best_count {
+                    second_best = best_count;
+                    best_count = count;
+                    best_new = Some(dst.as_str());
+                } else if count > second_best {
+                    second_best = count;
+                }
+            }
+            if let Some(winner) = best_new
+                && best_count > second_best
             {
-                candidates.insert(old_dir.as_str(), (best_new.as_str(), best_count));
+                candidates.insert(old_dir.as_str(), winner);
             }
         }
         if candidates.is_empty() {
@@ -2732,29 +3029,30 @@ impl GitEngine {
             }
         };
 
-        let mut stayed: HashMap<&str, usize> = HashMap::new();
+        let mut still_present: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let root_winner = candidates.get("").copied();
         for file in raw_tree.split('\0').filter(|p| !p.is_empty()) {
-            if added_paths.contains(file) {
-                continue;
-            }
-            if candidates.contains_key("") {
-                *stayed.entry("").or_insert(0) += 1;
+            if let Some(rw) = root_winner {
+                let under_winner = !rw.is_empty()
+                    && (file == rw || (file.starts_with(rw) && file.as_bytes().get(rw.len()) == Some(&b'/')));
+                if !under_winner {
+                    still_present.insert("");
+                }
             }
             let mut split_pos = file.rfind('/');
             while let Some(pos) = split_pos {
                 let dir = &file[..pos];
                 if let Some((&k, _)) = candidates.get_key_value(dir) {
-                    *stayed.entry(k).or_insert(0) += 1;
+                    still_present.insert(k);
                 }
                 split_pos = dir.rfind('/');
             }
         }
 
         let mut resolved = HashMap::with_capacity(candidates.len());
-        for (old_dir, (best_new, best_count)) in candidates {
-            let remaining = stayed.get(old_dir).copied().unwrap_or(0);
-            if best_count > remaining {
-                resolved.insert(old_dir.to_string(), best_new.to_string());
+        for (old_dir, winner) in candidates {
+            if !still_present.contains(old_dir) {
+                resolved.insert(old_dir.to_string(), winner.to_string());
             }
         }
         Ok(resolved)
@@ -2810,11 +3108,8 @@ impl GitEngine {
         // single moves AND chained moves (`dir_a -> dir_b` committed + `dir_b -> dir_c` staged)
         // in one shot, and we also compose `stash^1..HEAD` with `HEAD..INDEX` for double moves
         // where intermediate edits reduced direct `stash^1..INDEX` similarity.
-        let stash_dir_renames = self.resolve_dir_renames(
-            &stash_parsed.dir_move_counts,
-            &stash_parsed.added_paths,
-            DestTreeSpec::Rev(stash_oid),
-        )?;
+        let stash_dir_renames =
+            self.resolve_dir_renames(&stash_parsed.dir_move_counts, DestTreeSpec::Rev(stash_oid))?;
         let index_vs_base_raw = self.run_git_with_full_renames(&[
             "diff",
             "--cached",
@@ -2825,11 +3120,8 @@ impl GitEngine {
             "--",
         ])?;
         let index_parsed = parse_name_status_z(&index_vs_base_raw);
-        let mut index_dir_renames = self.resolve_dir_renames(
-            &index_parsed.dir_move_counts,
-            &index_parsed.added_paths,
-            DestTreeSpec::Index,
-        )?;
+        let mut index_dir_renames =
+            self.resolve_dir_renames(&index_parsed.dir_move_counts, DestTreeSpec::Index)?;
 
         if self
             .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
@@ -2856,16 +3148,10 @@ impl GitEngine {
             let head_parsed = parse_name_status_z(&head_vs_base_raw);
             let staged_parsed = parse_name_status_z(&staged_vs_head_raw);
             if !head_parsed.dir_move_counts.is_empty() && !staged_parsed.dir_move_counts.is_empty() {
-                let head_dir_renames = self.resolve_dir_renames(
-                    &head_parsed.dir_move_counts,
-                    &head_parsed.added_paths,
-                    DestTreeSpec::Rev("HEAD"),
-                )?;
-                let staged_dir_renames = self.resolve_dir_renames(
-                    &staged_parsed.dir_move_counts,
-                    &staged_parsed.added_paths,
-                    DestTreeSpec::Index,
-                )?;
+                let head_dir_renames =
+                    self.resolve_dir_renames(&head_parsed.dir_move_counts, DestTreeSpec::Rev("HEAD"))?;
+                let staged_dir_renames =
+                    self.resolve_dir_renames(&staged_parsed.dir_move_counts, DestTreeSpec::Index)?;
                 for (old_dir, final_dir) in compose_dir_renames(&head_dir_renames, &staged_dir_renames) {
                     index_dir_renames.entry(old_dir).or_insert(final_dir);
                 }
@@ -4407,6 +4693,78 @@ fn parse_name_status_z(raw: &str) -> ParsedNameStatus {
         }
     }
     parsed
+}
+
+/// Parses `git log --format=HEDGEHOG_COMMIT:%H%x00 --name-status -M -z` into per-commit
+/// directory move tallies and added paths (single subprocess for legacy-Git rebase fallback).
+fn parse_per_commit_name_status_z(raw: &str) -> HashMap<String, ParsedNameStatus> {
+    let mut out: HashMap<String, ParsedNameStatus> = HashMap::new();
+    let mut current_oid: Option<String> = None;
+    let mut iter = raw.split('\0');
+    while let Some(token) = iter.next() {
+        let trimmed = token.trim_start_matches(['\n', '\r']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(oid) = trimmed.strip_prefix("HEDGEHOG_COMMIT:") {
+            let oid = oid.trim().to_string();
+            out.entry(oid.clone()).or_default();
+            current_oid = Some(oid);
+            continue;
+        }
+        let Some(ref oid) = current_oid else {
+            continue;
+        };
+        let parsed = out.entry(oid.clone()).or_default();
+        let first = trimmed.as_bytes()[0];
+        if first == b'R' || first == b'C' {
+            let Some(old_p) = iter.next() else {
+                break;
+            };
+            let Some(new_p) = iter.next() else {
+                break;
+            };
+            if first == b'R' && !old_p.is_empty() && !new_p.is_empty() {
+                record_dir_rename_counts(old_p, new_p, &mut parsed.dir_move_counts);
+            }
+            if !new_p.is_empty() {
+                let s = new_p.to_string();
+                parsed.added_paths.insert(s.clone());
+                parsed.touched_paths.insert(s);
+            }
+        } else {
+            let Some(p) = iter.next() else {
+                break;
+            };
+            if first == b'A' && !p.is_empty() {
+                let s = p.to_string();
+                parsed.added_paths.insert(s.clone());
+                parsed.touched_paths.insert(s);
+            } else if matches!(first, b'M' | b'T') && !p.is_empty() {
+                parsed.touched_paths.insert(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Inverts `(old_dir -> {new_dir: count})` into `(new_dir -> {old_dir: count})` to model
+/// the reverse directory rename that Git applies when a folder-move commit is dropped or
+/// reordered after a subsequent commit.
+fn invert_dir_move_counts(
+    counts: &HashMap<String, HashMap<String, usize>>,
+) -> HashMap<String, HashMap<String, usize>> {
+    let mut inverted: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    for (old_dir, targets) in counts {
+        for (new_dir, &count) in targets {
+            *inverted
+                .entry(new_dir.clone())
+                .or_default()
+                .entry(old_dir.clone())
+                .or_insert(0) += count;
+        }
+    }
+    inverted
 }
 
 /// Composes two sequential directory rename maps (`a -> b` followed by `b -> c` or `b/sub -> ...`),

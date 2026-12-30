@@ -2431,4 +2431,194 @@ mod integration_tests {
         let _ = std::fs::remove_dir_all(&un_repo.repo_path);
         let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
+
+    #[test]
+    fn interactive_rebase_drop_reorder_folder_move_and_split_dir_move_stash_protect_ignored_files() {
+        // 1. Interactive Rebase: Dropping or reordering a folder-move commit (`old_dir -> new_dir`)
+        //    must NOT overwrite ignored local `old_dir/secret.env` (or `new_dir/secret.env` when
+        //    reordered before a commit adding `old_dir/secret.env`) on BOTH Git 2.38+ and legacy Git.
+        let repo = file_test_repo();
+        std::fs::write(repo.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(repo.repo_path.join("old_dir")).unwrap();
+        std::fs::write(repo.repo_path.join("old_dir/keep.txt"), "keep\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("base old_dir", false, false).unwrap();
+        let base_oid = repo.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // C1: move `old_dir -> new_dir`
+        repo.run_git(&["mv", "old_dir", "new_dir"]).unwrap();
+        repo.commit("move old_dir to new_dir", false, false).unwrap();
+
+        // C2: add tracked `new_dir/secret.env`
+        std::fs::write(repo.repo_path.join("new_dir/secret.env"), "FROM_C2\n").unwrap();
+        repo.run_git(&["add", "-f", "new_dir/secret.env"]).unwrap();
+        repo.commit("add new_dir/secret.env", false, false).unwrap();
+
+        // Place ignored local `old_dir/secret.env` on disk.
+        std::fs::create_dir_all(repo.repo_path.join("old_dir")).unwrap();
+        std::fs::write(repo.repo_path.join("old_dir/secret.env"), "LOCAL_OLD_KEEP\n").unwrap();
+
+        let plan = crate::rebase::plan_interactive_rebase(&repo, &base_oid).unwrap();
+        assert_eq!(plan.len(), 2);
+
+        // 1A. Drop C1 (folder move), Pick C2 -> replays C2 onto base (reverse rename new_dir -> old_dir)!
+        let mut drop_plan = plan.clone();
+        drop_plan[0].action = RebaseAction::Drop;
+
+        // 1B. Reorder [Pick C2, Pick C1] -> replays C2 first onto base (reverse rename new_dir -> old_dir)!
+        let reorder_plan = vec![plan[1].clone(), plan[0].clone()];
+
+        let legacy_repo = repo.clone().with_legacy_merge_guard_for_test();
+        for (label, eng) in [("default", &repo), ("legacy-git-2.34", &legacy_repo)] {
+            let err_drop = crate::rebase::execute_interactive_rebase(eng, &base_oid, &drop_plan).expect_err(
+                &format!("{label}: Drop folder-move commit must protect old_dir/secret.env"),
+            );
+            assert!(
+                err_drop.to_string().contains("old_dir/secret.env"),
+                "{label} drop err: {err_drop}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(repo.repo_path.join("old_dir/secret.env")).unwrap(),
+                "LOCAL_OLD_KEEP\n"
+            );
+
+            let err_reord = crate::rebase::execute_interactive_rebase(eng, &base_oid, &reorder_plan)
+                .expect_err(&format!(
+                    "{label}: Reorder folder-move commit must protect old_dir/secret.env"
+                ));
+            assert!(
+                err_reord.to_string().contains("old_dir/secret.env"),
+                "{label} reorder err: {err_reord}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(repo.repo_path.join("old_dir/secret.env")).unwrap(),
+                "LOCAL_OLD_KEEP\n"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&repo.repo_path);
+
+        // 1C. Multi-step reorder: [C1: add old_dir/secret.env, C2: rm old_dir/secret.env, C3: mv old_dir -> new_dir]
+        //     reordered to [Pick C3, Pick C1, Pick C2] must protect ignored local `new_dir/secret.env`!
+        let repo_fwd = file_test_repo();
+        std::fs::write(repo_fwd.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(repo_fwd.repo_path.join("old_dir")).unwrap();
+        std::fs::write(repo_fwd.repo_path.join("old_dir/keep.txt"), "keep\n").unwrap();
+        repo_fwd.stage_all().unwrap();
+        repo_fwd.commit("base old_dir", false, false).unwrap();
+        let base_fwd = repo_fwd
+            .run_git(&["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(repo_fwd.repo_path.join("old_dir/secret.env"), "FROM_C1\n").unwrap();
+        repo_fwd.run_git(&["add", "-f", "old_dir/secret.env"]).unwrap();
+        repo_fwd
+            .commit("c1 add old_dir/secret.env", false, false)
+            .unwrap();
+
+        repo_fwd.run_git(&["rm", "old_dir/secret.env"]).unwrap();
+        repo_fwd
+            .commit("c2 remove old_dir/secret.env", false, false)
+            .unwrap();
+
+        repo_fwd.run_git(&["mv", "old_dir", "new_dir"]).unwrap();
+        repo_fwd
+            .commit("c3 move old_dir to new_dir", false, false)
+            .unwrap();
+
+        std::fs::write(repo_fwd.repo_path.join("new_dir/secret.env"), "LOCAL_NEW_KEEP\n").unwrap();
+
+        let plan_fwd = crate::rebase::plan_interactive_rebase(&repo_fwd, &base_fwd).unwrap();
+        assert_eq!(plan_fwd.len(), 3);
+        let reordered_fwd = vec![plan_fwd[2].clone(), plan_fwd[0].clone(), plan_fwd[1].clone()];
+        let legacy_fwd = repo_fwd.clone().with_legacy_merge_guard_for_test();
+        for (label, eng) in [("default", &repo_fwd), ("legacy-git-2.34", &legacy_fwd)] {
+            let err = crate::rebase::execute_interactive_rebase(eng, &base_fwd, &reordered_fwd).expect_err(
+                &format!("{label}: forward-reordered folder-move must protect new_dir/secret.env"),
+            );
+            assert!(
+                err.to_string().contains("new_dir/secret.env"),
+                "{label} err: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(repo_fwd.repo_path.join("new_dir/secret.env")).unwrap(),
+                "LOCAL_NEW_KEEP\n"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&repo_fwd.repo_path);
+
+        // 2. Split directory move (2 -> d1, 1 -> d2, 1 -> d3: plurality 2 > 1, NOT >50% majority!)
+        //    followed by Stash Apply / Stash Pop (BOTH staged AND committed!) must protect ignored `d1/secret.env`.
+        let split_repo = file_test_repo();
+        std::fs::write(split_repo.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(split_repo.repo_path.join("old")).unwrap();
+        for i in 1..=4 {
+            std::fs::write(
+                split_repo.repo_path.join(format!("old/f{i}.txt")),
+                format!("content {i}\nline2\nline3\n"),
+            )
+            .unwrap();
+        }
+        split_repo.stage_all().unwrap();
+        split_repo.commit("base 4 files in old", false, false).unwrap();
+
+        std::fs::write(split_repo.repo_path.join("old/secret.env"), "FROM_STASH\n").unwrap();
+        split_repo.run_git(&["add", "-f", "old/secret.env"]).unwrap();
+        split_repo.stash_push(Some("add old/secret.env"), false).unwrap();
+
+        for d in ["d1", "d2", "d3"] {
+            std::fs::create_dir_all(split_repo.repo_path.join(d)).unwrap();
+        }
+        // Staged split move: 2 files -> d1, 1 -> d2, 1 -> d3 (total=4, best=2, second=1).
+        split_repo.run_git(&["mv", "old/f1.txt", "d1/f1.txt"]).unwrap();
+        split_repo.run_git(&["mv", "old/f2.txt", "d1/f2.txt"]).unwrap();
+        split_repo.run_git(&["mv", "old/f3.txt", "d2/f3.txt"]).unwrap();
+        split_repo.run_git(&["mv", "old/f4.txt", "d3/f4.txt"]).unwrap();
+        std::fs::write(split_repo.repo_path.join("d1/secret.env"), "LOCAL_SPLIT_D1\n").unwrap();
+
+        let legacy_split = split_repo.clone().with_legacy_merge_guard_for_test();
+        for (label, eng) in [
+            ("staged-default", &split_repo),
+            ("staged-legacy-2.34", &legacy_split),
+        ] {
+            let err_a = eng.stash_apply(0).expect_err(&format!(
+                "{label}: split-move stash_apply must protect d1/secret.env"
+            ));
+            assert!(err_a.to_string().contains("d1/secret.env"), "{label}: {err_a}");
+            assert_eq!(
+                std::fs::read_to_string(split_repo.repo_path.join("d1/secret.env")).unwrap(),
+                "LOCAL_SPLIT_D1\n"
+            );
+
+            let err_p = eng.stash_pop(0).expect_err(&format!(
+                "{label}: split-move stash_pop must protect d1/secret.env"
+            ));
+            assert!(err_p.to_string().contains("d1/secret.env"), "{label}: {err_p}");
+            assert_eq!(
+                std::fs::read_to_string(split_repo.repo_path.join("d1/secret.env")).unwrap(),
+                "LOCAL_SPLIT_D1\n"
+            );
+        }
+
+        // Also commit the split move and verify committed split-move stash_apply/stash_pop on both default & legacy Git.
+        split_repo
+            .commit("commit 2-1-1 split move", false, false)
+            .unwrap();
+        for (label, eng) in [
+            ("committed-default", &split_repo),
+            ("committed-legacy-2.34", &legacy_split),
+        ] {
+            let err_a = eng.stash_apply(0).expect_err(&format!(
+                "{label}: committed split-move stash_apply must protect d1/secret.env"
+            ));
+            assert!(err_a.to_string().contains("d1/secret.env"), "{label}: {err_a}");
+            assert_eq!(
+                std::fs::read_to_string(split_repo.repo_path.join("d1/secret.env")).unwrap(),
+                "LOCAL_SPLIT_D1\n"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&split_repo.repo_path);
+    }
 }
