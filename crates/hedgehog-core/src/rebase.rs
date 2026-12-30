@@ -100,8 +100,16 @@ fn validate_plan(engine: &GitEngine, onto: &str, items: &[RebaseTodoItem]) -> Re
 // Store compact filenames (`hm/i`, `hm/<n>`, `hc`) inside Git's per-worktree rebase
 // directory — shorter than Git's own `git-rebase-todo` — so long Windows repository
 // paths never trip MAX_PATH (260-char) limits while still surviving edit/conflict stops.
+// Also verifies HEAD symbolic ref and OID BEFORE Git detaches HEAD or rewrites any branch
+// so concurrent branch switches during rebase preparation can never alter another branch.
 const SEQUENCE_EDITOR: &str = r#"sh -c '
 set -eu
+cur_ref=$(git symbolic-ref --quiet HEAD 2>/dev/null || true)
+cur_head=$(git rev-parse --verify HEAD)
+if [ "$cur_ref" != "${HEDGEHOG_EXPECTED_REF:-}" ] || [ "$cur_head" != "${HEDGEHOG_EXPECTED_HEAD:-}" ]; then
+    echo "Current branch or HEAD changed before rebase started." >&2
+    exit 1
+fi
 dir=$(dirname "$1")
 rm -rf "$dir/hm"
 cp -R "$HEDGEHOG_PLAN/hm" "$dir/hm"
@@ -254,8 +262,25 @@ pub fn execute_interactive_rebase_for_head(
     let safe_comment_char = pick_safe_comment_char(&protected_messages);
     std::fs::write(plan.0.join("hc"), safe_comment_char.to_string())?;
     std::fs::write(plan.0.join("t"), todo)?;
+
+    // Re-verify live HEAD branch & OID right before spawning `git rebase -i` to close the TOCTOU
+    // window across pre-checks and plan preparation, and pass the expected ref/OID into
+    // `SEQUENCE_EDITOR` so Git aborts cleanly before detaching HEAD if a switch happens mid-launch.
+    let (pre_launch_branch, pre_launch_head_oid) = current_head_ref_and_oid(engine)?;
+    if &pre_launch_branch != expected_branch || pre_launch_head_oid != expected_head_oid.trim() {
+        return Err(HedgehogError::InvalidOperation(
+            "Current branch or HEAD changed while preparing the rebase. Reopen the rebase plan.".into(),
+        ));
+    }
+    let expected_full_ref = expected_branch
+        .as_deref()
+        .map(|b| format!("refs/heads/{b}"))
+        .unwrap_or_default();
+
     let mut cmd = base_command(engine.git_binary());
     cmd.env("HEDGEHOG_PLAN", &plan.0)
+        .env("HEDGEHOG_EXPECTED_REF", &expected_full_ref)
+        .env("HEDGEHOG_EXPECTED_HEAD", expected_head_oid.trim())
         .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
         .args(["-c", &format!("core.commentChar={safe_comment_char}")]);
     #[cfg(target_os = "windows")]
@@ -639,6 +664,52 @@ mod tests {
                 "punctuation-prefixed line '{expected}' stripped during reword: {full:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(engine.repo_path);
+    }
+
+    #[test]
+    fn sequence_editor_aborts_cleanly_if_branch_or_head_changes_mid_launch() {
+        let engine = repo();
+        let head_before = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let onto = engine
+            .run_git(&["rev-parse", "HEAD~2"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let plan_dir = std::env::temp_dir().join(format!("hhr_seq_toctou_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(plan_dir.join("hm")).unwrap();
+        std::fs::write(plan_dir.join("hm").join("i"), "").unwrap();
+        std::fs::write(plan_dir.join("t"), format!("drop {head_before}\n")).unwrap();
+
+        // Switch to `other` while `HEDGEHOG_EXPECTED_REF` still points to `refs/heads/main`.
+        engine.create_branch("other", None, true).unwrap();
+        let other_before = engine
+            .run_git(&["rev-parse", "refs/heads/other"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut cmd = base_command(engine.git_binary());
+        cmd.env("HEDGEHOG_PLAN", &plan_dir)
+            .env("HEDGEHOG_EXPECTED_REF", "refs/heads/main")
+            .env("HEDGEHOG_EXPECTED_HEAD", &head_before)
+            .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
+            .args(["rebase", "-i", "--no-autosquash", &onto]);
+        let err = run_rebase(&engine, cmd)
+            .expect_err("SEQUENCE_EDITOR must abort rebase before detaching HEAD when branch changed");
+        assert!(
+            err.to_string().contains("Current branch or HEAD changed"),
+            "got: {err}"
+        );
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+        assert_eq!(engine.current_branch_name().unwrap().as_deref(), Some("other"));
+        assert_eq!(
+            engine.run_git(&["rev-parse", "refs/heads/other"]).unwrap().trim(),
+            other_before
+        );
+        assert!(!engine.git_dir().join("rebase-merge").exists());
+
+        let _ = std::fs::remove_dir_all(&plan_dir);
         let _ = std::fs::remove_dir_all(engine.repo_path);
     }
 }

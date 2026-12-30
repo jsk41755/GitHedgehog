@@ -113,9 +113,15 @@ fn load_tracked_noisy_paths(repo_path: &Path) -> TrackedNoisyPaths {
     if !output.status.success() {
         return tracked;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for path in stdout.split('\0').filter(|p| !p.is_empty()) {
-        tracked.insert_git_path(path);
+    // Scan raw NUL-delimited bytes in place so non-noisy paths allocate nothing.
+    for entry in output.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        if entry
+            .split(|&b| b == b'/')
+            .any(|seg| std::str::from_utf8(seg).is_ok_and(is_noisy_worktree_dir))
+            && let Ok(path) = std::str::from_utf8(entry)
+        {
+            tracked.insert_git_path(path);
+        }
     }
     tracked
 }
@@ -143,6 +149,7 @@ pub struct RepoWatcher {
     repo_path: PathBuf,
     tracked_noisy: Arc<RwLock<TrackedNoisyPaths>>,
     index_dirty: Arc<AtomicBool>,
+    index_reload_in_flight: Arc<AtomicBool>,
     change_seq: Arc<AtomicU64>,
     acked_seq: AtomicU64,
     meta_seq: Arc<AtomicU64>,
@@ -292,6 +299,7 @@ impl RepoWatcher {
             repo_path: root_owned,
             tracked_noisy,
             index_dirty,
+            index_reload_in_flight: Arc::new(AtomicBool::new(false)),
             change_seq,
             acked_seq: AtomicU64::new(0),
             meta_seq,
@@ -350,30 +358,63 @@ impl RepoWatcher {
     }
 
     /// Returns `true` if at least one relevant FS mutation occurred after the last acknowledged
-    /// sequence and the cooldown elapsed.
+    /// sequence and the cooldown elapsed. Never runs synchronous Git subprocesses on the caller
+    /// (UI) thread: `.git/index` reloads are dispatched asynchronously and coalesced in the
+    /// background so `poll_changed` stays strictly O(1) even in 100k-file repositories.
     pub fn poll_changed(&self) -> bool {
-        if self.index_dirty.swap(false, Ordering::AcqRel) {
-            let refreshed = load_tracked_noisy_paths(&self.repo_path);
+        if self.index_dirty.load(Ordering::Acquire)
+            && self
+                .index_reload_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let repo_path = self.repo_path.clone();
+            let tracked_noisy = Arc::clone(&self.tracked_noisy);
+            let index_dirty = Arc::clone(&self.index_dirty);
+            let in_flight = Arc::clone(&self.index_reload_in_flight);
             #[cfg(target_os = "linux")]
-            let new_tracked_dirs: Vec<PathBuf> = refreshed
-                .dirs
-                .iter()
-                .map(|rel| self.repo_path.join(rel))
-                .filter(|p| p.is_dir())
-                .collect();
-            if let Ok(mut guard) = self.tracked_noisy.write() {
-                *guard = refreshed;
-            }
-            #[cfg(target_os = "linux")]
-            if !new_tracked_dirs.is_empty()
-                && let Ok(mut pending) = self.pending_new_dirs.lock()
-            {
-                for d in new_tracked_dirs {
-                    if pending.len() >= MAX_PENDING_NEW_DIRS {
-                        break;
+            let pending_new_dirs = Arc::clone(&self.pending_new_dirs);
+            let spawned = std::thread::Builder::new()
+                .name("hedgehog-watcher-index".into())
+                .spawn(move || {
+                    loop {
+                        index_dirty.store(false, Ordering::Release);
+                        let refreshed = load_tracked_noisy_paths(&repo_path);
+                        #[cfg(target_os = "linux")]
+                        let new_tracked_dirs: Vec<PathBuf> = refreshed
+                            .dirs
+                            .iter()
+                            .map(|rel| repo_path.join(rel))
+                            .filter(|p| p.is_dir())
+                            .collect();
+                        if let Ok(mut guard) = tracked_noisy.write() {
+                            *guard = refreshed;
+                        }
+                        #[cfg(target_os = "linux")]
+                        if !new_tracked_dirs.is_empty()
+                            && let Ok(mut pending) = pending_new_dirs.lock()
+                        {
+                            for d in new_tracked_dirs {
+                                if pending.len() >= MAX_PENDING_NEW_DIRS {
+                                    break;
+                                }
+                                pending.push(d);
+                            }
+                        }
+                        if !index_dirty.load(Ordering::Acquire) {
+                            in_flight.store(false, Ordering::Release);
+                            if !index_dirty.load(Ordering::Acquire)
+                                || in_flight
+                                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
-                    pending.push(d);
-                }
+                });
+            if spawned.is_err() {
+                self.index_reload_in_flight.store(false, Ordering::Release);
             }
         }
 
@@ -1019,6 +1060,39 @@ mod tests {
             "live RepoWatcher must detect edits to Git-tracked dist/bundle.js"
         );
 
+        // Verify `.git/index`-triggered reload runs asynchronously off the caller (UI) thread
+        // and updates `tracked_noisy` for a newly tracked `dist/late.js`.
+        std::fs::write(dir.join("dist/late.js"), "console.log('late');\n").unwrap();
+        engine.stage_file("dist/late.js").unwrap();
+        watcher.index_dirty.store(true, Ordering::Release);
+        let poll_start = Instant::now();
+        let _ = watcher.poll_changed();
+        assert!(
+            poll_start.elapsed() < Duration::from_millis(50),
+            "poll_changed must never synchronously block UI thread on git ls-files"
+        );
+        let reload_deadline = Instant::now() + Duration::from_secs(3);
+        let mut reloaded_late = false;
+        while Instant::now() < reload_deadline {
+            if let Ok(guard) = watcher.tracked_noisy.read()
+                && guard.contains_tracked_rel(Path::new("dist/late.js"))
+            {
+                reloaded_late = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            reloaded_late,
+            "background watcher index reload must pick up newly staged dist/late.js"
+        );
+        // Wait briefly for worker thread to exit before removing temp dir on Windows.
+        let exit_deadline = Instant::now() + Duration::from_secs(2);
+        while watcher.index_reload_in_flight.load(Ordering::Acquire) && Instant::now() < exit_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(watcher);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

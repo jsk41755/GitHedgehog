@@ -1746,14 +1746,28 @@ mod integration_tests {
         engine.stage_all().unwrap();
         engine.commit("c2 dir foo/bar.txt again", false, false).unwrap();
 
-        // Place an ignored local file inside `foo/` and run interactive rebase onto `onto_oid`.
+        // Place an ignored local file inside `foo/` and run interactive rebase onto `onto_oid`
+        // with plans that actually replay across `c1` (both `[Reword c1, Pick c2]` and
+        // `[Pick c1, Reword c2]`) as well as non-interactive rebase onto `onto_oid`.
         std::fs::write(engine.repo_path.join("foo/secret.env"), "KEEP_ME\n").unwrap();
-        let plan = rebase::plan_interactive_rebase(&engine, &onto_oid).unwrap();
-        let rebase_err = rebase::execute_interactive_rebase(&engine, &onto_oid, &plan)
-            .expect_err("rebase across file<->dir history must protect ignored foo/secret.env");
+        let base_plan = rebase::plan_interactive_rebase(&engine, &onto_oid).unwrap();
+        let mut reword_c1 = base_plan.clone();
+        reword_c1[0].action = RebaseAction::Reword;
+        reword_c1[0].new_message = Some("c1 file foo reworded".into());
+        let rebase_err = rebase::execute_interactive_rebase(&engine, &onto_oid, &reword_c1)
+            .expect_err("rewording c1 across file<->dir history must protect ignored foo/secret.env");
         assert!(
             rebase_err.to_string().contains("foo/secret.env"),
             "unexpected error: {rebase_err}"
+        );
+        let mut reword_c2 = base_plan;
+        reword_c2[1].action = RebaseAction::Reword;
+        reword_c2[1].new_message = Some("c2 dir foo/bar.txt reworded".into());
+        let rebase_err2 = rebase::execute_interactive_rebase(&engine, &onto_oid, &reword_c2)
+            .expect_err("rewording c2 (checking out c1) must protect ignored foo/secret.env");
+        assert!(
+            rebase_err2.to_string().contains("foo/secret.env"),
+            "unexpected error: {rebase_err2}"
         );
         assert_eq!(
             std::fs::read_to_string(engine.repo_path.join("foo/secret.env")).unwrap(),
@@ -2308,8 +2322,12 @@ mod integration_tests {
         rlim_repo
             .commit("move and rename old_mod to new_mod", false, false)
             .unwrap();
-        // Force a restrictive `diff.renameLimit=1` so `git diff -M` without `-c diff.renameLimit=0` would miss all 4 renames!
+        // Force restrictive `diff.renameLimit=1` alongside `merge.renameLimit=100` so real
+        // `git merge` DOES perform all 4 inexact renames while naive `git diff -M` misses them.
         rlim_repo.run_git(&["config", "diff.renameLimit", "1"]).unwrap();
+        rlim_repo
+            .run_git(&["config", "merge.renameLimit", "100"])
+            .unwrap();
         std::fs::write(
             rlim_repo.repo_path.join("new_mod/secret.env"),
             "LOCAL_RLIM_KEEP\n",
@@ -2620,5 +2638,407 @@ mod integration_tests {
         }
 
         let _ = std::fs::remove_dir_all(&split_repo.repo_path);
+    }
+
+    #[test]
+    fn stage_unstage_all_preserves_conflicts_and_safe_drop_does_not_false_block() {
+        // 1. P1: stage_all() and unstage_all() MUST leave unresolved merge conflicts untouched.
+        let repo = file_test_repo();
+        std::fs::create_dir_all(repo.repo_path.join("sub")).unwrap();
+        std::fs::write(repo.repo_path.join("sub/conf [1].txt"), "base\n").unwrap();
+        std::fs::write(repo.repo_path.join("keep.txt"), "keep\n").unwrap();
+        std::fs::write(repo.repo_path.join("del.txt"), "del\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("base conflict test", false, false).unwrap();
+
+        repo.create_branch("feat-conf", None, true).unwrap();
+        std::fs::write(repo.repo_path.join("sub/conf [1].txt"), "feat side\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("feat edit", false, false).unwrap();
+
+        repo.checkout("main").unwrap();
+        std::fs::write(repo.repo_path.join("sub/conf [1].txt"), "main side\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("main edit", false, false).unwrap();
+
+        // Trigger merge conflict on `sub/conf [1].txt`.
+        assert!(repo.merge("feat-conf", false).is_err());
+        assert_eq!(repo.detect_repo_state(), RepoState::Merging);
+
+        // Create modified, deleted, and untracked files alongside the conflict.
+        std::fs::write(repo.repo_path.join("keep.txt"), "keep-mod\n").unwrap();
+        std::fs::remove_file(repo.repo_path.join("del.txt")).unwrap();
+        std::fs::write(repo.repo_path.join("new.txt"), "untracked\n").unwrap();
+
+        // Stage All must stage keep.txt, del.txt, new.txt while keeping sub/conf [1].txt conflicted!
+        repo.stage_all().unwrap();
+        let st_after_stage = repo.working_tree_status().unwrap();
+        assert_eq!(
+            st_after_stage
+                .conflicted
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sub/conf [1].txt"],
+            "stage_all must NEVER mark unresolved conflicted files as resolved"
+        );
+        let staged_paths: std::collections::HashSet<&str> =
+            st_after_stage.staged.iter().map(|f| f.path.as_str()).collect();
+        assert!(staged_paths.contains("keep.txt"));
+        assert!(staged_paths.contains("del.txt"));
+        assert!(staged_paths.contains("new.txt"));
+        assert!(!staged_paths.contains("sub/conf [1].txt"));
+        let conf_disk = std::fs::read_to_string(repo.repo_path.join("sub/conf [1].txt")).unwrap();
+        assert!(conf_disk.contains("<<<<<<<"));
+
+        // Unstage All must unstage keep.txt, del.txt, new.txt while preserving unmerged stages 1/2/3!
+        repo.unstage_all().unwrap();
+        let st_after_unstage = repo.working_tree_status().unwrap();
+        assert_eq!(
+            st_after_unstage
+                .conflicted
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sub/conf [1].txt"],
+            "unstage_all must preserve unmerged conflict index entries"
+        );
+        assert!(st_after_unstage.staged.is_empty());
+        assert_eq!(
+            repo.run_git(&["ls-files", "--unmerged"]).unwrap().lines().count(),
+            3
+        );
+        repo.merge_abort().unwrap();
+        let _ = std::fs::remove_dir_all(&repo.repo_path);
+
+        // 2. P2: Dropping commits that added & later removed `temp.env` must NOT falsely block a
+        //    safe rebase when ignored local `temp.env` exists on disk.
+        let safe_repo = file_test_repo();
+        std::fs::write(safe_repo.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::write(safe_repo.repo_path.join("a.txt"), "v1\n").unwrap();
+        safe_repo.stage_all().unwrap();
+        safe_repo.commit("base", false, false).unwrap();
+        let base_oid = safe_repo
+            .run_git(&["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(safe_repo.repo_path.join("temp.env"), "FROM_C1\n").unwrap();
+        safe_repo.run_git(&["add", "-f", "temp.env"]).unwrap();
+        safe_repo.commit("c1 add temp.env", false, false).unwrap();
+
+        safe_repo.run_git(&["rm", "temp.env"]).unwrap();
+        safe_repo.commit("c2 remove temp.env", false, false).unwrap();
+
+        std::fs::write(safe_repo.repo_path.join("a.txt"), "v2\n").unwrap();
+        safe_repo.stage_all().unwrap();
+        safe_repo.commit("c3 edit a.txt", false, false).unwrap();
+
+        // Ignored local `temp.env` on disk.
+        std::fs::write(safe_repo.repo_path.join("temp.env"), "LOCAL_SAFE_KEEP\n").unwrap();
+
+        let mut plan = crate::rebase::plan_interactive_rebase(&safe_repo, &base_oid).unwrap();
+        assert_eq!(plan.len(), 3);
+        plan[0].action = RebaseAction::Drop;
+        plan[1].action = RebaseAction::Drop;
+        // Both legacy pre-check and full default interactive rebase must allow this safe plan!
+        let legacy_safe = safe_repo.clone().with_legacy_merge_guard_for_test();
+        let orig_oids: Vec<String> = plan.iter().map(|i| i.oid.clone()).collect();
+        legacy_safe
+            .check_interactive_rebase_plan_ignored_file_conflicts(&base_oid, &orig_oids, &plan)
+            .expect("legacy pre-check must not falsely block dropped commits touching temp.env");
+        crate::rebase::execute_interactive_rebase(&safe_repo, &base_oid, &plan)
+            .expect("safe rebase dropping temp.env commits must succeed");
+        assert_eq!(
+            std::fs::read_to_string(safe_repo.repo_path.join("temp.env")).unwrap(),
+            "LOCAL_SAFE_KEEP\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(safe_repo.repo_path.join("a.txt")).unwrap(),
+            "v2\n"
+        );
+        let _ = std::fs::remove_dir_all(&safe_repo.repo_path);
+    }
+
+    #[test]
+    fn stash_worktree_race_rename_limit_and_multi_drop_legacy_and_rebase_toctou_guards() {
+        // 1. P0: Stash apply & pop use immutable OID + shifted-slot drop so a concurrent stash
+        //    pushed from a linked worktree is NEVER applied or deleted by mistake.
+        let main_repo = file_test_repo();
+        std::fs::write(main_repo.repo_path.join("app.txt"), "base\n").unwrap();
+        main_repo.stage_all().unwrap();
+        main_repo.commit("init", false, false).unwrap();
+
+        let wt_path = std::env::temp_dir().join(format!("hedgehog_wt_race_{}", uuid::Uuid::new_v4()));
+        main_repo.add_worktree(&wt_path, "wt-branch", true).unwrap();
+        let wt_repo = GitEngine::open(&wt_path).unwrap();
+
+        // Main worktree creates stash #1 (`MAIN_WORK`).
+        std::fs::write(main_repo.repo_path.join("app.txt"), "MAIN_WORK\n").unwrap();
+        main_repo.stash_push(Some("main-stash"), true).unwrap();
+        let stashes_before = main_repo.list_stashes().unwrap();
+        assert_eq!(stashes_before.len(), 1);
+        let main_stash_oid = stashes_before[0].oid.clone();
+
+        // Linked worktree concurrently pushes stash #2 (`WT_WORK`), shifting `main_stash_oid` -> `stash@{1}`!
+        std::fs::write(wt_path.join("app.txt"), "WT_WORK\n").unwrap();
+        wt_repo.run_git(&["stash", "push", "-m", "wt-stash"]).unwrap();
+        let wt_stash_oid = main_repo.list_stashes().unwrap()[0].oid.clone();
+        assert_ne!(wt_stash_oid, main_stash_oid);
+
+        // Checked operations at stale index 0 MUST reject cleanly without touching `wt_stash_oid`.
+        assert!(main_repo.stash_apply_checked(0, &main_stash_oid).is_err());
+        assert!(main_repo.stash_pop_checked(0, &main_stash_oid).is_err());
+        assert_eq!(main_repo.list_stashes().unwrap().len(), 2);
+
+        // Checked pop at index 1 applies ONLY `main_stash_oid` and drops ONLY `main_stash_oid`,
+        // leaving `wt_stash_oid` intact at `stash@{0}`!
+        main_repo.stash_pop_checked(1, &main_stash_oid).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(main_repo.repo_path.join("app.txt")).unwrap(),
+            "MAIN_WORK\n"
+        );
+        let remaining = main_repo.list_stashes().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].oid, wt_stash_oid);
+
+        // Also test direct immutable-OID apply + shifted `drop_stash_by_oid` when an external
+        // worktree pushes a new stash AFTER OID resolution (simulating the mid-pre-check race)!
+        main_repo.discard_file("app.txt", false).unwrap();
+        std::fs::write(main_repo.repo_path.join("app.txt"), "TARGET_WORK\n").unwrap();
+        main_repo.stash_push(Some("target-stash"), true).unwrap();
+        let target_oid = main_repo.list_stashes().unwrap()[0].oid.clone();
+        // External worktree pushes right after we resolved `target_oid` at index 0!
+        std::fs::write(wt_path.join("app.txt"), "EXTERNAL_WORK\n").unwrap();
+        wt_repo
+            .run_git(&["stash", "push", "-m", "external-stash"])
+            .unwrap();
+        let external_oid = main_repo.list_stashes().unwrap()[0].oid.clone();
+        // Applying `target_oid` directly still applies `TARGET_WORK`, and `drop_stash_by_oid`
+        // finds its shifted slot (`stash@{1}`) and preserves `external_oid`!
+        main_repo.run_git(&["stash", "apply", &target_oid]).unwrap();
+        main_repo.drop_stash_by_oid(&target_oid, 0).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(main_repo.repo_path.join("app.txt")).unwrap(),
+            "TARGET_WORK\n"
+        );
+        let after_ext_race: Vec<String> = main_repo
+            .list_stashes()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.oid)
+            .collect();
+        assert!(after_ext_race.contains(&external_oid));
+        assert!(after_ext_race.contains(&wt_stash_oid));
+        assert!(!after_ext_race.contains(&target_oid));
+
+        let _ = main_repo.remove_worktree(&wt_path, true);
+        let _ = std::fs::remove_dir_all(&wt_path);
+        let _ = std::fs::remove_dir_all(&main_repo.repo_path);
+
+        // 2. P0: `merge.renameLimit=1` with 2 exact renames (`old -> d1`) + 2 inexact renames
+        //    (`old -> d2`): real `git stash apply` skips the 2 inexact renames, sees a 2-0
+        //    plurality to `d1`, and would overwrite ignored `d1/secret.env`! Both default (Git
+        //    2.38+ `TempObjDir` index `merge-tree`) and legacy fallback MUST block and protect it.
+        let rlim_stash = file_test_repo();
+        std::fs::write(rlim_stash.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(rlim_stash.repo_path.join("old")).unwrap();
+        std::fs::write(rlim_stash.repo_path.join("old/e1.txt"), "exact one\n").unwrap();
+        std::fs::write(rlim_stash.repo_path.join("old/e2.txt"), "exact two\n").unwrap();
+        std::fs::write(
+            rlim_stash.repo_path.join("old/a1.txt"),
+            "l1\nl2\nl3\nl4\nl5\nbodyA\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rlim_stash.repo_path.join("old/a2.txt"),
+            "l1\nl2\nl3\nl4\nl5\nbodyB\n",
+        )
+        .unwrap();
+        rlim_stash.stage_all().unwrap();
+        rlim_stash.commit("base split renameLimit", false, false).unwrap();
+
+        std::fs::write(rlim_stash.repo_path.join("old/secret.env"), "FROM_STASH\n").unwrap();
+        rlim_stash.run_git(&["add", "-f", "old/secret.env"]).unwrap();
+        rlim_stash.stash_push(Some("add secret"), false).unwrap();
+
+        std::fs::create_dir_all(rlim_stash.repo_path.join("d1")).unwrap();
+        std::fs::create_dir_all(rlim_stash.repo_path.join("d2")).unwrap();
+        rlim_stash.run_git(&["mv", "old/e1.txt", "d1/e1.txt"]).unwrap();
+        rlim_stash.run_git(&["mv", "old/e2.txt", "d1/e2.txt"]).unwrap();
+        rlim_stash.run_git(&["mv", "old/a1.txt", "d2/b1.txt"]).unwrap();
+        rlim_stash.run_git(&["mv", "old/a2.txt", "d2/b2.txt"]).unwrap();
+        std::fs::write(
+            rlim_stash.repo_path.join("d2/b1.txt"),
+            "l1\nl2\nl3\nl4\nl5\nbodyA\nMOD\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rlim_stash.repo_path.join("d2/b2.txt"),
+            "l1\nl2\nl3\nl4\nl5\nbodyB\nMOD\n",
+        )
+        .unwrap();
+        rlim_stash.stage_file("d2/b1.txt").unwrap();
+        rlim_stash.stage_file("d2/b2.txt").unwrap();
+        rlim_stash.run_git(&["config", "merge.renameLimit", "1"]).unwrap();
+        std::fs::write(rlim_stash.repo_path.join("d1/secret.env"), "LOCAL_D1_KEEP\n").unwrap();
+
+        let legacy_rlim_stash = rlim_stash.clone().with_legacy_merge_guard_for_test();
+        for (label, eng) in [
+            ("staged-default", &rlim_stash),
+            ("staged-legacy-2.34", &legacy_rlim_stash),
+        ] {
+            let err_a = eng.stash_apply(0).expect_err(&format!(
+                "{label}: merge.renameLimit=1 stash_apply must protect d1/secret.env"
+            ));
+            assert!(err_a.to_string().contains("d1/secret.env"), "{label}: {err_a}");
+            assert_eq!(
+                std::fs::read_to_string(rlim_stash.repo_path.join("d1/secret.env")).unwrap(),
+                "LOCAL_D1_KEEP\n"
+            );
+            let err_p = eng.stash_pop(0).expect_err(&format!(
+                "{label}: merge.renameLimit=1 stash_pop must protect d1/secret.env"
+            ));
+            assert!(err_p.to_string().contains("d1/secret.env"), "{label}: {err_p}");
+            assert_eq!(
+                std::fs::read_to_string(rlim_stash.repo_path.join("d1/secret.env")).unwrap(),
+                "LOCAL_D1_KEEP\n"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&rlim_stash.repo_path);
+
+        // 3. P0: Legacy Git (< 2.38) multi-commit Drop (`C1: +new/extra.txt`, `C2: mv old -> new`,
+        //    `C3: +new/secret.env`, plan `[Drop C1, Drop C2, Pick C3]`) AND split delete+add Drop
+        //    (`C1: rm old/keep.txt`, `C2: +new/keep.txt`, `C3: +new/secret.env`) MUST protect
+        //    ignored `old/secret.env` on BOTH default Git AND legacy fallback!
+        let mdrop = file_test_repo();
+        std::fs::write(mdrop.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(mdrop.repo_path.join("old")).unwrap();
+        std::fs::write(mdrop.repo_path.join("old/keep.txt"), "keep content\n").unwrap();
+        mdrop.stage_all().unwrap();
+        mdrop.commit("base old", false, false).unwrap();
+        let base_mdrop = mdrop.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        std::fs::create_dir_all(mdrop.repo_path.join("new")).unwrap();
+        std::fs::write(mdrop.repo_path.join("new/extra.txt"), "extra\n").unwrap();
+        mdrop.stage_all().unwrap();
+        mdrop.commit("c1 add new/extra.txt", false, false).unwrap();
+
+        mdrop.run_git(&["mv", "old/keep.txt", "new/keep.txt"]).unwrap();
+        mdrop.commit("c2 move old to new", false, false).unwrap();
+
+        std::fs::write(mdrop.repo_path.join("new/secret.env"), "FROM_C3\n").unwrap();
+        mdrop.run_git(&["add", "-f", "new/secret.env"]).unwrap();
+        mdrop.commit("c3 add new/secret.env", false, false).unwrap();
+
+        std::fs::create_dir_all(mdrop.repo_path.join("old")).unwrap();
+        std::fs::write(mdrop.repo_path.join("old/secret.env"), "LOCAL_MULTI_DROP_KEEP\n").unwrap();
+
+        let mut md_plan = crate::rebase::plan_interactive_rebase(&mdrop, &base_mdrop).unwrap();
+        assert_eq!(md_plan.len(), 3);
+        md_plan[0].action = RebaseAction::Drop;
+        md_plan[1].action = RebaseAction::Drop;
+        let legacy_mdrop = mdrop.clone().with_legacy_merge_guard_for_test();
+        for (label, eng) in [("default", &mdrop), ("legacy-git-2.34", &legacy_mdrop)] {
+            let err = crate::rebase::execute_interactive_rebase(eng, &base_mdrop, &md_plan)
+                .expect_err(&format!("{label}: multi-commit Drop must protect old/secret.env"));
+            assert!(err.to_string().contains("old/secret.env"), "{label} err: {err}");
+            assert_eq!(
+                std::fs::read_to_string(mdrop.repo_path.join("old/secret.env")).unwrap(),
+                "LOCAL_MULTI_DROP_KEEP\n"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&mdrop.repo_path);
+
+        // 3B. Split delete+add across two dropped commits (neither commit alone has an `R` entry!).
+        let sdrop = file_test_repo();
+        std::fs::write(sdrop.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(sdrop.repo_path.join("old")).unwrap();
+        std::fs::write(sdrop.repo_path.join("old/keep.txt"), "split keep content\n").unwrap();
+        sdrop.stage_all().unwrap();
+        sdrop.commit("base split", false, false).unwrap();
+        let base_sdrop = sdrop.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        sdrop.run_git(&["rm", "old/keep.txt"]).unwrap();
+        sdrop.commit("c1 delete old/keep.txt", false, false).unwrap();
+
+        std::fs::create_dir_all(sdrop.repo_path.join("new")).unwrap();
+        std::fs::write(sdrop.repo_path.join("new/keep.txt"), "split keep content\n").unwrap();
+        sdrop.stage_all().unwrap();
+        sdrop.commit("c2 add new/keep.txt", false, false).unwrap();
+
+        std::fs::write(sdrop.repo_path.join("new/secret.env"), "FROM_C3\n").unwrap();
+        sdrop.run_git(&["add", "-f", "new/secret.env"]).unwrap();
+        sdrop.commit("c3 add new/secret.env", false, false).unwrap();
+
+        std::fs::create_dir_all(sdrop.repo_path.join("old")).unwrap();
+        std::fs::write(sdrop.repo_path.join("old/secret.env"), "LOCAL_SPLIT_DROP_KEEP\n").unwrap();
+
+        let mut sd_plan = crate::rebase::plan_interactive_rebase(&sdrop, &base_sdrop).unwrap();
+        sd_plan[0].action = RebaseAction::Drop;
+        sd_plan[1].action = RebaseAction::Drop;
+        let legacy_sdrop = sdrop.clone().with_legacy_merge_guard_for_test();
+        for (label, eng) in [("default", &sdrop), ("legacy-git-2.34", &legacy_sdrop)] {
+            let err = crate::rebase::execute_interactive_rebase(eng, &base_sdrop, &sd_plan).expect_err(
+                &format!("{label}: split delete+add Drop must protect old/secret.env"),
+            );
+            assert!(err.to_string().contains("old/secret.env"), "{label} err: {err}");
+            assert_eq!(
+                std::fs::read_to_string(sdrop.repo_path.join("old/secret.env")).unwrap(),
+                "LOCAL_SPLIT_DROP_KEEP\n"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&sdrop.repo_path);
+
+        // 4. P0: Branch change TOCTOU during interactive rebase MUST abort cleanly without
+        //    rewriting any commit on the other branch (checked both in Rust pre-launch AND inside
+        //    `SEQUENCE_EDITOR` before Git detaches HEAD).
+        let toctou = file_test_repo();
+        std::fs::write(toctou.repo_path.join("f.txt"), "base\n").unwrap();
+        toctou.stage_all().unwrap();
+        toctou.commit("base", false, false).unwrap();
+        let base_t = toctou.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        std::fs::write(toctou.repo_path.join("f.txt"), "c1\n").unwrap();
+        toctou.stage_all().unwrap();
+        toctou.commit("c1", false, false).unwrap();
+        std::fs::write(toctou.repo_path.join("f.txt"), "c2\n").unwrap();
+        toctou.stage_all().unwrap();
+        toctou.commit("c2", false, false).unwrap();
+        let (orig_branch, orig_head) = crate::rebase::current_head_ref_and_oid(&toctou).unwrap();
+        let mut t_plan = crate::rebase::plan_interactive_rebase(&toctou, &base_t).unwrap();
+        t_plan[1].action = RebaseAction::Drop;
+
+        // Create a second branch pointing to the same commit and switch to it.
+        toctou.create_branch("other-branch", None, true).unwrap();
+        let other_head_before = toctou
+            .run_git(&["rev-parse", "refs/heads/other-branch"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let err = crate::rebase::execute_interactive_rebase_for_head(
+            &toctou,
+            &base_t,
+            &orig_branch,
+            &orig_head,
+            &t_plan,
+        )
+        .expect_err("interactive rebase must refuse when checked-out branch changed");
+        assert!(err.to_string().contains("changed"), "got: {err}");
+        assert_eq!(toctou.detect_repo_state(), RepoState::Clean);
+        assert_eq!(
+            toctou.current_branch_name().unwrap().as_deref(),
+            Some("other-branch")
+        );
+        assert_eq!(
+            toctou
+                .run_git(&["rev-parse", "refs/heads/other-branch"])
+                .unwrap()
+                .trim(),
+            other_head_before
+        );
+        let _ = std::fs::remove_dir_all(&toctou.repo_path);
     }
 }
