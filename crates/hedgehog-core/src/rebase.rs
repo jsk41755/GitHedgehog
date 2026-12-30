@@ -320,23 +320,16 @@ fn pick_safe_comment_char(messages: &[String]) -> char {
 }
 
 fn saved_comment_char(engine: &GitEngine) -> Option<char> {
-    let raw = engine
-        .run_git(&["rev-parse", "--git-path", "rebase-merge/hc"])
-        .ok()
-        .and_then(|rel| {
-            let p = engine.repo_path.join(rel.trim());
-            read_text_long_path(&p).ok()
-        })
-        .or_else(|| read_text_long_path(&engine.git_dir().join("rebase-merge").join("hc")).ok())
-        .or_else(|| {
+    let raw = read_text_long_path(&engine.git_dir().join("rebase-merge").join("hc"))
+        .or_else(|_| {
             read_text_long_path(
                 &engine
                     .git_dir()
                     .join("rebase-merge")
                     .join("hedgehog-comment-char"),
             )
-            .ok()
-        })?;
+        })
+        .ok()?;
     let ch = raw.trim().chars().next()?;
     if raw.trim().chars().count() == 1 && !ch.is_control() && !ch.is_whitespace() {
         Some(ch)
@@ -378,50 +371,104 @@ fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
 }
 
 fn git_path_in_repo(engine: &GitEngine, rel: &str) -> PathBuf {
-    if let Ok(out) = engine.run_git(&["rev-parse", "--git-path", rel]) {
-        let trimmed = out.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            return if p.is_absolute() {
-                p
-            } else {
-                engine.repo_path.join(p)
-            };
-        }
-    }
+    // `engine.git_dir()` is already resolved via `git rev-parse --absolute-git-dir` (pointing to
+    // `.git` in normal repos and `.git/worktrees/<name>` in linked worktrees, where per-worktree
+    // `rebase-merge/` and `rebase-apply/` state lives), avoiding extra Git subprocess spawns.
     engine.git_dir().join(rel)
 }
 
-fn active_rebase_comment_char(engine: &GitEngine) -> char {
-    saved_comment_char(engine)
-        .or_else(|| {
-            engine
-                .run_git(&["config", "--get", "core.commentChar"])
-                .ok()
-                .and_then(|raw| {
-                    let t = raw.trim();
-                    if t.chars().count() == 1 {
-                        t.chars().next()
-                    } else {
-                        None
-                    }
-                })
-        })
-        .unwrap_or('#')
+fn active_rebase_comment_prefix(engine: &GitEngine) -> String {
+    if let Some(ch) = saved_comment_char(engine) {
+        return ch.to_string();
+    }
+    // Check both `core.commentString` (Git 2.45+, takes precedence) and `core.commentChar`
+    // in one single config query.
+    let mut comment_string: Option<String> = None;
+    let mut comment_char: Option<String> = None;
+    if let Ok(raw) = engine.run_git(&[
+        "config",
+        "--null",
+        "--get-regexp",
+        "^core\\.comment(string|char)$",
+    ]) {
+        for record in raw.split('\0').filter(|r| !r.is_empty()) {
+            let Some((key, val)) = record.split_once('\n') else {
+                continue;
+            };
+            let v = val.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match key.to_ascii_lowercase().as_str() {
+                "core.commentstring" => comment_string = Some(v.to_string()),
+                "core.commentchar" => comment_char = Some(v.to_string()),
+                _ => {}
+            }
+        }
+    }
+    if let Some(cs) = comment_string
+        && !cs.eq_ignore_ascii_case("auto")
+    {
+        return cs;
+    }
+    if let Some(cc) = comment_char
+        && !cc.eq_ignore_ascii_case("auto")
+    {
+        return cc;
+    }
+    "#".to_string()
 }
 
-/// Parses remaining executable commits (and any `reset` targets) from `rebase-merge/git-rebase-todo`,
-/// or remaining patch target paths from legacy `rebase-apply/0001..NNNN`.
-fn collect_pending_rebase_steps(engine: &GitEngine, is_skip: bool) -> (Vec<String>, Vec<String>) {
-    let mut oids = Vec::new();
-    let mut extra_paths = Vec::new();
+fn extract_mbox_commit_oid(patch: &str) -> Option<String> {
+    let first_line = patch.lines().next()?.trim();
+    let rest = first_line.strip_prefix("From ")?;
+    let oid = rest.split_whitespace().next()?;
+    if (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(oid.to_string())
+    } else {
+        None
+    }
+}
+
+/// Parses remaining executable steps from `rebase-merge/git-rebase-todo` (including
+/// `--rebase-merges` `label`/`reset`/`merge` instructions and `autostash`), or remaining patches
+/// from `rebase-apply/0001..NNNN` (including binary/empty/quoted patches and `autostash`).
+/// Resolves all commit revisions in ONE batched `git cat-file --batch-check` invocation via stdin
+/// so large rebases (800+ commits) never spawn per-commit subprocesses or exceed Windows CLI limits.
+fn collect_pending_rebase_plan(engine: &GitEngine) -> crate::git_exec::PendingRebasePlan {
+    use crate::git_exec::{PendingRebasePlan, RebaseResumeStep};
+
+    let mut plan = PendingRebasePlan::default();
 
     let merge_todo = git_path_in_repo(engine, "rebase-merge/git-rebase-todo");
     if let Ok(content) = read_text_long_path(&merge_todo) {
-        let comment_char = active_rebase_comment_char(engine);
+        plan.autostash_oid = read_text_long_path(&git_path_in_repo(engine, "rebase-merge/autostash"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let comment_prefix = active_rebase_comment_prefix(engine);
+        enum RawStep {
+            Commit(String),
+            Label(String),
+            Reset(String),
+            Merge(Vec<String>),
+        }
+
+        let mut raw_steps: Vec<RawStep> = Vec::new();
+        let mut defined_labels: HashSet<String> = HashSet::new();
+        let mut has_graph_cmd = false;
+        let mut revs_to_resolve: Vec<String> = Vec::new();
+        let mut seen_revs: HashSet<String> = HashSet::new();
+        let mut queue_rev = |rev: &str| {
+            if !rev.is_empty() && seen_revs.insert(rev.to_string()) {
+                revs_to_resolve.push(rev.to_string());
+            }
+        };
+
         for raw_line in content.lines() {
             let line = raw_line.trim();
-            if line.is_empty() || line.starts_with(comment_char) || line.starts_with('#') {
+            if line.is_empty() || line.starts_with(&comment_prefix) || line.starts_with('#') {
                 continue;
             }
             let mut parts = line.split_whitespace();
@@ -439,74 +486,187 @@ fn collect_pending_rebase_steps(engine: &GitEngine, is_skip: bool) -> (Vec<Strin
                             break;
                         }
                     }
-                    if let Some(rev) = token
-                        && let Ok(resolved) = engine.run_git(&[
-                            "rev-parse",
-                            "--verify",
-                            "--quiet",
-                            "--end-of-options",
-                            &format!("{rev}^{{commit}}"),
-                        ])
+                    if let Some(rev) = token {
+                        queue_rev(rev);
+                        raw_steps.push(RawStep::Commit(rev.to_string()));
+                    }
+                }
+                "label" | "l" => {
+                    if let Some(name) = parts.next()
+                        && !name.starts_with(&comment_prefix)
+                        && !name.starts_with('#')
                     {
-                        let trimmed = resolved.trim();
-                        if !trimmed.is_empty() {
-                            oids.push(trimmed.to_string());
-                        }
+                        has_graph_cmd = true;
+                        defined_labels.insert(name.to_string());
+                        raw_steps.push(RawStep::Label(name.to_string()));
                     }
                 }
                 "reset" | "t" => {
                     if let Some(target) = parts.next()
-                        && let Ok(diff) = engine.run_git(&[
-                            "diff",
-                            "--name-only",
-                            "--diff-filter=ACMRT",
-                            "-z",
-                            "HEAD",
-                            target,
-                            "--",
-                        ])
+                        && !target.starts_with(&comment_prefix)
+                        && !target.starts_with('#')
                     {
-                        extra_paths.extend(diff.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
+                        has_graph_cmd = true;
+                        if target != "[head]" {
+                            queue_rev(target);
+                        }
+                        raw_steps.push(RawStep::Reset(target.to_string()));
+                    }
+                }
+                "merge" | "m" => {
+                    // Syntax: `merge [-C <commit> | -c <commit>] <label>... [# <oneline>]`
+                    has_graph_cmd = true;
+                    let mut parents: Vec<String> = Vec::new();
+                    let mut skip_next = false;
+                    for tok in parts {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if tok.starts_with(&comment_prefix) || tok.starts_with('#') {
+                            break;
+                        }
+                        if tok == "-C" || tok == "-c" {
+                            skip_next = true;
+                            continue;
+                        }
+                        if tok.starts_with("-C") || tok.starts_with("-c") {
+                            continue;
+                        }
+                        if tok.starts_with('-') {
+                            continue;
+                        }
+                        queue_rev(tok);
+                        parents.push(tok.to_string());
+                    }
+                    if !parents.is_empty() {
+                        raw_steps.push(RawStep::Merge(parents));
                     }
                 }
                 _ => {}
             }
         }
-        return (oids, extra_paths);
+
+        if has_graph_cmd {
+            // Seed pre-existing `refs/rewritten/*` labels (and `onto` from `rebase-merge/onto`)
+            // in ONE `for-each-ref` call only when `--rebase-merges` instructions exist.
+            if let Ok(refs_raw) = engine.run_git(&[
+                "for-each-ref",
+                "--format=%(refname:strip=2)%00%(objectname)",
+                "refs/rewritten",
+            ]) {
+                for line in refs_raw.lines() {
+                    if let Some((name, oid)) = line.split_once('\0') {
+                        let name = name.trim();
+                        let oid = oid.trim();
+                        if !name.is_empty() && !oid.is_empty() {
+                            plan.initial_labels.insert(name.to_string(), oid.to_string());
+                        }
+                    }
+                }
+            }
+            if !plan.initial_labels.contains_key("onto")
+                && let Ok(onto_oid) = read_text_long_path(&git_path_in_repo(engine, "rebase-merge/onto"))
+            {
+                let trimmed = onto_oid.trim();
+                if !trimmed.is_empty() {
+                    plan.initial_labels
+                        .insert("onto".to_string(), trimmed.to_string());
+                }
+            }
+        }
+
+        let rev_refs: Vec<&str> = revs_to_resolve.iter().map(String::as_str).collect();
+        let resolved_map = engine.resolve_commit_oids_batch(&rev_refs);
+
+        for step in raw_steps {
+            match step {
+                RawStep::Commit(rev) => {
+                    if let Some(oid) = resolved_map.get(&rev) {
+                        plan.steps.push(RebaseResumeStep::ApplyCommit(oid.clone()));
+                    }
+                }
+                RawStep::Label(name) => {
+                    plan.steps.push(RebaseResumeStep::Label(name));
+                }
+                RawStep::Reset(target) => {
+                    let is_label = plan.initial_labels.contains_key(&target)
+                        || defined_labels.contains(&target)
+                        || target == "[head]";
+                    let resolved = if is_label {
+                        target
+                    } else {
+                        resolved_map.get(&target).cloned().unwrap_or(target)
+                    };
+                    plan.steps.push(RebaseResumeStep::Reset(resolved));
+                }
+                RawStep::Merge(parents) => {
+                    let mapped: Vec<String> = parents
+                        .into_iter()
+                        .map(|p| {
+                            if plan.initial_labels.contains_key(&p) || defined_labels.contains(&p) {
+                                p
+                            } else {
+                                resolved_map.get(&p).cloned().unwrap_or(p)
+                            }
+                        })
+                        .collect();
+                    plan.steps.push(RebaseResumeStep::Merge(mapped));
+                }
+            }
+        }
+        return plan;
     }
 
-    // Legacy `git rebase --apply` queue fallback (`rebase-apply/next..last`).
+    // Legacy `git rebase --apply` queue (`rebase-apply/next..last`) + `autostash`.
+    // When paused on conflict at `next`, both `--continue` (commits current index as `next`)
+    // and `--skip` (resets to HEAD) proceed by applying patches `(next + 1)..=last`.
     let apply_next = git_path_in_repo(engine, "rebase-apply/next");
     let apply_last = git_path_in_repo(engine, "rebase-apply/last");
     if let (Ok(next_s), Ok(last_s)) = (read_text_long_path(&apply_next), read_text_long_path(&apply_last))
         && let (Ok(next), Ok(last)) = (next_s.trim().parse::<usize>(), last_s.trim().parse::<usize>())
     {
-        let start = if is_skip { next.saturating_add(1) } else { next };
+        plan.autostash_oid = read_text_long_path(&git_path_in_repo(engine, "rebase-apply/autostash"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let start = next.saturating_add(1);
+        let mut patches: Vec<(Option<String>, String)> = Vec::new();
+        let mut candidate_oids: Vec<String> = Vec::new();
+        let mut seen_oids: HashSet<String> = HashSet::new();
         for i in start..=last {
             let patch_path = git_path_in_repo(engine, &format!("rebase-apply/{i:04}"));
             if let Ok(patch) = read_text_long_path(&patch_path) {
-                for line in patch.lines() {
-                    if let Some(p) = line
-                        .strip_prefix("+++ b/")
-                        .or_else(|| line.strip_prefix("rename to "))
-                        .or_else(|| line.strip_prefix("copy to "))
-                    {
-                        let p = p.trim();
-                        if !p.is_empty() && p != "/dev/null" {
-                            extra_paths.push(p.to_string());
-                        }
-                    }
+                let maybe_oid = extract_mbox_commit_oid(&patch);
+                if let Some(ref oid) = maybe_oid
+                    && seen_oids.insert(oid.clone())
+                {
+                    candidate_oids.push(oid.clone());
                 }
+                patches.push((maybe_oid, patch));
+            }
+        }
+        let oid_refs: Vec<&str> = candidate_oids.iter().map(String::as_str).collect();
+        let verified = engine.resolve_commit_oids_batch(&oid_refs);
+        for (maybe_oid, patch) in patches {
+            if let Some(oid) = maybe_oid.and_then(|o| verified.get(&o).cloned()) {
+                plan.steps.push(RebaseResumeStep::ApplyCommit(oid));
+            } else {
+                // External mailbox patch (`git am`) whose commit is not in the local object store:
+                // parse ALL target paths including binary, empty, C-quoted, and custom-prefix diffs.
+                plan.extra_paths
+                    .extend(crate::diff::extract_patch_target_paths(&patch));
             }
         }
     }
 
-    (oids, extra_paths)
+    plan
 }
 
 pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
-    let (remaining_oids, extra_paths) = collect_pending_rebase_steps(engine, false);
-    engine.check_rebase_resume_ignored_file_conflicts(&remaining_oids, &extra_paths, false)?;
+    let plan = collect_pending_rebase_plan(engine);
+    engine.check_rebase_resume_ignored_file_conflicts(&plan, false)?;
     let mut cmd = base_command(engine.git_binary());
     if let Some(ch) = saved_comment_char(engine) {
         cmd.args(["-c", &format!("core.commentChar={ch}")]);
@@ -518,8 +678,8 @@ pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
 }
 
 pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
-    let (remaining_oids, extra_paths) = collect_pending_rebase_steps(engine, true);
-    engine.check_rebase_resume_ignored_file_conflicts(&remaining_oids, &extra_paths, true)?;
+    let plan = collect_pending_rebase_plan(engine);
+    engine.check_rebase_resume_ignored_file_conflicts(&plan, true)?;
     let mut cmd = base_command(engine.git_binary());
     if let Some(ch) = saved_comment_char(engine) {
         cmd.args(["-c", &format!("core.commentChar={ch}")]);
@@ -536,8 +696,16 @@ pub fn rebase_abort(engine: &GitEngine) -> Result<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    if let Some(ref orig) = orig_head {
-        engine.check_rebase_abort_ignored_file_conflicts(orig)?;
+    let autostash = read_text_long_path(&git_path_in_repo(engine, "rebase-merge/autostash"))
+        .or_else(|_| read_text_long_path(&git_path_in_repo(engine, "rebase-apply/autostash")))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if orig_head.is_some() || autostash.is_some() {
+        engine.check_rebase_abort_ignored_file_conflicts(
+            orig_head.as_deref().unwrap_or(""),
+            autostash.as_deref(),
+        )?;
     }
     #[cfg(target_os = "windows")]
     return engine.run_git(&["-c", "core.longpaths=true", "rebase", "--abort"]);
@@ -954,5 +1122,262 @@ mod tests {
         rebase_abort(&engine).unwrap();
         assert_eq!(engine.detect_repo_state(), RepoState::Clean);
         let _ = std::fs::remove_dir_all(engine.repo_path);
+    }
+
+    #[test]
+    fn external_rebase_merges_autostash_and_apply_protect_ignored_files() {
+        // 1. External `git rebase -r` (`--rebase-merges` with `merge -C <orig> <label>`)
+        {
+            let engine = repo();
+            std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "base\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("base rm", false, false).unwrap();
+
+            engine.create_branch("topic", None, true).unwrap();
+            std::fs::write(engine.repo_path.join("secret.env"), "FROM_TOPIC\n").unwrap();
+            engine.run_git(&["add", "-f", "secret.env"]).unwrap();
+            engine.commit("topic adds secret", false, false).unwrap();
+
+            engine.checkout("main").unwrap();
+            engine.create_branch("feat", None, true).unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "feat-c\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("feat edits c", false, false).unwrap();
+            engine
+                .run_git(&["merge", "--no-ff", "topic", "-m", "Merge topic"])
+                .unwrap();
+
+            engine.checkout("main").unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "main-c\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("main edits c", false, false).unwrap();
+
+            engine.checkout("feat").unwrap();
+            // Start external `git rebase -r main` -> pauses on conflict in `feat edits c`
+            // with `merge -C <oid> Merge-topic # Merge topic` remaining in git-rebase-todo!
+            let _ = engine.run_git(&["rebase", "-r", "main"]);
+            assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+
+            std::fs::write(engine.repo_path.join("c.txt"), "resolved\n").unwrap();
+            engine.stage_file("c.txt").unwrap();
+            std::fs::write(engine.repo_path.join("secret.env"), "LOCAL_RM_KEEP\n").unwrap();
+
+            let legacy = engine.clone().with_legacy_merge_guard_for_test();
+            for (label, eng) in [("default", &engine), ("legacy", &legacy)] {
+                let err = rebase_continue(eng).expect_err(&format!(
+                    "{label}: external rebase -r continue must protect secret.env from merge step"
+                ));
+                assert!(err.to_string().contains("secret.env"), "{label}: {err}");
+                assert_eq!(
+                    std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+                    "LOCAL_RM_KEEP\n"
+                );
+            }
+            std::fs::remove_file(engine.repo_path.join("secret.env")).unwrap();
+            rebase_abort(&engine).unwrap();
+            let _ = std::fs::remove_dir_all(&engine.repo_path);
+        }
+
+        // 2. External `git rebase --autostash` -> ignored file colliding with autostash MUST be
+        //    protected across continue, skip, AND abort!
+        {
+            let engine = repo();
+            std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "base\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("base as", false, false).unwrap();
+
+            engine.create_branch("feat", None, true).unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "feat-c\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("feat edits c", false, false).unwrap();
+
+            engine.checkout("main").unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "main-c\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("main edits c", false, false).unwrap();
+
+            engine.checkout("feat").unwrap();
+            // Stage `secret.env` so `git rebase --autostash` captures it in `rebase-merge/autostash`
+            // and removes it from disk during rebase.
+            std::fs::write(engine.repo_path.join("secret.env"), "FROM_AUTOSTASH\n").unwrap();
+            engine.run_git(&["add", "-f", "secret.env"]).unwrap();
+            let _ = engine.run_git(&["rebase", "--autostash", "main"]);
+            assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+            assert!(engine.git_dir().join("rebase-merge/autostash").is_file());
+            assert!(!engine.repo_path.join("secret.env").exists());
+
+            // Resolve conflict and create local ignored `secret.env`.
+            std::fs::write(engine.repo_path.join("c.txt"), "resolved\n").unwrap();
+            engine.stage_file("c.txt").unwrap();
+            std::fs::write(engine.repo_path.join("secret.env"), "LOCAL_AS_KEEP\n").unwrap();
+
+            let legacy = engine.clone().with_legacy_merge_guard_for_test();
+            for (label, eng) in [("default", &engine), ("legacy", &legacy)] {
+                let err_c = rebase_continue(eng).expect_err(&format!(
+                    "{label}: autostash rebase_continue must protect secret.env"
+                ));
+                assert!(err_c.to_string().contains("secret.env"), "{label} c: {err_c}");
+                let err_s = rebase_skip(eng)
+                    .expect_err(&format!("{label}: autostash rebase_skip must protect secret.env"));
+                assert!(err_s.to_string().contains("secret.env"), "{label} s: {err_s}");
+                let err_a = rebase_abort(eng).expect_err(&format!(
+                    "{label}: autostash rebase_abort must protect secret.env"
+                ));
+                assert!(err_a.to_string().contains("secret.env"), "{label} a: {err_a}");
+                assert_eq!(
+                    std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+                    "LOCAL_AS_KEEP\n"
+                );
+            }
+            std::fs::remove_file(engine.repo_path.join("secret.env")).unwrap();
+            rebase_abort(&engine).unwrap();
+            let _ = std::fs::remove_dir_all(&engine.repo_path);
+        }
+
+        // 3. External `git rebase --apply` where remaining patches add a BINARY ignored file
+        //    and an EMPTY ignored file (neither has a `+++ b/...` line!).
+        {
+            let engine = repo();
+            std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "base\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("base apply", false, false).unwrap();
+
+            engine.create_branch("feat", None, true).unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "feat-c\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("feat conflict", false, false).unwrap();
+
+            std::fs::write(engine.repo_path.join("bin.env"), [0u8, 1, 2, 255]).unwrap();
+            engine.run_git(&["add", "-f", "bin.env"]).unwrap();
+            engine.commit("feat bin", false, false).unwrap();
+
+            std::fs::write(engine.repo_path.join("empty.env"), b"").unwrap();
+            engine.run_git(&["add", "-f", "empty.env"]).unwrap();
+            engine.commit("feat empty", false, false).unwrap();
+
+            engine.checkout("main").unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "main-c\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("main conflict", false, false).unwrap();
+
+            engine.checkout("feat").unwrap();
+            let _ = engine.run_git(&["rebase", "--apply", "main"]);
+            assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+
+            std::fs::write(engine.repo_path.join("c.txt"), "resolved\n").unwrap();
+            engine.stage_file("c.txt").unwrap();
+            std::fs::write(engine.repo_path.join("bin.env"), "USER_BIN\n").unwrap();
+            std::fs::write(engine.repo_path.join("empty.env"), "USER_EMPTY\n").unwrap();
+
+            let err_bin =
+                rebase_continue(&engine).expect_err("rebase --apply continue must protect bin.env/empty.env");
+            assert!(
+                err_bin.to_string().contains("bin.env") || err_bin.to_string().contains("empty.env"),
+                "got: {err_bin}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("bin.env")).unwrap(),
+                "USER_BIN\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("empty.env")).unwrap(),
+                "USER_EMPTY\n"
+            );
+
+            // Also verify fallback patch parser when `From <oid>` is absent (external `git am`).
+            let p2 = engine.git_dir().join("rebase-apply/0002");
+            let raw_p2 = std::fs::read_to_string(&p2).unwrap();
+            let stripped_p2 = raw_p2.lines().skip(1).collect::<Vec<_>>().join("\n") + "\n";
+            std::fs::write(&p2, stripped_p2).unwrap();
+            std::fs::remove_file(engine.repo_path.join("empty.env")).unwrap();
+            let err_fallback = rebase_continue(&engine)
+                .expect_err("rebase --apply patch fallback must protect binary bin.env without +++ line");
+            assert!(
+                err_fallback.to_string().contains("bin.env"),
+                "got: {err_fallback}"
+            );
+
+            std::fs::remove_file(engine.repo_path.join("bin.env")).unwrap();
+            rebase_abort(&engine).unwrap();
+            let _ = std::fs::remove_dir_all(&engine.repo_path);
+        }
+    }
+
+    #[test]
+    fn large_800_commit_rebase_resume_avoids_windows_cli_limit_and_detects_tail_conflict() {
+        let engine = repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base 800", false, false).unwrap();
+        let base_oid = engine.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // Generate 800 commits cleanly in ~0.2s via `git fast-import` (commit #800 adds `secret.env`).
+        let mut fi = String::with_capacity(800 * 180);
+        for i in 1..=800usize {
+            let file = if i == 800 {
+                "secret.env".to_string()
+            } else {
+                format!("f_{i:04}.txt")
+            };
+            let body = format!("commit-{i}\n");
+            fi.push_str("commit refs/heads/bulk800\n");
+            fi.push_str(&format!("mark :{i}\n"));
+            fi.push_str(&format!("committer Test <t@t> {} +0000\n", 1_700_000_000 + i));
+            fi.push_str(&format!("data {}\ncommit {i}\n", format!("commit {i}\n").len()));
+            if i == 1 {
+                fi.push_str(&format!("from {base_oid}\n"));
+            } else {
+                fi.push_str(&format!("from :{}\n", i - 1));
+            }
+            fi.push_str(&format!("M 100644 inline {file}\n"));
+            fi.push_str(&format!("data {}\n{body}", body.len()));
+        }
+        engine
+            .run_git_with_stdin(&["fast-import", "--quiet"], &fi)
+            .unwrap();
+
+        let oids_raw = engine
+            .run_git(&["rev-list", "--reverse", &format!("{base_oid}..bulk800")])
+            .unwrap();
+        let oids: Vec<&str> = oids_raw
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(oids.len(), 800);
+
+        // Synthesize an in-progress `rebase-merge/git-rebase-todo` with all 800 commits (short SHAs)
+        // exceeding 32 KiB if passed on Windows argv!
+        let rm_dir = engine.git_dir().join("rebase-merge");
+        std::fs::create_dir_all(&rm_dir).unwrap();
+        let mut todo = String::with_capacity(800 * 24);
+        for oid in &oids {
+            todo.push_str("pick ");
+            todo.push_str(&oid[..12]);
+            todo.push_str(" msg\n");
+        }
+        std::fs::write(rm_dir.join("git-rebase-todo"), &todo).unwrap();
+        std::fs::write(rm_dir.join("onto"), format!("{base_oid}\n")).unwrap();
+        std::fs::write(rm_dir.join("orig-head"), format!("{}\n", oids[799])).unwrap();
+
+        // 1. With local ignored `secret.env` present, check MUST NOT overflow CLI and MUST catch #800!
+        std::fs::write(engine.repo_path.join("secret.env"), "KEEP_800\n").unwrap();
+        let plan = collect_pending_rebase_plan(&engine);
+        assert_eq!(plan.steps.len(), 800);
+        let err = engine
+            .check_rebase_resume_ignored_file_conflicts(&plan, false)
+            .expect_err("800-commit resume pre-check must catch secret.env in commit 800");
+        assert!(err.to_string().contains("secret.env"), "got: {err}");
+
+        // 2. Without conflicting ignored file, 800-commit resume pre-check succeeds quickly with fast path!
+        std::fs::remove_file(engine.repo_path.join("secret.env")).unwrap();
+        engine
+            .check_rebase_resume_ignored_file_conflicts(&plan, false)
+            .expect("800-commit resume pre-check must succeed cleanly without CLI overflow");
+
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
 }

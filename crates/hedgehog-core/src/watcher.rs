@@ -1,4 +1,6 @@
 use notify::event::ModifyKind;
+#[cfg(any(target_os = "linux", test))]
+use notify::event::RenameMode;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -10,6 +12,10 @@ use std::time::{Duration, Instant};
 const MAX_LINUX_WATCHED_DIRS: usize = 4096;
 #[cfg(target_os = "linux")]
 const MAX_PENDING_NEW_DIRS: usize = 256;
+#[cfg(target_os = "linux")]
+const LINUX_WATCH_RECLAIM_INTERVAL: Duration = Duration::from_secs(30);
+
+const INDEX_RELOAD_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
 const NOISY_WORKTREE_DIRS: &[&str] = &["target", "node_modules", "dist", ".next", ".venv", "__pycache__"];
 
@@ -84,23 +90,22 @@ impl TrackedNoisyPaths {
     }
 }
 
-fn load_tracked_noisy_paths(repo_path: &Path) -> TrackedNoisyPaths {
+/// Loads Git-tracked files under otherwise noisy directory names (`dist/`, `target/`, etc.).
+/// Returns `None` when Git fails or exits non-zero (e.g. transient `.git/index.lock` or I/O
+/// error) so callers preserve the previously known tracked set and retry instead of wiping it.
+fn load_tracked_noisy_paths(repo_path: &Path) -> Option<TrackedNoisyPaths> {
     let mut tracked = TrackedNoisyPaths::default();
     if !repo_path.join(".git").exists() {
-        return tracked;
+        return Some(tracked);
     }
-    let Ok(git_bin) = crate::git_exec::detect_git_binary() else {
-        return tracked;
-    };
+    let git_bin = crate::git_exec::detect_git_binary().ok()?;
     let mut cmd = crate::git_exec::base_command(&git_bin);
     cmd.current_dir(repo_path)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["ls-files", "--cached", "-z"]);
-    let Ok(output) = cmd.output() else {
-        return tracked;
-    };
+    let output = cmd.output().ok()?;
     if !output.status.success() {
-        return tracked;
+        return None;
     }
     // Scan raw NUL-delimited bytes in place so non-noisy paths allocate nothing.
     for entry in output.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
@@ -112,7 +117,40 @@ fn load_tracked_noisy_paths(repo_path: &Path) -> TrackedNoisyPaths {
             tracked.insert_git_path(path);
         }
     }
-    tracked
+    Some(tracked)
+}
+
+/// Classifies a filesystem event into `(removed_paths, candidate_added_paths)` for Linux
+/// non-recursive watch maintenance, covering `Create`, `Remove`, AND directory renames/moves
+/// (`Modify(ModifyKind::Name(From | To | Both | Any))`).
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_dir_event(event: &Event) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    match event.kind {
+        EventKind::Create(_) => (Vec::new(), event.paths.clone()),
+        EventKind::Remove(_) => (event.paths.clone(), Vec::new()),
+        EventKind::Modify(ModifyKind::Name(mode)) => match mode {
+            RenameMode::From => (event.paths.clone(), Vec::new()),
+            RenameMode::To => (Vec::new(), event.paths.clone()),
+            RenameMode::Both => {
+                let removed = event.paths.first().cloned().into_iter().collect();
+                let added = event.paths.get(1).cloned().into_iter().collect();
+                (removed, added)
+            }
+            _ => {
+                let mut removed = Vec::new();
+                let mut added = Vec::new();
+                for p in &event.paths {
+                    if p.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
+                        added.push(p.clone());
+                    } else {
+                        removed.push(p.clone());
+                    }
+                }
+                (removed, added)
+            }
+        },
+        _ => (Vec::new(), Vec::new()),
+    }
 }
 
 /// Low-overhead filesystem watcher for automatic repository status/graph refresh.
@@ -123,7 +161,8 @@ fn load_tracked_noisy_paths(repo_path: &Path) -> TrackedNoisyPaths {
 ///   so `git status` itself never triggers an infinite refresh feedback loop.
 /// - Watches external `git_dir` / `git_common_dir` for linked worktrees and submodules.
 /// - On Linux (`inotify`), recursively watches `refs/` and dynamically registers newly created
-///   non-noisy directories while capping total watches so `max_user_watches` is never exhausted.
+///   and renamed/moved non-noisy directories while capping total watches so `max_user_watches`
+///   is never exhausted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WatcherSeq {
     pub change: u64,
@@ -139,6 +178,7 @@ pub struct RepoWatcher {
     tracked_noisy: Arc<RwLock<TrackedNoisyPaths>>,
     index_dirty: Arc<AtomicBool>,
     index_reload_in_flight: Arc<AtomicBool>,
+    index_reload_retry_after: Arc<Mutex<Option<Instant>>>,
     saw_noisy_during_reload: Arc<AtomicBool>,
     change_seq: Arc<AtomicU64>,
     acked_seq: AtomicU64,
@@ -146,17 +186,95 @@ pub struct RepoWatcher {
     acked_meta_seq: AtomicU64,
     last_fired: Mutex<Instant>,
     #[cfg(target_os = "linux")]
-    pending_new_dirs: Arc<Mutex<Vec<PathBuf>>>,
+    pending_new_dirs: Arc<Mutex<HashSet<PathBuf>>>,
     #[cfg(target_os = "linux")]
-    pending_removed_dirs: Arc<Mutex<Vec<PathBuf>>>,
+    pending_removed_dirs: Arc<Mutex<HashSet<PathBuf>>>,
     #[cfg(target_os = "linux")]
     watched_dirs: Arc<Mutex<HashSet<PathBuf>>>,
+    #[cfg(target_os = "linux")]
+    last_linux_reclaim: Mutex<Option<Instant>>,
+}
+
+/// Applies one index-reload result to `tracked_noisy`, returning `true` on success or `false` on
+/// transient lookup failure (preserving the previously known tracked set so failed `git ls-files`
+/// queries never wipe tracked `dist/`/`target/` auto-refresh entries).
+#[allow(clippy::too_many_arguments)]
+fn apply_index_reload_result(
+    refreshed: Option<TrackedNoisyPaths>,
+    #[cfg(target_os = "linux")] repo_path: &Path,
+    tracked_noisy: &Arc<RwLock<TrackedNoisyPaths>>,
+    index_dirty: &Arc<AtomicBool>,
+    retry_after: &Arc<Mutex<Option<Instant>>>,
+    saw_noisy: &Arc<AtomicBool>,
+    change_seq: &Arc<AtomicU64>,
+    #[cfg(target_os = "linux")] watcher: &Arc<Mutex<RecommendedWatcher>>,
+    #[cfg(target_os = "linux")] watched_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
+) -> bool {
+    let Some(refreshed) = refreshed else {
+        // Keep existing `tracked_noisy` AND `saw_noisy` intact; schedule a bounded backoff retry
+        // so the next `poll_changed()` (or next `.git/index` FS event) reloads cleanly once Git
+        // releases the index lock.
+        if let Ok(mut deadline) = retry_after.lock() {
+            *deadline = Some(Instant::now() + INDEX_RELOAD_RETRY_BACKOFF);
+        }
+        index_dirty.store(true, Ordering::Release);
+        return false;
+    };
+
+    if let Ok(mut deadline) = retry_after.lock() {
+        *deadline = None;
+    }
+
+    let has_any_tracked = !refreshed.is_empty();
+    let mut had_new_tracked_file = false;
+    #[cfg(target_os = "linux")]
+    let mut newly_tracked_dirs: Vec<PathBuf> = Vec::new();
+
+    if let Ok(mut guard) = tracked_noisy.write() {
+        had_new_tracked_file = refreshed.files.iter().any(|f| !guard.files.contains(f));
+        #[cfg(target_os = "linux")]
+        {
+            newly_tracked_dirs = refreshed
+                .dirs
+                .iter()
+                .filter(|rel| !guard.dirs.contains(*rel))
+                .map(|rel| repo_path.join(rel))
+                .filter(|p| p.is_dir())
+                .collect();
+        }
+        *guard = refreshed;
+    }
+
+    // On Linux, watch strictly newly tracked noisy directories immediately on this
+    // background worker (non-recursively, zero `read_dir` subtree scans, skipping any
+    // directory already in `watched_dirs`) so the very first edit is captured by inotify
+    // without waiting for a UI `poll_changed()` tick.
+    #[cfg(target_os = "linux")]
+    if !newly_tracked_dirs.is_empty()
+        && let (Ok(mut watched), Ok(mut w)) = (watched_dirs.lock(), watcher.lock())
+    {
+        for d in newly_tracked_dirs {
+            if watched.len() >= MAX_LINUX_WATCHED_DIRS {
+                break;
+            }
+            if !watched.contains(&d) && w.watch(&d, RecursiveMode::NonRecursive).is_ok() {
+                watched.insert(d);
+            }
+        }
+    }
+
+    let saw_suppressed = saw_noisy.swap(false, Ordering::AcqRel);
+    if had_new_tracked_file || (saw_suppressed && has_any_tracked) {
+        change_seq.fetch_add(1, Ordering::Release);
+    }
+    true
 }
 
 /// Dispatches a coalesced background reload of Git-tracked files under noisy directory names
 /// (e.g. `dist/`, `target/`). Never blocks the caller thread, bumps `change_seq` when a newly
 /// tracked noisy file appears (or a noisy worktree event arrived while the reload was pending)
-/// so the very first edit after staging a `dist` file is never missed, and on Linux immediately
+/// so the very first edit after staging a `dist` file is never missed, preserves existing tracked
+/// paths + retries with backoff if `git ls-files` transiently fails, and on Linux immediately
 /// registers strictly newly added tracked directories non-recursively without re-walking trees.
 #[allow(clippy::too_many_arguments)]
 fn spawn_index_reload_if_needed(
@@ -164,15 +282,24 @@ fn spawn_index_reload_if_needed(
     tracked_noisy: &Arc<RwLock<TrackedNoisyPaths>>,
     index_dirty: &Arc<AtomicBool>,
     in_flight: &Arc<AtomicBool>,
+    retry_after: &Arc<Mutex<Option<Instant>>>,
     saw_noisy_during_reload: &Arc<AtomicBool>,
     change_seq: &Arc<AtomicU64>,
     #[cfg(target_os = "linux")] watcher: &Arc<Mutex<RecommendedWatcher>>,
     #[cfg(target_os = "linux")] watched_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
 ) {
-    if !index_dirty.load(Ordering::Acquire)
-        || in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+    if !index_dirty.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(deadline) = retry_after.lock()
+        && let Some(until) = *deadline
+        && Instant::now() < until
+    {
+        return;
+    }
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
     {
         return;
     }
@@ -180,6 +307,7 @@ fn spawn_index_reload_if_needed(
     let tracked_noisy = Arc::clone(tracked_noisy);
     let index_dirty = Arc::clone(index_dirty);
     let in_flight_worker = Arc::clone(in_flight);
+    let retry_after_worker = Arc::clone(retry_after);
     let saw_noisy = Arc::clone(saw_noisy_during_reload);
     let change_seq = Arc::clone(change_seq);
     #[cfg(target_os = "linux")]
@@ -192,47 +320,24 @@ fn spawn_index_reload_if_needed(
             loop {
                 index_dirty.store(false, Ordering::Release);
                 let refreshed = load_tracked_noisy_paths(&repo_path);
-                let has_any_tracked = !refreshed.is_empty();
-                let mut had_new_tracked_file = false;
-                #[cfg(target_os = "linux")]
-                let mut newly_tracked_dirs: Vec<PathBuf> = Vec::new();
-
-                if let Ok(mut guard) = tracked_noisy.write() {
-                    had_new_tracked_file = refreshed.files.iter().any(|f| !guard.files.contains(f));
+                let ok = apply_index_reload_result(
+                    refreshed,
                     #[cfg(target_os = "linux")]
-                    {
-                        newly_tracked_dirs = refreshed
-                            .dirs
-                            .iter()
-                            .filter(|rel| !guard.dirs.contains(*rel))
-                            .map(|rel| repo_path.join(rel))
-                            .filter(|p| p.is_dir())
-                            .collect();
-                    }
-                    *guard = refreshed;
-                }
-
-                // On Linux, watch strictly newly tracked noisy directories immediately on this
-                // background worker (non-recursively, zero `read_dir` subtree scans, skipping any
-                // directory already in `watched_dirs`) so the very first edit is captured by inotify
-                // without waiting for a UI `poll_changed()` tick.
-                #[cfg(target_os = "linux")]
-                if !newly_tracked_dirs.is_empty()
-                    && let (Ok(mut watched), Ok(mut w)) = (watched_worker.lock(), watcher_worker.lock())
-                {
-                    for d in newly_tracked_dirs {
-                        if watched.len() >= MAX_LINUX_WATCHED_DIRS {
-                            break;
-                        }
-                        if !watched.contains(&d) && w.watch(&d, RecursiveMode::NonRecursive).is_ok() {
-                            watched.insert(d);
-                        }
-                    }
-                }
-
-                let saw_suppressed = saw_noisy.swap(false, Ordering::AcqRel);
-                if had_new_tracked_file || (saw_suppressed && has_any_tracked) {
-                    change_seq.fetch_add(1, Ordering::Release);
+                    &repo_path,
+                    &tracked_noisy,
+                    &index_dirty,
+                    &retry_after_worker,
+                    &saw_noisy,
+                    &change_seq,
+                    #[cfg(target_os = "linux")]
+                    &watcher_worker,
+                    #[cfg(target_os = "linux")]
+                    &watched_worker,
+                );
+                if !ok {
+                    // Release in-flight and wait for backoff or a fresh `.git/index` event.
+                    in_flight_worker.store(false, Ordering::Release);
+                    break;
                 }
 
                 if !index_dirty.load(Ordering::Acquire) {
@@ -266,12 +371,20 @@ impl RepoWatcher {
         let change_seq_cb = Arc::clone(&change_seq);
         let meta_seq = Arc::new(AtomicU64::new(0));
         let meta_seq_cb = Arc::clone(&meta_seq);
-        let tracked_noisy = Arc::new(RwLock::new(load_tracked_noisy_paths(repo_path)));
+        let (initial_tracked, initial_dirty) = match load_tracked_noisy_paths(repo_path) {
+            Some(t) => (t, false),
+            None => (TrackedNoisyPaths::default(), true),
+        };
+        let tracked_noisy = Arc::new(RwLock::new(initial_tracked));
         let tracked_cb = Arc::clone(&tracked_noisy);
-        let index_dirty = Arc::new(AtomicBool::new(false));
+        let index_dirty = Arc::new(AtomicBool::new(initial_dirty));
         let index_dirty_cb = Arc::clone(&index_dirty);
         let index_reload_in_flight = Arc::new(AtomicBool::new(false));
         let in_flight_cb = Arc::clone(&index_reload_in_flight);
+        let index_reload_retry_after: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(
+            initial_dirty.then(|| Instant::now() + INDEX_RELOAD_RETRY_BACKOFF),
+        ));
+        let retry_after_cb = Arc::clone(&index_reload_retry_after);
         let saw_noisy_during_reload = Arc::new(AtomicBool::new(false));
         let saw_noisy_cb = Arc::clone(&saw_noisy_during_reload);
 
@@ -286,11 +399,11 @@ impl RepoWatcher {
         let cb_common = git_common_owned.clone();
 
         #[cfg(target_os = "linux")]
-        let pending_new_dirs: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_new_dirs: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
         #[cfg(target_os = "linux")]
         let cb_pending = Arc::clone(&pending_new_dirs);
         #[cfg(target_os = "linux")]
-        let pending_removed_dirs: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_removed_dirs: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
         #[cfg(target_os = "linux")]
         let cb_removed = Arc::clone(&pending_removed_dirs);
         #[cfg(target_os = "linux")]
@@ -305,6 +418,10 @@ impl RepoWatcher {
 
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if is_git_index_event(&res, &cb_root, cb_git.as_deref(), cb_common.as_deref()) {
+                // Clear any prior retry backoff since Git just updated `.git/index`.
+                if let Ok(mut deadline) = retry_after_cb.lock() {
+                    *deadline = None;
+                }
                 index_dirty_cb.store(true, Ordering::Release);
                 // Start reloading tracked noisy paths immediately rather than waiting for the
                 // next UI `poll_changed()` tick so edits right after `git add` are not missed.
@@ -315,6 +432,7 @@ impl RepoWatcher {
                         &tracked_cb,
                         &index_dirty_cb,
                         &in_flight_cb,
+                        &retry_after_cb,
                         &saw_noisy_cb,
                         &change_seq_cb,
                         &w_arc,
@@ -327,6 +445,7 @@ impl RepoWatcher {
                     &tracked_cb,
                     &index_dirty_cb,
                     &in_flight_cb,
+                    &retry_after_cb,
                     &saw_noisy_cb,
                     &change_seq_cb,
                 );
@@ -336,33 +455,36 @@ impl RepoWatcher {
 
             #[cfg(target_os = "linux")]
             if let Ok(ref event) = res {
-                if matches!(event.kind, EventKind::Create(_))
-                    && let Ok(mut pending) = cb_pending.lock()
-                {
-                    for p in &event.paths {
-                        if pending.len() >= MAX_PENDING_NEW_DIRS {
-                            break;
-                        }
-                        if !is_noisy_path_with_tracked(
-                            p,
-                            &cb_root,
-                            cb_git.as_deref(),
-                            cb_common.as_deref(),
-                            tracked_ref,
-                        ) && p.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink())
-                            && !pending.contains(p)
-                        {
-                            pending.push(p.clone());
-                        }
-                    }
-                } else if matches!(event.kind, EventKind::Remove(_))
+                let (removed_paths, added_paths) = classify_linux_dir_event(event);
+                if !removed_paths.is_empty()
                     && let Ok(mut removed) = cb_removed.lock()
                 {
-                    for p in &event.paths {
+                    for p in removed_paths {
                         if removed.len() >= MAX_PENDING_NEW_DIRS {
                             break;
                         }
-                        removed.push(p.clone());
+                        removed.insert(p);
+                    }
+                }
+                if !added_paths.is_empty()
+                    && let Ok(mut pending) = cb_pending.lock()
+                {
+                    for p in added_paths {
+                        if pending.len() >= MAX_PENDING_NEW_DIRS {
+                            break;
+                        }
+                        if !pending.contains(&p)
+                            && !is_noisy_path_with_tracked(
+                                &p,
+                                &cb_root,
+                                cb_git.as_deref(),
+                                cb_common.as_deref(),
+                                tracked_ref,
+                            )
+                            && p.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink())
+                        {
+                            pending.insert(p);
+                        }
                     }
                 }
             }
@@ -382,7 +504,8 @@ impl RepoWatcher {
                 && is_noisy_worktree_content_event(&res, &cb_root)
             {
                 // An edit inside `dist/`/`target/` arrived while the index reload was still in
-                // flight; flag it so the reload worker bumps `change_seq` once finished.
+                // flight (or waiting to retry after a transient failure); flag it so the reload
+                // worker bumps `change_seq` once finished.
                 saw_noisy_cb.store(true, Ordering::Release);
             }
         })?;
@@ -412,6 +535,7 @@ impl RepoWatcher {
                 &tracked_noisy,
                 &index_dirty,
                 &index_reload_in_flight,
+                &index_reload_retry_after,
                 &saw_noisy_during_reload,
                 &change_seq,
                 &arc,
@@ -446,6 +570,7 @@ impl RepoWatcher {
             tracked_noisy,
             index_dirty,
             index_reload_in_flight,
+            index_reload_retry_after,
             saw_noisy_during_reload,
             change_seq,
             acked_seq: AtomicU64::new(0),
@@ -458,6 +583,8 @@ impl RepoWatcher {
             pending_removed_dirs,
             #[cfg(target_os = "linux")]
             watched_dirs,
+            #[cfg(target_os = "linux")]
+            last_linux_reclaim: Mutex::new(None),
         })
     }
 
@@ -514,6 +641,7 @@ impl RepoWatcher {
             &self.tracked_noisy,
             &self.index_dirty,
             &self.index_reload_in_flight,
+            &self.index_reload_retry_after,
             &self.saw_noisy_during_reload,
             &self.change_seq,
             #[cfg(target_os = "linux")]
@@ -546,11 +674,11 @@ impl RepoWatcher {
     #[cfg(target_os = "linux")]
     fn register_pending_linux_dirs(&self) {
         let removed: Vec<PathBuf> = match self.pending_removed_dirs.lock() {
-            Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
+            Ok(mut q) if !q.is_empty() => q.drain().collect(),
             _ => Vec::new(),
         };
-        let added: Vec<PathBuf> = match self.pending_new_dirs.lock() {
-            Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
+        let mut added: Vec<PathBuf> = match self.pending_new_dirs.lock() {
+            Ok(mut q) if !q.is_empty() => q.drain().collect(),
             _ => Vec::new(),
         };
         if removed.is_empty() && added.is_empty() {
@@ -563,19 +691,47 @@ impl RepoWatcher {
             return;
         };
         let tracked_guard = self.tracked_noisy.read().ok();
-        for rem in removed {
-            watched.retain(|p| !p.starts_with(&rem));
+        if !removed.is_empty() {
+            let to_unwatch: Vec<PathBuf> = watched
+                .iter()
+                .filter(|p| removed.iter().any(|rem| p.starts_with(rem)))
+                .cloned()
+                .collect();
+            for stale in to_unwatch {
+                let _ = watcher.unwatch(&stale);
+                watched.remove(&stale);
+            }
         }
-        // Reclaim watches for any directories that disappeared without an explicit remove event.
+        // Reclaim watches for directories that disappeared without an explicit remove event,
+        // throttled to avoid repeated O(4096) `stat()` sweeps on every FS event when at cap.
         if watched.len() >= MAX_LINUX_WATCHED_DIRS {
-            watched.retain(|p| p.is_dir());
+            let should_reclaim = self
+                .last_linux_reclaim
+                .lock()
+                .map(|mut last| {
+                    let due = last.is_none_or(|t| t.elapsed() >= LINUX_WATCH_RECLAIM_INTERVAL);
+                    if due {
+                        *last = Some(Instant::now());
+                    }
+                    due
+                })
+                .unwrap_or(false);
+            if should_reclaim {
+                let vanished: Vec<PathBuf> = watched.iter().filter(|p| !p.is_dir()).cloned().collect();
+                for stale in vanished {
+                    let _ = watcher.unwatch(&stale);
+                    watched.remove(&stale);
+                }
+            }
         }
-        let mut seen_added = HashSet::with_capacity(added.len());
+        // Process shallowest directories first so watching a parent covers newly created or
+        // moved-in child paths in one pass without redundant `read_dir` calls.
+        added.sort_by_key(|p| p.as_os_str().len());
         for dir in added {
             if watched.len() >= MAX_LINUX_WATCHED_DIRS {
                 break;
             }
-            if !seen_added.insert(dir.clone()) || watched.contains(&dir) {
+            if watched.contains(&dir) {
                 continue;
             }
             watch_linux_subtree(
@@ -905,7 +1061,10 @@ fn watch_linux_subtree(
         if watched.len() >= MAX_LINUX_WATCHED_DIRS {
             break;
         }
-        if !watched.contains(&dir) && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+        if watched.contains(&dir) {
+            continue;
+        }
+        if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
             watched.insert(dir.clone());
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1137,7 +1296,7 @@ mod tests {
             .commit("track dist and target files", false, false)
             .unwrap();
 
-        let tracked = load_tracked_noisy_paths(&dir);
+        let tracked = load_tracked_noisy_paths(&dir).expect("index lookup must succeed");
         assert!(tracked.contains_tracked_rel(Path::new("dist/bundle.js")));
         assert!(tracked.contains_tracked_rel(Path::new("target/config.toml")));
         assert!(!tracked.contains_tracked_rel(Path::new("target/debug/app.o")));
@@ -1280,6 +1439,154 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_index_lookup_preserves_tracked_noisy_paths_and_schedules_retry() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_watcher_fail_{}", uuid::Uuid::new_v4()));
+        let engine = crate::GitEngine::init_repo(&dir, "main").unwrap();
+        for (k, v) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgSign", "false"),
+        ] {
+            engine.run_git(&["config", k, v]).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("dist/bundle.js"), "v1\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("track dist", false, false).unwrap();
+
+        let initial = load_tracked_noisy_paths(&dir).expect("initial index load must succeed");
+        assert!(initial.contains_tracked_rel(Path::new("dist/bundle.js")));
+
+        // 1. Corrupt `.git/index` temporarily -> `load_tracked_noisy_paths` MUST return `None`
+        //    (not an empty set!).
+        let index_path = dir.join(".git/index");
+        let saved_index = std::fs::read(&index_path).unwrap();
+        std::fs::write(&index_path, b"CORRUPT").unwrap();
+        assert!(
+            load_tracked_noisy_paths(&dir).is_none(),
+            "failed git ls-files must return None instead of wiping tracked paths"
+        );
+        std::fs::write(&index_path, &saved_index).unwrap();
+        assert!(
+            load_tracked_noisy_paths(&dir)
+                .expect("restored index must reload cleanly")
+                .contains_tracked_rel(Path::new("dist/bundle.js"))
+        );
+
+        // 2. `apply_index_reload_result(None, ...)` MUST preserve existing `tracked_noisy`,
+        //    preserve `saw_noisy`, set retry backoff, and leave `index_dirty == true`.
+        let tracked_noisy = Arc::new(RwLock::new(initial));
+        let index_dirty = Arc::new(AtomicBool::new(false));
+        let retry_after: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let saw_noisy = Arc::new(AtomicBool::new(true));
+        let change_seq = Arc::new(AtomicU64::new(0));
+        #[cfg(target_os = "linux")]
+        let dummy_watcher = Arc::new(Mutex::new(notify::recommended_watcher(|_| {}).unwrap()));
+        #[cfg(target_os = "linux")]
+        let dummy_watched = Arc::new(Mutex::new(HashSet::new()));
+
+        let ok = apply_index_reload_result(
+            None,
+            #[cfg(target_os = "linux")]
+            &dir,
+            &tracked_noisy,
+            &index_dirty,
+            &retry_after,
+            &saw_noisy,
+            &change_seq,
+            #[cfg(target_os = "linux")]
+            &dummy_watcher,
+            #[cfg(target_os = "linux")]
+            &dummy_watched,
+        );
+        assert!(!ok);
+        assert!(
+            tracked_noisy
+                .read()
+                .unwrap()
+                .contains_tracked_rel(Path::new("dist/bundle.js")),
+            "failed reload must preserve previously known dist/bundle.js"
+        );
+        assert!(
+            index_dirty.load(Ordering::Acquire),
+            "must keep index_dirty for retry"
+        );
+        assert!(
+            retry_after.lock().unwrap().is_some(),
+            "must schedule retry backoff"
+        );
+        assert!(
+            saw_noisy.load(Ordering::Acquire),
+            "must preserve saw_noisy flag until retry succeeds"
+        );
+
+        // 3. Subsequent successful retry updates tracked set, clears retry_after, and bumps change_seq!
+        let mut recovered = TrackedNoisyPaths::default();
+        recovered.insert_git_path("dist/bundle.js");
+        recovered.insert_git_path("dist/second.js");
+        let ok2 = apply_index_reload_result(
+            Some(recovered),
+            #[cfg(target_os = "linux")]
+            &dir,
+            &tracked_noisy,
+            &index_dirty,
+            &retry_after,
+            &saw_noisy,
+            &change_seq,
+            #[cfg(target_os = "linux")]
+            &dummy_watcher,
+            #[cfg(target_os = "linux")]
+            &dummy_watched,
+        );
+        assert!(ok2);
+        assert!(retry_after.lock().unwrap().is_none());
+        assert!(
+            tracked_noisy
+                .read()
+                .unwrap()
+                .contains_tracked_rel(Path::new("dist/second.js"))
+        );
+        assert_eq!(change_seq.load(Ordering::Acquire), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_dir_event_classifier_handles_create_remove_and_folder_moves() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_linux_cls_{}", uuid::Uuid::new_v4()));
+        let old_dir = dir.join("old_dir");
+        let new_dir = dir.join("new_dir");
+        std::fs::create_dir_all(&new_dir).unwrap();
+
+        let ev_from =
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From))).add_path(old_dir.clone());
+        let (rem, add) = classify_linux_dir_event(&ev_from);
+        assert_eq!(rem, vec![old_dir.clone()]);
+        assert!(add.is_empty());
+
+        let ev_to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(new_dir.clone());
+        let (rem, add) = classify_linux_dir_event(&ev_to);
+        assert!(rem.is_empty());
+        assert_eq!(add, vec![new_dir.clone()]);
+
+        let ev_both = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(old_dir.clone())
+            .add_path(new_dir.clone());
+        let (rem, add) = classify_linux_dir_event(&ev_both);
+        assert_eq!(rem, vec![old_dir.clone()]);
+        assert_eq!(add, vec![new_dir.clone()]);
+
+        let ev_any = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+            .add_path(old_dir.clone())
+            .add_path(new_dir.clone());
+        let (rem, add) = classify_linux_dir_event(&ev_any);
+        assert_eq!(rem, vec![old_dir.clone()]);
+        assert_eq!(add, vec![new_dir.clone()]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

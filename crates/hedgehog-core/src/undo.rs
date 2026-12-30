@@ -459,8 +459,16 @@ impl UndoActionKind {
                     verify_head(engine, expected_oid, branch)?;
                 }
                 // Never use --3way (writes the index) or checkout (discards
-                // subsequent edits). Git fails atomically on conflicting hunks.
-                let mut args = vec!["-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn"];
+                // subsequent edits). Pass explicit `-p1` matching canonical `a/`/`b/`
+                // headers so patches never target another file. Git fails atomically on
+                // conflicting hunks.
+                let mut args = vec![
+                    "-c",
+                    "apply.ignoreWhitespace=no",
+                    "apply",
+                    "-p1",
+                    "--whitespace=nowarn",
+                ];
                 if redo {
                     args.push("--reverse");
                 }

@@ -133,6 +133,104 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiff> {
     files
 }
 
+/// Extracts all target file paths touched by a raw unified/git patch (such as
+/// `rebase-apply/0001..NNNN`), including binary files, empty new files (`diff --git`
+/// without `+++`), C-quoted non-ASCII/space paths, renames/copies, and patches produced
+/// under custom `diff.noprefix` / `diff.srcPrefix` / `diff.dstPrefix` settings.
+pub(crate) fn extract_patch_target_paths(raw: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_path = |p: String| {
+        if !p.is_empty() && p != "/dev/null" && seen.insert(p.clone()) {
+            paths.push(p);
+        }
+    };
+
+    let mut current_old_from_diff: Option<String> = None;
+    let mut current_new_from_diff: Option<String> = None;
+    let mut current_is_deleted = false;
+    let mut current_saw_plus_or_dest = false;
+
+    let flush_pending = |old_p: &mut Option<String>,
+                         new_p: &mut Option<String>,
+                         is_del: &mut bool,
+                         saw_dest: &mut bool,
+                         push: &mut dyn FnMut(String)| {
+        if !*is_del && !*saw_dest {
+            if let Some(p) = new_p.take() {
+                push(p);
+            } else if let Some(p) = old_p.take() {
+                push(p);
+            }
+        }
+        *old_p = None;
+        *new_p = None;
+        *is_del = false;
+        *saw_dest = false;
+    };
+
+    for line in raw.split_terminator('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("diff --git ") {
+            flush_pending(
+                &mut current_old_from_diff,
+                &mut current_new_from_diff,
+                &mut current_is_deleted,
+                &mut current_saw_plus_or_dest,
+                &mut push_path,
+            );
+            let (old_p, new_p) = parse_diff_git_header(line);
+            current_old_from_diff = (!old_p.is_empty()).then_some(old_p);
+            current_new_from_diff = (!new_p.is_empty()).then_some(new_p);
+            continue;
+        }
+        if line.starts_with("deleted file mode ") {
+            current_is_deleted = true;
+            continue;
+        }
+        if let Some(p) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            current_saw_plus_or_dest = true;
+            push_path(unescape_git_c_quoted(p));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let trimmed = rest.trim_end_matches('\t');
+            if trimmed == "/dev/null" {
+                current_is_deleted = true;
+                current_saw_plus_or_dest = true;
+                continue;
+            }
+            current_saw_plus_or_dest = true;
+            let unescaped = unescape_git_c_quoted(trimmed);
+            if let Some(stripped) = unescaped.strip_prefix("b/") {
+                push_path(stripped.to_string());
+            } else {
+                // Handle custom `diff.dstPrefix` / `diff.mnemonicPrefix` / `diff.noprefix`:
+                // include both the raw path (noprefix) and the path after stripping the first
+                // prefix component (`p1`) so neither variant can slip past the guard.
+                push_path(unescaped.clone());
+                if let Some((_, after_slash)) = unescaped.split_once('/')
+                    && !after_slash.is_empty()
+                {
+                    push_path(after_slash.to_string());
+                }
+            }
+        }
+    }
+
+    flush_pending(
+        &mut current_old_from_diff,
+        &mut current_new_from_diff,
+        &mut current_is_deleted,
+        &mut current_saw_plus_or_dest,
+        &mut push_path,
+    );
+    paths
+}
+
 fn unescape_git_c_quoted(s: &str) -> String {
     let bytes = s.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {

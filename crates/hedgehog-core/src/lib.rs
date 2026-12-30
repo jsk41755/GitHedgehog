@@ -3223,11 +3223,258 @@ mod integration_tests {
 
         // Trigger `check_stash_ignored_file_conflicts` via `stash_apply(0)`.
         fsck_repo.stash_apply(0).unwrap();
+        // Verify `git fsck --full` stays clean.
         let fsck_out = fsck_repo.run_git(&["fsck", "--full"]).unwrap();
         assert!(
             !fsck_out.contains("invalid sha1 pointer"),
             "stash pre-check must never corrupt .git/index cache-tree: {fsck_out}"
         );
         let _ = std::fs::remove_dir_all(&fsck_repo.repo_path);
+    }
+
+    #[test]
+    fn stash_drop_preserves_all_siblings_on_lock_failure_and_drops_in_place() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join("a.txt"), "base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("init", false, false).unwrap();
+
+        for i in 1..=3 {
+            std::fs::write(engine.repo_path.join("a.txt"), format!("s{i}\n")).unwrap();
+            engine.stash_push(Some(&format!("stash-{i}")), false).unwrap();
+        }
+        let before = engine.list_stashes().unwrap();
+        assert_eq!(before.len(), 3);
+        let oids_before: Vec<String> = before.iter().map(|s| s.oid.clone()).collect();
+
+        // Hold `.git/refs/stash.lock` (simulating a failed drop / concurrent lock contention).
+        // Dropping the middle stash MUST fail without wiping the 3 existing stashes (never 3 -> 0!).
+        let stash_ref_lock = engine.git_common_dir().join("refs").join("stash.lock");
+        std::fs::create_dir_all(stash_ref_lock.parent().unwrap()).unwrap();
+        std::fs::write(&stash_ref_lock, b"locked").unwrap();
+        let err = engine.stash_drop_checked(1, &oids_before[1]);
+        let _ = std::fs::remove_file(&stash_ref_lock);
+        assert!(err.is_err(), "drop must fail while refs/stash.lock is held");
+
+        let after_fail = engine.list_stashes().unwrap();
+        let oids_after_fail: Vec<String> = after_fail.iter().map(|s| s.oid.clone()).collect();
+        assert_eq!(
+            oids_after_fail, oids_before,
+            "failed drop must never wipe sibling stashes (3 -> 0)"
+        );
+
+        // Now drop the middle stash cleanly: only `oids_before[1]` disappears; siblings stay intact!
+        engine.stash_drop_checked(1, &oids_before[1]).unwrap();
+        let after_ok = engine.list_stashes().unwrap();
+        let oids_after_ok: Vec<String> = after_ok.iter().map(|s| s.oid.clone()).collect();
+        assert_eq!(
+            oids_after_ok,
+            vec![oids_before[0].clone(), oids_before[2].clone()]
+        );
+
+        // Drop remaining 2 one by one (testing both `entries.len() > 1` and `entries.len() == 1` CAS path).
+        engine.stash_drop_checked(1, &oids_before[2]).unwrap();
+        assert_eq!(engine.list_stashes().unwrap().len(), 1);
+        engine.stash_drop_checked(0, &oids_before[0]).unwrap();
+        assert!(engine.list_stashes().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn diff_prefix_and_format_configs_never_stage_discard_or_undo_wrong_file() {
+        let engine = file_test_repo();
+        std::fs::create_dir_all(engine.repo_path.join("dir")).unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("other")).unwrap();
+        let base_content = "line1\nline2\nline3\nline4\n";
+        std::fs::write(engine.repo_path.join("a.txt"), base_content).unwrap();
+        std::fs::write(engine.repo_path.join("dir/a.txt"), base_content).unwrap();
+        std::fs::write(engine.repo_path.join("other/a.txt"), base_content).unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base identical files", false, false).unwrap();
+
+        // Configure adversarial diff settings that exist in Git 2.45–2.56+ (`diff.srcPrefix`,
+        // `diff.dstPrefix`, `diff.noprefix`, `diff.mnemonicPrefix`, `diff.relative`,
+        // `diff.suppressBlankEmpty`). Without canonical prefix overrides, `dir/a.txt` diffs
+        // strip `dir/` under `git apply -p1` and mutate `a.txt` instead of `dir/a.txt`!
+        for (src_pfx, dst_pfx) in [("", ""), ("x/other/", "y/other/")] {
+            engine.run_git(&["config", "diff.srcPrefix", src_pfx]).unwrap();
+            engine.run_git(&["config", "diff.dstPrefix", dst_pfx]).unwrap();
+            engine.run_git(&["config", "diff.noprefix", "true"]).unwrap();
+            engine
+                .run_git(&["config", "diff.mnemonicPrefix", "true"])
+                .unwrap();
+            engine.run_git(&["config", "diff.relative", "true"]).unwrap();
+            engine
+                .run_git(&["config", "diff.suppressBlankEmpty", "true"])
+                .unwrap();
+
+            let edited = "line1\nEDITED_DIR_A\nline3\nline4\n";
+            std::fs::write(engine.repo_path.join("dir/a.txt"), edited).unwrap();
+
+            // 1. file_diff + stage_hunk + unstage_hunk must target ONLY `dir/a.txt`!
+            let diff = engine.file_diff("dir/a.txt", false, false).unwrap();
+            assert!(
+                diff.header_lines.iter().any(|h| h == "--- a/dir/a.txt"),
+                "file_diff must force canonical a/ prefix: {:?}",
+                diff.header_lines
+            );
+            assert!(
+                diff.header_lines.iter().any(|h| h == "+++ b/dir/a.txt"),
+                "file_diff must force canonical b/ prefix: {:?}",
+                diff.header_lines
+            );
+            engine.stage_hunk(&diff, 0).unwrap();
+            let st_staged = engine.working_tree_status().unwrap();
+            assert_eq!(st_staged.staged.len(), 1);
+            assert_eq!(st_staged.staged[0].path, "dir/a.txt");
+            assert!(
+                st_staged.staged.iter().all(|f| f.path == "dir/a.txt"),
+                "a.txt or other/a.txt must NOT be staged: {:?}",
+                st_staged.staged
+            );
+            let staged_diff = engine.file_diff("dir/a.txt", true, false).unwrap();
+            engine.unstage_hunk(&staged_diff, 0).unwrap();
+            assert!(engine.working_tree_status().unwrap().staged.is_empty());
+
+            // 2. discard_hunk must revert ONLY `dir/a.txt`, leaving `a.txt` and `other/a.txt` untouched!
+            engine.discard_hunk(&diff, 0).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("dir/a.txt")).unwrap(),
+                base_content
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("a.txt")).unwrap(),
+                base_content
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("other/a.txt")).unwrap(),
+                base_content
+            );
+
+            // 3. discard_patch + discard_file + UndoManager::undo must restore ONLY `dir/a.txt`!
+            std::fs::write(engine.repo_path.join("dir/a.txt"), edited).unwrap();
+            let patch = engine.discard_patch("dir/a.txt").unwrap();
+            assert!(patch.contains("--- a/dir/a.txt"), "patch: {patch:?}");
+            assert!(patch.contains("+++ b/dir/a.txt"), "patch: {patch:?}");
+            let (branch, head_oid) = engine.head_snapshot();
+            engine.discard_file("dir/a.txt", false).unwrap();
+            let mut undo = UndoManager::new();
+            undo.push(
+                "discard dir/a.txt",
+                UndoActionKind::DiscardPatch {
+                    file_path: "dir/a.txt".into(),
+                    patch,
+                    branch,
+                    head_oid,
+                },
+            );
+            undo.undo(&engine).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("dir/a.txt")).unwrap(),
+                edited,
+                "Undo must restore dir/a.txt"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("a.txt")).unwrap(),
+                base_content,
+                "Undo must never touch a.txt"
+            );
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("other/a.txt")).unwrap(),
+                base_content,
+                "Undo must never touch other/a.txt"
+            );
+
+            // 4. export_wip_patch must also emit canonical `a/dir/a.txt` / `b/dir/a.txt`!
+            let wip = engine.export_wip_patch().unwrap();
+            assert!(wip.contains("+++ b/dir/a.txt"), "wip: {wip:?}");
+
+            // Reset `dir/a.txt` for next config pair.
+            engine.discard_file("dir/a.txt", false).unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn stage_all_preserves_unmerged_entries_during_file_directory_path_conflicts() {
+        let engine = file_test_repo();
+        std::fs::create_dir_all(engine.repo_path.join("dir")).unwrap();
+        std::fs::write(engine.repo_path.join("dir/sub.txt"), "base\n").unwrap();
+        std::fs::write(engine.repo_path.join("item"), "item-base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        // Case 1: `dir/sub.txt` is UU-conflicted while directory `dir` is replaced by a regular
+        // file `dir` on disk (`? dir` in status). `stage_all()` MUST NOT stage `dir` (which would
+        // wipe all 3 unmerged stages of `dir/sub.txt` from `.git/index`), while still staging
+        // unrelated `clean.txt`!
+        engine.create_branch("other", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("dir/sub.txt"), "theirs\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("theirs dir/sub", false, false).unwrap();
+
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("dir/sub.txt"), "ours\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("ours dir/sub", false, false).unwrap();
+
+        let _ = engine.merge("other", false);
+        assert_eq!(engine.conflicted_paths().unwrap(), vec!["dir/sub.txt"]);
+
+        std::fs::remove_dir_all(engine.repo_path.join("dir")).unwrap();
+        std::fs::write(engine.repo_path.join("dir"), "colliding file\n").unwrap();
+        std::fs::write(engine.repo_path.join("clean.txt"), "unrelated\n").unwrap();
+
+        engine.stage_all().unwrap();
+        assert_eq!(
+            engine.conflicted_paths().unwrap(),
+            vec!["dir/sub.txt"],
+            "stage_all must NEVER wipe unmerged dir/sub.txt when colliding file `dir` exists"
+        );
+        let st = engine.working_tree_status().unwrap();
+        assert!(
+            st.staged.iter().any(|f| f.path == "clean.txt"),
+            "unrelated clean.txt should still be staged: {:?}",
+            st.staged
+        );
+        assert!(
+            !st.staged.iter().any(|f| f.path == "dir"),
+            "colliding file `dir` must not be staged: {:?}",
+            st.staged
+        );
+        engine.merge_abort().unwrap();
+
+        // Case 2: `item` is UD-conflicted while file `item` is replaced by directory `item/child.txt`.
+        engine.create_branch("del-item", None, true).unwrap();
+        engine.run_git(&["rm", "item"]).unwrap();
+        engine.commit("delete item", false, false).unwrap();
+
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("item"), "ours-mod\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("mod item", false, false).unwrap();
+
+        let _ = engine.merge("del-item", false);
+        assert_eq!(engine.conflicted_paths().unwrap(), vec!["item"]);
+        std::fs::remove_file(engine.repo_path.join("item")).unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("item")).unwrap();
+        std::fs::write(engine.repo_path.join("item/child.txt"), "descendant\n").unwrap();
+        std::fs::write(engine.repo_path.join("clean2.txt"), "unrelated2\n").unwrap();
+
+        engine.stage_all().unwrap();
+        assert_eq!(
+            engine.conflicted_paths().unwrap(),
+            vec!["item"],
+            "stage_all must preserve unmerged `item` when colliding `item/child.txt` exists"
+        );
+        let st2 = engine.working_tree_status().unwrap();
+        assert!(st2.staged.iter().any(|f| f.path == "clean2.txt"));
+        assert!(!st2.staged.iter().any(|f| f.path == "item/child.txt"));
+        std::fs::remove_dir_all(engine.repo_path.join("item")).unwrap();
+        engine.merge_abort().unwrap();
+
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
 }
