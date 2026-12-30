@@ -22,8 +22,8 @@ pub const LOCAL_USER_ID: &str = "local-hedgehog-user";
 const RAW_PATCH_BASE64_HEADER: &str = "HEDGEHOG-RAW-PATCH-BASE64-V1\n";
 const RAW_PATCH_BASE64_HEADER_CRLF: &str = "HEDGEHOG-RAW-PATCH-BASE64-V1\r\n";
 
-fn is_valid_base64_payload(encoded: &str) -> bool {
-    let mut non_ws: usize = 0;
+fn decode_base64_payload(encoded: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::with_capacity(encoded.len());
     let mut pad: usize = 0;
     for b in encoded.bytes() {
         if b.is_ascii_whitespace() {
@@ -32,25 +32,259 @@ fn is_valid_base64_payload(encoded: &str) -> bool {
         if b == b'=' {
             pad += 1;
             if pad > 2 {
-                return false;
+                return None;
             }
-            non_ws += 1;
             continue;
         }
         if pad > 0 {
-            return false;
+            return None;
         }
-        if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
-            return false;
-        }
-        non_ws += 1;
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        vals.push(v);
     }
-    let data_chars = non_ws.saturating_sub(pad);
-    non_ws >= 2 && non_ws % 4 != 1 && data_chars >= 2 && (pad == 0 || non_ws.is_multiple_of(4))
+    let total = vals.len() + pad;
+    if vals.len() < 2 || total % 4 == 1 || (pad > 0 && !total.is_multiple_of(4)) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let (chunks, remainder) = vals.as_chunks::<4>();
+    for c in chunks {
+        out.push((c[0] << 2) | (c[1] >> 4));
+        out.push((c[1] << 4) | (c[2] >> 2));
+        out.push((c[2] << 6) | c[3]);
+    }
+    match remainder {
+        [] => {}
+        [a, b] => {
+            if (b & 0x0f) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        }
+        [a, b, c] => {
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => return None,
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Parses `@@ -old_start[,old_count] +new_start[,new_count] @@` returning `(old_count, new_count)`.
+fn parse_unified_hunk_counts(line: &[u8]) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix(b"@@ -")?;
+    let close_pos = rest.windows(3).position(|w| w == b" @@")?;
+    let range_spec = std::str::from_utf8(&rest[..close_pos]).ok()?;
+    let mut parts = range_spec.split(' ');
+    let old_part = parts.next()?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_count = |spec: &str| -> Option<usize> {
+        if let Some((start, count)) = spec.split_once(',') {
+            let _start: usize = start.parse().ok()?;
+            count.parse().ok()
+        } else {
+            let _start: usize = spec.parse().ok()?;
+            Some(1)
+        }
+    };
+    Some((parse_count(old_part)?, parse_count(new_part)?))
+}
+
+fn is_empty_or_zero_git_oid(oid: &str) -> bool {
+    !oid.is_empty()
+        && (oid.bytes().all(|b| b == b'0') || oid.starts_with("e69de29") || oid.starts_with("473a0f4"))
+}
+
+/// Verifies byte-for-byte that `bytes` is a syntactically complete unified diff (handling
+/// arbitrary non-UTF-8 line content cleanly). Rejects diffs truncated mid-line (missing final
+/// `\n`), mid-header, after `---`/`+++`, after a non-empty `index` line, or mid-hunk where
+/// observed old/new line counts fall short of the `@@ -a,b +c,d @@` declaration.
+fn is_complete_unified_diff_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || !bytes.ends_with(b"\n") {
+        return false;
+    }
+    let body = &bytes[..bytes.len() - 1];
+    let lines: Vec<&[u8]> = body
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .collect();
+
+    struct Section {
+        saw_file_headers: bool,
+        saw_meta_only: bool,
+        index_needs_body: bool,
+        hunk_count: usize,
+        active_hunk: Option<(usize, usize, usize, usize)>,
+        in_binary_patch: bool,
+        binary_block_started: bool,
+        binary_data_lines: usize,
+    }
+
+    impl Section {
+        fn new() -> Self {
+            Self {
+                saw_file_headers: false,
+                saw_meta_only: false,
+                index_needs_body: false,
+                hunk_count: 0,
+                active_hunk: None,
+                in_binary_patch: false,
+                binary_block_started: false,
+                binary_data_lines: 0,
+            }
+        }
+
+        fn finish_hunk(&mut self) -> bool {
+            if let Some((exp_old, exp_new, seen_old, seen_new)) = self.active_hunk.take() {
+                seen_old == exp_old && seen_new == exp_new
+            } else {
+                true
+            }
+        }
+
+        fn finish(mut self) -> bool {
+            if !self.finish_hunk() {
+                return false;
+            }
+            if self.in_binary_patch {
+                return self.binary_block_started && self.binary_data_lines > 0;
+            }
+            if self.saw_file_headers && self.hunk_count == 0 {
+                return false;
+            }
+            if self.index_needs_body && self.hunk_count == 0 {
+                return false;
+            }
+            self.hunk_count > 0 || self.saw_meta_only
+        }
+    }
+
+    let mut sections: usize = 0;
+    let mut cur: Option<Section> = None;
+
+    for &line in &lines {
+        if let Some(sec) = cur.as_mut()
+            && let Some((exp_old, exp_new, ref mut seen_old, ref mut seen_new)) = sec.active_hunk
+        {
+            if *seen_old < exp_old || *seen_new < exp_new {
+                if line.starts_with(b" ") {
+                    *seen_old += 1;
+                    *seen_new += 1;
+                } else if line.starts_with(b"-") {
+                    *seen_old += 1;
+                } else if line.starts_with(b"+") {
+                    *seen_new += 1;
+                } else if line.starts_with(b"\\ ") {
+                    // `\ No newline at end of file` marker does not count toward line totals.
+                } else {
+                    return false;
+                }
+                if *seen_old > exp_old || *seen_new > exp_new {
+                    return false;
+                }
+                continue;
+            }
+            // Exact line count reached; allow trailing `\ No newline at end of file` before closing.
+            if line.starts_with(b"\\ ") {
+                continue;
+            }
+            if !sec.finish_hunk() {
+                return false;
+            }
+        }
+
+        if line.starts_with(b"diff --git ") {
+            if let Some(prev) = cur.take() {
+                if !prev.finish() {
+                    return false;
+                }
+                sections += 1;
+            }
+            cur = Some(Section::new());
+            continue;
+        }
+
+        if cur.is_none() {
+            if line.starts_with(b"--- ") {
+                let mut sec = Section::new();
+                sec.saw_file_headers = true;
+                cur = Some(sec);
+                continue;
+            }
+            // Allow leading email/format-patch metadata before `diff --git` only if non-empty diff follows.
+            continue;
+        }
+
+        let sec = cur.as_mut().expect("section active");
+        if sec.in_binary_patch {
+            if line.starts_with(b"literal ") || line.starts_with(b"delta ") {
+                sec.binary_block_started = true;
+            } else if !line.is_empty() {
+                sec.binary_data_lines += 1;
+            }
+            continue;
+        }
+
+        if line.starts_with(b"@@ ") {
+            let Some((exp_old, exp_new)) = parse_unified_hunk_counts(line) else {
+                return false;
+            };
+            sec.hunk_count += 1;
+            sec.active_hunk = Some((exp_old, exp_new, 0, 0));
+        } else if line.starts_with(b"--- ") || line.starts_with(b"+++ ") {
+            sec.saw_file_headers = true;
+        } else if line.starts_with(b"Binary files ") {
+            sec.saw_meta_only = true;
+            sec.index_needs_body = false;
+        } else if line.starts_with(b"GIT binary patch") {
+            sec.in_binary_patch = true;
+            sec.saw_meta_only = true;
+            sec.index_needs_body = false;
+        } else if line.starts_with(b"index ") {
+            if let Ok(rest) = std::str::from_utf8(&line[6..])
+                && let Some(oids) = rest.split_whitespace().next()
+                && let Some((a, b)) = oids.split_once("..")
+                && a != b
+                && !(is_empty_or_zero_git_oid(a) && is_empty_or_zero_git_oid(b))
+            {
+                sec.index_needs_body = true;
+            }
+        } else if line.starts_with(b"rename to ")
+            || line.starts_with(b"copy to ")
+            || line.starts_with(b"new mode ")
+            || line.starts_with(b"new file mode ")
+            || line.starts_with(b"deleted file mode ")
+        {
+            // Pure rename/copy/mode-change/empty-file sections are valid without hunks unless
+            // `index a..b` indicates non-empty content changes (checked via `index_needs_body`).
+            sec.saw_meta_only = true;
+        }
+    }
+
+    if let Some(last) = cur.take() {
+        if !last.finish() {
+            return false;
+        }
+        sections += 1;
+    }
+    sections > 0
 }
 
 /// Validates that a stored patch body is non-empty, contains no NUL bytes, and (if wrapped
-/// with the Base64 raw-patch header) holds a structurally valid Base64 payload.
+/// with the Base64 raw-patch header) holds a decodable Base64 payload.
 fn is_valid_patch_body(content: &str) -> bool {
     if content.trim().is_empty() || content.contains('\0') {
         return false;
@@ -59,40 +293,28 @@ fn is_valid_patch_body(content: &str) -> bool {
         .strip_prefix(RAW_PATCH_BASE64_HEADER)
         .or_else(|| content.strip_prefix(RAW_PATCH_BASE64_HEADER_CRLF))
     {
-        return is_valid_base64_payload(encoded);
+        return decode_base64_payload(encoded).is_some();
     }
     true
 }
 
-/// Returns `true` when `content` looks like a complete Git patch payload produced by
-/// `export_wip_patch` (either a structurally valid `HEDGEHOG-RAW-PATCH-BASE64-V1` envelope
-/// or a unified diff with real patch body/metadata lines). Used to distinguish a valid backup
-/// from a UTF-8-decodable corrupted or truncated sidecar file without breaking plain-text fixtures.
+/// Returns `true` when `content` is a complete, non-truncated Git patch payload produced by
+/// `export_wip_patch` (either a complete unified diff or a `HEDGEHOG-RAW-PATCH-BASE64-V1`
+/// envelope whose decoded bytes are a complete unified diff). Used to distinguish a valid
+/// backup from a UTF-8-decodable corrupted or mid-hunk truncated sidecar file without
+/// breaking plain-text test fixtures.
 fn looks_like_structured_patch(content: &str) -> bool {
-    if !is_valid_patch_body(content) {
+    if content.trim().is_empty() || content.contains('\0') {
         return false;
     }
-    if content.starts_with(RAW_PATCH_BASE64_HEADER) || content.starts_with(RAW_PATCH_BASE64_HEADER_CRLF) {
-        return true;
+    if let Some(encoded) = content
+        .strip_prefix(RAW_PATCH_BASE64_HEADER)
+        .or_else(|| content.strip_prefix(RAW_PATCH_BASE64_HEADER_CRLF))
+    {
+        return decode_base64_payload(encoded)
+            .is_some_and(|decoded| is_complete_unified_diff_bytes(&decoded));
     }
-    let has_diff_git = content.lines().any(|l| l.starts_with("diff --git "));
-    let has_body_marker = content.lines().any(|l| {
-        l.starts_with("@@ ")
-            || l.starts_with("Binary files ")
-            || l.starts_with("GIT binary patch")
-            || l.starts_with("new file mode ")
-            || l.starts_with("deleted file mode ")
-            || l.starts_with("rename to ")
-            || l.starts_with("copy to ")
-            || l.starts_with("new mode ")
-    });
-    if has_diff_git && has_body_marker {
-        return true;
-    }
-    let has_minus = content.lines().any(|l| l.starts_with("--- "));
-    let has_plus = content.lines().any(|l| l.starts_with("+++ "));
-    let has_hunk = content.lines().any(|l| l.starts_with("@@ "));
-    has_minus && has_plus && has_hunk
+    is_complete_unified_diff_bytes(content.as_bytes())
 }
 
 /// Returns `true` if `candidate` is at least as valid as `reference` (i.e. valid patch body,
@@ -513,9 +735,12 @@ impl LocalDb {
                 unstructured_fallback = Some(row.patch_content.clone());
             }
         }
-        // If `offline_db.json` has the metadata row but its sidecar was lost or corrupted,
-        // read the body from the untouched legacy `local_db.json` backup if present.
-        if let Ok(Some(legacy_db)) = Self::load_file(&dir.join("local_db.json"))
+        // If the active DB (`offline_db.json`) still has the metadata row for `patch_id` but its
+        // sidecar was lost or corrupted, read the body from the untouched legacy `local_db.json`
+        // backup if present. Never fall back to `local_db.json` when the active DB loaded cleanly
+        // and `patch_id` is absent (e.g. after `delete_patch`), so deleted patches never reappear.
+        if row_opt.is_some()
+            && let Ok(Some(legacy_db)) = Self::load_file(&dir.join("local_db.json"))
             && let Some(legacy_row) = legacy_db
                 .cloud_patches
                 .into_iter()
@@ -1881,7 +2106,10 @@ mod tests {
         // 2. Corrupt UTF-8 text or broken Base64 sidecar MUST NOT shadow or replace a valid
         //    structured Git diff backup in `offline_db.json` or `local_db.json`.
         let valid_diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
-        let valid_b64 = "HEDGEHOG-RAW-PATCH-BASE64-V1\nZGlmZiAtLWdpdCBhL2EudHh0IGIvYS50eHQK";
+        // Base64 of `valid_diff`
+        let valid_b64 = "HEDGEHOG-RAW-PATCH-BASE64-V1\nZGlmZiAtLWdpdCBhL2EudHh0IGIvYS50eHQKLS0tIGEvYS50eHQKKysrIGIvYS50eHQKQEAgLTEgKzEgQEAKLW9sZAorbmV3Cg==";
+        assert!(looks_like_structured_patch(valid_diff));
+        assert!(looks_like_structured_patch(valid_b64));
         let backup_db = LocalDb {
             patches_sorted: false,
             workspaces: vec![],
@@ -1957,6 +2185,126 @@ mod tests {
         assert!(store.save_patch(sample_patch("abc", "bad\0nul", 203)).is_err());
         assert_eq!(store.read_patch_body("abc").unwrap(), valid_b64);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_patch_recovers_backup_and_deleted_patch_never_reappears_from_legacy_db() {
+        let dir = std::env::temp_dir().join(format!("hedgehog-trunc-del-{}", rand::random::<u64>()));
+        fs::create_dir_all(dir.join("offline_patches")).unwrap();
+        let store = LocalStore::in_dir(&dir);
+
+        let full_diff = "diff --git a/app.rs b/app.rs\nindex 1111111..2222222 100644\n--- a/app.rs\n+++ b/app.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    old();\n+    new();\n+    extra();\n }\n";
+        let full_b64 = "HEDGEHOG-RAW-PATCH-BASE64-V1\nZGlmZiAtLWdpdCBhL2EudHh0IGIvYS50eHQKLS0tIGEvYS50eHQKKysrIGIvYS50eHQKQEAgLTEgKzEgQEAKLW9sZAorbmV3Cg==";
+        // Truncated Base64 on a 4-char boundary: decodes to `"diff --git a/a.txt b/a.t"` (truncated!)
+        let trunc_b64 = "HEDGEHOG-RAW-PATCH-BASE64-V1\nZGlmZiAtLWdpdCBhL2EudHh0IGIvYS50";
+
+        let truncated_variants: &[(&str, &str)] = &[
+            (
+                "trunc-mid-hunk",
+                "diff --git a/app.rs b/app.rs\nindex 1111111..2222222 100644\n--- a/app.rs\n+++ b/app.rs\n@@ -1,3 +1,4 @@\n fn main() {\n",
+            ),
+            ("trunc-mid-line", &full_diff[..full_diff.len() - 3]),
+            (
+                "trunc-no-hunk",
+                "diff --git a/app.rs b/app.rs\n--- a/app.rs\n+++ b/app.rs\n",
+            ),
+            (
+                "trunc-index",
+                "diff --git a/new.rs b/new.rs\nnew file mode 100644\nindex 0000000..1234567\n",
+            ),
+            (
+                "trunc-second-file",
+                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n",
+            ),
+        ];
+
+        let mut rows: Vec<CloudPatchRecord> = truncated_variants
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| sample_patch(id, full_diff, 100 + i as i64))
+            .collect();
+        rows.push(sample_patch("trunc-b64", full_b64, 200));
+
+        let backup_db = LocalDb {
+            patches_sorted: false,
+            workspaces: vec![],
+            cloud_patches: rows,
+        };
+        fs::write(
+            dir.join("offline_db.json"),
+            serde_json::to_vec(&backup_db).unwrap(),
+        )
+        .unwrap();
+
+        for (id, bad_body) in truncated_variants {
+            fs::write(dir.join("offline_patches").join(format!("{id}.patch")), bad_body).unwrap();
+            assert_eq!(
+                store.read_patch_body(id).unwrap(),
+                full_diff,
+                "{id}: truncated sidecar must recover full backup"
+            );
+        }
+        fs::write(dir.join("offline_patches").join("trunc-b64.patch"), trunc_b64).unwrap();
+        assert_eq!(
+            store.read_patch_body("trunc-b64").unwrap(),
+            full_b64,
+            "truncated Base64 sidecar must recover full Base64 backup"
+        );
+
+        // Next update must repair EVERY truncated sidecar from its valid backup instead of wiping backup!
+        store
+            .save_workspace(WorkspaceRecord {
+                id: "ws-repair-trunc".into(),
+                user_id: LOCAL_USER_ID.into(),
+                name: "Repair".into(),
+                description: String::new(),
+                repo_paths: vec![],
+                updated_at: 1,
+            })
+            .unwrap();
+        for (id, _) in truncated_variants {
+            assert_eq!(
+                fs::read_to_string(dir.join("offline_patches").join(format!("{id}.patch"))).unwrap(),
+                full_diff,
+                "{id}: update_inner must repair truncated sidecar"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("offline_patches").join("trunc-b64.patch")).unwrap(),
+            full_b64
+        );
+
+        // 2. Deleted patch MUST NEVER reappear from untouched legacy `local_db.json`.
+        let del_dir = std::env::temp_dir().join(format!("hedgehog-del-legacy-{}", rand::random::<u64>()));
+        fs::create_dir_all(&del_dir).unwrap();
+        let legacy_db = LocalDb {
+            patches_sorted: false,
+            workspaces: vec![],
+            cloud_patches: vec![
+                sample_patch("keep-p", full_diff, 10),
+                sample_patch("del-p", full_diff, 20),
+            ],
+        };
+        fs::write(
+            del_dir.join("local_db.json"),
+            serde_json::to_vec(&legacy_db).unwrap(),
+        )
+        .unwrap();
+        let del_store = LocalStore::in_dir(&del_dir);
+
+        // Delete `del-p` -> migrates remaining `keep-p` to `offline_db.json`, leaves `local_db.json` intact.
+        del_store.delete_patch("del-p").unwrap();
+        assert!(del_dir.join("local_db.json").exists());
+        assert!(
+            del_store.read_patch_body("del-p").is_err(),
+            "deleted patch MUST NOT be resurrected from legacy local_db.json"
+        );
+        // Meanwhile, an active patch (`keep-p`) whose sidecar is lost still recovers from `local_db.json`.
+        let _ = fs::remove_file(del_dir.join("offline_patches").join("keep-p.patch"));
+        assert_eq!(del_store.read_patch_body("keep-p").unwrap(), full_diff);
+
+        let _ = fs::remove_dir_all(&del_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }
