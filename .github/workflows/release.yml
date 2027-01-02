@@ -470,6 +470,15 @@ jobs:
           test "$(git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
           # Verify startup resilience even if CA certificates are absent on minimal hosts.
           test "$(SSL_CERT_FILE=/nonexistent/ca.crt SSL_CERT_DIR=/nonexistent git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
+          # Verify launching without a display server (or with an unreachable DISPLAY) exits 1 promptly instead of hanging headlessly.
+          set +e
+          timeout 10s env -u DISPLAY -u WAYLAND_DISPLAY git-hedgehog
+          rc_nodisp=$?
+          timeout 10s env -u WAYLAND_DISPLAY DISPLAY=:99 git-hedgehog
+          rc_baddisp=$?
+          set -e
+          test "$rc_nodisp" -eq 1
+          test "$rc_baddisp" -eq 1
           test -s /usr/share/doc/git-hedgehog/LICENSE
           test -s /usr/share/doc/git-hedgehog/NOTICE
           test -s /usr/share/doc/git-hedgehog/PRIVACY.md

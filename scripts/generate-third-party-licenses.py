@@ -13,9 +13,53 @@ import argparse
 import hashlib
 import json
 import pathlib
+import re
 import subprocess
 import sys
 from collections import OrderedDict
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+MIT_LICENSE_BODY = """\
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE."""
+
+ZLIB_LICENSE_BODY = """\
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution."""
+
+COPYRIGHT_LINE_RE = re.compile(
+    r"^(?:[/*#!\s]*)(Copyright\s+(?:\(c\)|©)?\s*[0-9]{4}.+)$",
+    re.IGNORECASE,
+)
 
 NOTICE_PREFIXES = (
     "license",
@@ -166,6 +210,89 @@ def read_license_text(path: pathlib.Path) -> str:
     return raw_bytes.decode("utf-8", errors="replace")
 
 
+def extract_crate_copyright_lines(pkg: dict, pkg_dir: pathlib.Path) -> list[str]:
+    """Collect copyright attribution lines from crate headers/README or Cargo metadata."""
+    found: list[str] = []
+    seen: set[str] = set()
+    candidates = [
+        pkg_dir / "src" / "lib.rs",
+        pkg_dir / "lib.rs",
+        pkg_dir / "README.md",
+        pkg_dir / "README.txt",
+        pkg_dir / "README",
+    ]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            text = read_license_text(path)
+        except OSError:
+            continue
+        for line in text.splitlines()[:60]:
+            m = COPYRIGHT_LINE_RE.match(line.strip())
+            if m:
+                notice = m.group(1).strip().rstrip("*/").strip()
+                key = notice.lower()
+                if notice and key not in seen:
+                    seen.add(key)
+                    found.append(notice)
+    if found:
+        return found
+    authors = [a.strip() for a in (pkg.get("authors") or []) if isinstance(a, str) and a.strip()]
+    if authors:
+        return [f"Copyright (c) {', '.join(authors)}"]
+    repo = (pkg.get("repository") or pkg.get("homepage") or "").strip()
+    if repo:
+        return [f"Copyright (c) {pkg['name']} contributors ({repo})"]
+    return [f"Copyright (c) {pkg['name']} contributors"]
+
+
+def parse_spdx_tokens(spdx: str) -> list[str]:
+    """Extract unique SPDX license identifiers from a Cargo `license` expression."""
+    raw_tokens = re.split(r"\s+(?:OR|AND|WITH)\s+|/|[()]", spdx)
+    out: list[str] = []
+    for tok in raw_tokens:
+        clean = tok.strip()
+        if clean and clean not in out:
+            out.append(clean)
+    return out
+
+
+def fallback_spdx_texts(
+    pkg: dict, pkg_dir: pathlib.Path, apache_canonical_text: str
+) -> list[tuple[str, str]]:
+    """Build canonical license text + attribution entries when an upstream `.crate` tarball
+    omits its LICENSE file (common for Cargo workspace sub-crates).
+
+    Splits conjunctive `AND` clauses separately so a crate declaring e.g. `MIT AND Proprietary`
+    never silently passes with only the `MIT` clause covered.
+    """
+    spdx = (pkg.get("license") or "").strip()
+    if not spdx:
+        return []
+    copyright_lines = extract_crate_copyright_lines(pkg, pkg_dir)
+    copyright_block = "\n".join(copyright_lines)
+    supported = {
+        "Apache-2.0": ("SPDX Apache-2.0", apache_canonical_text),
+        "MIT": ("SPDX MIT", f"MIT License\n\n{copyright_block}\n\n{MIT_LICENSE_BODY}"),
+        "Zlib": ("SPDX Zlib", f"zlib License\n\n{copyright_block}\n\n{ZLIB_LICENSE_BODY}"),
+    }
+    conjunctive_clauses = re.split(r"\s+AND\s+", spdx)
+    entries: list[tuple[str, str]] = []
+    seen_labels: set[str] = set()
+    for clause in conjunctive_clauses:
+        clause_tokens = parse_spdx_tokens(clause)
+        clause_matches = [tok for tok in clause_tokens if tok in supported]
+        if not clause_matches:
+            return []
+        for tok in clause_matches:
+            label, text = supported[tok]
+            if label not in seen_labels:
+                seen_labels.add(label)
+                entries.append((label, text))
+    return entries
+
+
 def collect_packages(filter_platform: str | None) -> list[dict]:
     cmd = ["cargo", "metadata", "--locked", "--format-version", "1"]
     if filter_platform:
@@ -216,10 +343,30 @@ def main() -> int:
         print("Error: no third-party packages found in cargo metadata", file=sys.stderr)
         return 1
 
+    # Load the canonical Apache License 2.0 text from the repository root so crates whose
+    # `.crate` tarballs omitted `LICENSE-APACHE` link to the exact full text.
+    root_license_path = REPO_ROOT / "LICENSE"
+    if not root_license_path.is_file():
+        print(f"Error: canonical Apache-2.0 LICENSE not found at {root_license_path}", file=sys.stderr)
+        return 1
+    apache_canonical_text = read_license_text(root_license_path).strip().replace("\r\n", "\n")
+
     # Deduplicate byte-for-byte identical license/notice texts while keeping
     # every distinct copyright notice, NOTICE file, and crate attribution intact.
     texts_by_hash: OrderedDict[str, tuple[str, list[str]]] = OrderedDict()
     summary_lines: list[str] = []
+    unlinked_crates: list[str] = []
+
+    def add_license_entry(label: str, text: str) -> None:
+        normalized = text.strip().replace("\r\n", "\n")
+        if not normalized or normalized.startswith("#!"):
+            return
+        digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        if digest in texts_by_hash:
+            if label not in texts_by_hash[digest][1]:
+                texts_by_hash[digest][1].append(label)
+        else:
+            texts_by_hash[digest] = (normalized, [label])
 
     for pkg in packages:
         name = pkg["name"]
@@ -239,6 +386,7 @@ def main() -> int:
             )
             return 1
         files = find_crate_license_files(pkg, pkg_dir)
+        linked_for_crate = 0
         for path in files:
             try:
                 raw = read_license_text(path).strip()
@@ -246,17 +394,28 @@ def main() -> int:
                 continue
             if not raw or raw.startswith("#!"):
                 continue
-            normalized = raw.replace("\r\n", "\n")
-            digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
             try:
                 rel_label = path.relative_to(pkg_dir).as_posix()
             except ValueError:
                 rel_label = path.name
-            label = f"{name} {version} ({rel_label})"
-            if digest in texts_by_hash:
-                texts_by_hash[digest][1].append(label)
-            else:
-                texts_by_hash[digest] = (normalized, [label])
+            add_license_entry(f"{name} {version} ({rel_label})", raw)
+            linked_for_crate += 1
+
+        if linked_for_crate == 0:
+            for rel_label, text in fallback_spdx_texts(pkg, pkg_dir, apache_canonical_text):
+                add_license_entry(f"{name} {version} ({rel_label})", text)
+                linked_for_crate += 1
+
+        if linked_for_crate == 0:
+            unlinked_crates.append(f"{name} {version} ({spdx})")
+
+    if unlinked_crates:
+        print(
+            "Error: the following crates have no packaged license files and no canonical SPDX fallback:\n  - "
+            + "\n  - ".join(unlinked_crates),
+            file=sys.stderr,
+        )
+        return 1
 
     out_path = pathlib.Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
