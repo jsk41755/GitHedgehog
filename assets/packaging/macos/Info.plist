@@ -16,22 +16,23 @@
   <string>git-hedgehog</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
-  <key>CFBundleURLTypes</key>
-  <array>
-    <dict>
-      <key>CFBundleURLName</key>
-      <string>io.githedgehog.desktop</string>
-      <key>CFBundleURLSchemes</key>
-      <array>
-        <string>githedgehog</string>
-      </array>
-    </dict>
-  </array>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright 2026 GitHedgehog Contributors</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>GitHedgehog accesses repositories you explicitly open on your Desktop.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>GitHedgehog accesses repositories you explicitly open in your Documents folder.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>GitHedgehog accesses repositories you explicitly open in your Downloads folder.</string>
 </dict>
 </plist>

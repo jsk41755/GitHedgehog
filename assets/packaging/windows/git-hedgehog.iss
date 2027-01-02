@@ -1,6 +1,6 @@
 ; GitHedgehog Windows Installer (Inno Setup)
-; Installs per-user by default (no UAC required, registers in Windows Installed Apps),
-; creates Start Menu / optional Desktop shortcuts, and registers the githedgehog:// URL scheme.
+; Installs per-user by default (no UAC required, registers in Windows Installed Apps)
+; and creates Start Menu / optional Desktop shortcuts.
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.2.0"
@@ -67,12 +67,6 @@ Source: "..\..\..\dist\README.md"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\GitHedgehog"; Filename: "{app}\git-hedgehog.exe"
 Name: "{autodesktop}\GitHedgehog"; Filename: "{app}\git-hedgehog.exe"; Tasks: desktopicon
-
-[Registry]
-Root: HKA; Subkey: "Software\Classes\githedgehog"; ValueType: string; ValueName: ""; ValueData: "URL:GitHedgehog Protocol"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\githedgehog"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKA; Subkey: "Software\Classes\githedgehog\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\git-hedgehog.exe"",0"
-Root: HKA; Subkey: "Software\Classes\githedgehog\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\git-hedgehog.exe"" ""%1"""
 
 [Run]
 Filename: "{app}\git-hedgehog.exe"; Description: "{cm:LaunchProgram,GitHedgehog}"; Flags: nowait postinstall skipifsilent

@@ -815,7 +815,21 @@ fn default_shell_command() -> CommandBuilder {
                     .then(|| "/bin/bash".into())
             })
             .unwrap_or_else(|| "/bin/sh".into());
-        CommandBuilder::new(shell)
+        #[allow(unused_mut)]
+        let mut c = CommandBuilder::new(&shell);
+        // macOS GUI apps launched from Finder/Dock do not inherit login-shell PATH (`~/.zprofile`
+        // / `brew shellenv`); start zsh/bash as a login shell so Homebrew and user tools work.
+        #[cfg(target_os = "macos")]
+        {
+            let name = std::path::Path::new(&shell)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if matches!(name, "zsh" | "bash") {
+                c.arg("-l");
+            }
+        }
+        c
     };
     for var in SCRUBBED_GIT_ENV_VARS {
         cmd.env_remove(var);

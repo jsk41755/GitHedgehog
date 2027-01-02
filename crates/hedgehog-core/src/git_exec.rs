@@ -6314,6 +6314,24 @@ pub(crate) fn checked_working_file_path(root: &Path, rel_path: &str) -> Result<P
 }
 
 pub fn detect_git_binary() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        // When launched from Finder/Dock, prefer Homebrew/user-installed Git before falling back
+        // to Apple's `/usr/bin/git` xcrun shim (which triggers an Xcode CLT install dialog if CLT
+        // is not installed).
+        for explicit in ["/opt/homebrew/bin/git", "/usr/local/bin/git"] {
+            let candidate = PathBuf::from(explicit);
+            if candidate.is_file()
+                && GitCmd::standalone(&candidate)
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            {
+                return Ok(candidate);
+            }
+        }
+    }
     let candidate = PathBuf::from("git");
     if GitCmd::standalone(&candidate)
         .arg("--version")

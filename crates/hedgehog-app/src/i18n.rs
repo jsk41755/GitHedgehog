@@ -203,6 +203,22 @@ fn update_prefs_async(mutate: impl FnOnce(&mut UserPreferences) + Send + 'static
     let _ = tx.send(Box::new(mutate));
 }
 
+/// Blocks briefly until all queued asynchronous preference writes have been flushed to disk.
+pub fn flush_prefs() {
+    let Some(tx) = PREFS_WRITER.get() else {
+        return;
+    };
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    if tx
+        .send(Box::new(move |_| {
+            let _ = done_tx.send(());
+        }))
+        .is_ok()
+    {
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
+}
+
 fn load_prefs_from(path: &Path) -> UserPreferences {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return UserPreferences::default();

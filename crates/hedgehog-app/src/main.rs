@@ -2,7 +2,6 @@
 
 mod app_shell;
 mod assets;
-mod deeplink;
 mod i18n;
 mod state;
 mod theme;
@@ -15,6 +14,10 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
 #[cfg(target_os = "windows")]
 fn attach_parent_console_if_available() {
@@ -26,6 +29,145 @@ fn attach_parent_console_if_available() {
     // Attach to parent console when invoked from cmd/PowerShell without failing under pipes/GUI.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// Thread-safe writer forwarding tracing output to both stderr and a bounded on-device log file
+/// so release GUI builds (`windows_subsystem = "windows"`, Finder/Dock, `.desktop`) always keep
+/// diagnostic logs when startup or GPU initialization fails.
+#[derive(Clone)]
+struct TeeLogWriter {
+    file: Option<Arc<Mutex<std::fs::File>>>,
+}
+
+struct TeeLogGuard<'a> {
+    file: Option<&'a Arc<Mutex<std::fs::File>>>,
+}
+
+impl std::io::Write for TeeLogGuard<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(file) = self.file
+            && let Ok(mut f) = file.lock()
+        {
+            let _ = f.write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Some(file) = self.file
+            && let Ok(mut f) = file.lock()
+        {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeLogWriter {
+    type Writer = TeeLogGuard<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeLogGuard {
+            file: self.file.as_ref(),
+        }
+    }
+}
+
+fn open_bounded_log_file() -> Option<(PathBuf, Arc<Mutex<std::fs::File>>)> {
+    let dir = hedgehog_auth::LocalStore::default_data_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let log_path = dir.join("git-hedgehog.log");
+    if let Ok(meta) = std::fs::metadata(&log_path)
+        && meta.len() >= MAX_LOG_BYTES
+    {
+        let prev = dir.join("git-hedgehog.log.prev");
+        let _ = std::fs::rename(&log_path, &prev);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()?;
+    Some((log_path, Arc::new(Mutex::new(file))))
+}
+
+fn install_panic_hook(log_file: Option<Arc<Mutex<std::fs::File>>>) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = chrono::Utc::now().to_rfc3339();
+        let line = format!("[{ts}] PANIC: {info}\n");
+        if let Some(ref f) = log_file
+            && let Ok(mut guard) = f.lock()
+        {
+            let _ = guard.write_all(line.as_bytes());
+            let _ = guard.flush();
+        }
+        default_hook(info);
+    }));
+}
+
+fn report_startup_error(err: &str, log_path: Option<&Path>) {
+    let log_hint = log_path
+        .map(|p| format!("\n\nDiagnostic log:\n{}", p.display()))
+        .unwrap_or_default();
+    let msg = format!(
+        "GitHedgehog could not open its application window (check GPU/graphics drivers).\n\nError: {err}{log_hint}"
+    );
+    tracing::error!("{msg}");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(
+                h_wnd: *mut core::ffi::c_void,
+                lp_text: *const u16,
+                lp_caption: *const u16,
+                u_type: u32,
+            ) -> i32;
+        }
+        const MB_OK: u32 = 0x0000_0000;
+        const MB_ICONERROR: u32 = 0x0000_0010;
+        let text: Vec<u16> = std::ffi::OsStr::new(&msg).encode_wide().chain(Some(0)).collect();
+        let caption: Vec<u16> = std::ffi::OsStr::new("GitHedgehog Startup Error")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            let _ = MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = msg.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                &format!(
+                    "display dialog \"{escaped}\" with title \"GitHedgehog Startup Error\" buttons {{\"OK\"}} default button 1 with icon stop"
+                ),
+            ])
+            .status();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let shown = std::process::Command::new("zenity")
+            .args(["--error", "--title=GitHedgehog Startup Error", "--text", &msg])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !shown {
+            let _ = std::process::Command::new("kdialog")
+                .args(["--title", "GitHedgehog Startup Error", "--error", &msg])
+                .status();
+        }
     }
 }
 
@@ -102,90 +244,114 @@ fn run_self_check() -> Result<(), String> {
     smoke
 }
 
-fn handle_cli_flags() -> Option<i32> {
-    let arg = std::env::args_os().nth(1)?;
-    let arg_str = arg.to_string_lossy();
-    match arg_str.as_ref() {
-        "--version" | "-V" => {
-            #[cfg(target_os = "windows")]
-            attach_parent_console_if_available();
-            let mut stdout = std::io::stdout().lock();
-            let _ = writeln!(stdout, "git-hedgehog {}", env!("CARGO_PKG_VERSION"));
-            let _ = stdout.flush();
-            Some(0)
-        }
-        "--help" | "-h" => {
-            #[cfg(target_os = "windows")]
-            attach_parent_console_if_available();
-            let mut stdout = std::io::stdout().lock();
-            let _ = writeln!(
-                stdout,
-                "GitHedgehog {}\n\nUsage:\n  git-hedgehog [OPTIONS] [REPO_PATH]\n\nOptions:\n  -V, --version       Print version information\n      --self-check    Verify bundled assets, startup components, and Git integration\n  -h, --help          Print help information",
-                env!("CARGO_PKG_VERSION")
-            );
-            let _ = stdout.flush();
-            Some(0)
-        }
-        "--self-check" => {
-            #[cfg(target_os = "windows")]
-            attach_parent_console_if_available();
-            match run_self_check() {
-                Ok(()) => {
-                    let mut stdout = std::io::stdout().lock();
-                    let _ = writeln!(stdout, "git-hedgehog {} self-check ok", env!("CARGO_PKG_VERSION"));
-                    let _ = stdout.flush();
-                    Some(0)
-                }
-                Err(err) => {
-                    let mut stderr = std::io::stderr().lock();
-                    let _ = writeln!(stderr, "git-hedgehog self-check failed: {err}");
-                    let _ = stderr.flush();
-                    Some(1)
-                }
-            }
-        }
-        _ => None,
-    }
+enum CliAction {
+    Exit(i32),
+    Launch(Option<PathBuf>),
 }
 
-fn cli_initial_repo_path() -> Option<std::path::PathBuf> {
-    std::env::args_os().skip(1).find_map(|arg| {
-        let s = arg.to_string_lossy();
-        if s.starts_with('-')
-            || s.get(..14)
-                .is_some_and(|p| p.eq_ignore_ascii_case("githedgehog://"))
-        {
-            return None;
+fn parse_cli_args() -> CliAction {
+    let mut after_double_dash = false;
+    let mut repo_arg: Option<PathBuf> = None;
+    for arg in std::env::args_os().skip(1) {
+        if !after_double_dash {
+            let s = arg.to_string_lossy();
+            match s.as_ref() {
+                "--" => {
+                    after_double_dash = true;
+                    continue;
+                }
+                "--version" | "-V" => {
+                    #[cfg(target_os = "windows")]
+                    attach_parent_console_if_available();
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = writeln!(stdout, "git-hedgehog {}", env!("CARGO_PKG_VERSION"));
+                    let _ = stdout.flush();
+                    return CliAction::Exit(0);
+                }
+                "--help" | "-h" => {
+                    #[cfg(target_os = "windows")]
+                    attach_parent_console_if_available();
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = writeln!(
+                        stdout,
+                        "GitHedgehog {}\n\nUsage:\n  git-hedgehog [OPTIONS] [--] [REPO_PATH]\n\nOptions:\n  -V, --version       Print version information\n      --self-check    Verify bundled assets, startup components, and Git integration\n  -h, --help          Print help information",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    let _ = stdout.flush();
+                    return CliAction::Exit(0);
+                }
+                "--self-check" => {
+                    #[cfg(target_os = "windows")]
+                    attach_parent_console_if_available();
+                    return match run_self_check() {
+                        Ok(()) => {
+                            let mut stdout = std::io::stdout().lock();
+                            let _ =
+                                writeln!(stdout, "git-hedgehog {} self-check ok", env!("CARGO_PKG_VERSION"));
+                            let _ = stdout.flush();
+                            CliAction::Exit(0)
+                        }
+                        Err(err) => {
+                            let mut stderr = std::io::stderr().lock();
+                            let _ = writeln!(stderr, "git-hedgehog self-check failed: {err}");
+                            let _ = stderr.flush();
+                            CliAction::Exit(1)
+                        }
+                    };
+                }
+                // macOS LaunchServices passes `-psn_*` when launched from Finder.
+                other if other.starts_with("-psn_") => continue,
+                other if other.starts_with('-') => {
+                    #[cfg(target_os = "windows")]
+                    attach_parent_console_if_available();
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(
+                        stderr,
+                        "Unknown option '{other}'. Run `git-hedgehog --help` for usage."
+                    );
+                    let _ = stderr.flush();
+                    return CliAction::Exit(2);
+                }
+                _ => {}
+            }
         }
-        let path = std::path::PathBuf::from(arg);
-        path.exists().then_some(path)
-    })
+        if repo_arg.is_none() {
+            let path = PathBuf::from(arg);
+            if path.exists() {
+                repo_arg = Some(path);
+            }
+        }
+    }
+    CliAction::Launch(repo_arg)
 }
 
 fn main() {
-    // Package verification and CLI metadata flags should not register a URL scheme or initialize GPUI.
-    if let Some(code) = handle_cli_flags() {
-        if code != 0 {
-            std::process::exit(code);
+    let initial_repo_arg = match parse_cli_args() {
+        CliAction::Exit(code) => {
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return;
         }
-        return;
-    }
+        CliAction::Launch(repo) => repo,
+    };
 
-    // If launched via `githedgehog://...` deep link while GitHedgehog is already open,
-    // immediately restore/focus the existing window and exit cleanly without duplicating.
-    if deeplink::handle_deeplink_handoff() {
-        return;
-    }
-    deeplink::register_url_scheme();
-    let initial_repo_arg = cli_initial_repo_path();
+    let (log_path, log_file) = match open_bounded_log_file() {
+        Some((p, f)) => (Some(p), Some(f)),
+        None => (None, None),
+    };
+    install_panic_hook(log_file.clone());
 
     tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(TeeLogWriter { file: log_file })
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
 
+    let log_path_for_err = log_path.clone();
     gpui_kit::application()
         .with_assets(HedgehogAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -204,7 +370,8 @@ fn main() {
             };
 
             let repo_arg = initial_repo_arg.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
+            let err_log_path = log_path_for_err.clone();
+            let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("GitHedgehog");
                 let app_entity = cx.new(|cx| GitHedgehogApp::new(repo_arg, window, cx));
                 let app_for_close = app_entity.clone();
@@ -212,11 +379,18 @@ fn main() {
                     app_for_close.update(cx, |app, cx| app.request_window_close(window, cx))
                 });
                 app_entity
+            });
+            cx.spawn(async move |_| {
+                if let Err(err) = open_task.await {
+                    report_startup_error(&err.to_string(), err_log_path.as_deref());
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
 
             cx.activate(true);
         });
+
+    i18n::flush_prefs();
 }
 
 #[cfg(test)]

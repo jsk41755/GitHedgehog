@@ -85,7 +85,8 @@ Windows에서는 Direct3D 11, Linux에서는 Vulkan, macOS에서는 Metal로 화
 Git 2.34 이상을 권장합니다. Git을 설치하고 `git --version`으로 실행 경로(`PATH`)를 확인하세요. Ubuntu `.deb` 패키지를 설치하면 Git도 함께 설치됩니다.
 
 - **Windows 10 / 11 (`x86_64`)**:
-  - `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` 실행 (`git-hedgehog.exe`, `LICENSE`, `NOTICE`, `PRIVACY.md`, `THIRD-PARTY-LICENSES.txt`, `README.md` 설치 및 Windows **설치된 앱** 목록·시작 메뉴·`githedgehog://` 프로토콜 자동 등록, 정적 CRT 링크로 별도 Visual C++ 재배포 가능 패키지 설치 불필요)
+  - `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` 실행 (`git-hedgehog.exe`, `LICENSE`, `NOTICE`, `PRIVACY.md`, `THIRD-PARTY-LICENSES.txt`, `README.md` 설치 및 Windows **설치된 앱** 목록·시작 메뉴 자동 등록, 정적 CRT 링크로 별도 Visual C++ 재배포 가능 패키지 설치 불필요)
+  - 코드 서명 미적용 빌드에서 Windows Defender SmartScreen("Windows의 PC 보호") 경고가 표시되면 아래 SHA-256 체크섬 및 빌드 증명 검증 후 **추가 정보 → 실행**을 클릭하세요.
 - **Ubuntu 22.04 LTS / 24.04 LTS (`x86_64`)**:
   ```bash
   sudo apt install ./git-hedgehog_X.Y.Z_ubuntu-24.04_amd64.deb
@@ -101,12 +102,20 @@ Git 2.34 이상을 권장합니다. Git을 설치하고 `git --version`으로 �
      ```
 
 ```bash
-# SHA-256 체크섬 검증
+# Linux (SHA-256 체크섬 검증)
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
-# GitHub Actions 빌드 증명(Build Provenance) 검증
+# macOS (SHA-256 체크섬 검증)
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+
+# Windows PowerShell (SHA-256 해시 확인 후 SHA256SUMS.txt와 대조)
+Get-FileHash .\GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe -Algorithm SHA256
+
+# GitHub Actions 빌드 증명(Build Provenance) 검증 (공통)
 gh attestation verify <다운로드한_파일> --repo jsk41755/GitHedgehog
 ```
+
+변경 이력은 [CHANGELOG.md](CHANGELOG.md), 로컬 데이터 및 진단 로그(`git-hedgehog.log`) 경로는 [PRIVACY.md](PRIVACY.md)를 참고하세요.
 
 ---
 

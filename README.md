@@ -104,7 +104,8 @@ We recommend Git 2.34 or newer. Install Git and run `git --version` to check tha
 
 ### Windows (10 / 11, `x86_64`)
 1. Download and run `GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe` from Releases.
-2. Installs `git-hedgehog.exe`, `LICENSE`, `NOTICE`, `PRIVACY.md`, `THIRD-PARTY-LICENSES.txt`, and `README.md`, and registers GitHedgehog in **Windows Settings → Apps → Installed Apps**, Start Menu, and the `githedgehog://` URL scheme (no Administrator rights or separate Visual C++ Redistributable required).
+2. Installs `git-hedgehog.exe`, `LICENSE`, `NOTICE`, `PRIVACY.md`, `THIRD-PARTY-LICENSES.txt`, and `README.md`, and registers GitHedgehog in **Windows Settings → Apps → Installed Apps** and the Start Menu (no Administrator rights or separate Visual C++ Redistributable required).
+3. For unsigned builds before Authenticode code signing is configured: if Windows Defender SmartScreen shows *"Windows protected your PC"*, verify the SHA-256 checksum and build provenance below, then click **More info → Run anyway**.
 
 ### Linux (Ubuntu 22.04 LTS & 24.04 LTS, `x86_64`)
 **Option A — Debian Package (`.deb`, Recommended):**
@@ -131,12 +132,20 @@ tar -xzf GitHedgehog-vX.Y.Z-ubuntu-24.04-x86_64.tar.gz
 ### Verifying Downloads
 Every release includes `SHA256SUMS.txt` and cryptographic **GitHub Build Provenance Attestations**:
 ```bash
-# Verify SHA-256 checksum
+# Linux (SHA-256)
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
-# Verify GitHub Actions build provenance via GitHub CLI
+# macOS (SHA-256)
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+
+# Windows PowerShell (SHA-256 — compare against SHA256SUMS.txt)
+Get-FileHash .\GitHedgehog-vX.Y.Z-windows-x86_64-setup.exe -Algorithm SHA256
+
+# Verify GitHub Actions build provenance via GitHub CLI (all platforms)
 gh attestation verify <downloaded-archive> --repo jsk41755/GitHedgehog
 ```
+
+See [CHANGELOG.md](CHANGELOG.md) for release history and [PRIVACY.md](PRIVACY.md) for local data and diagnostic log locations (`git-hedgehog.log`).
 
 ---
 

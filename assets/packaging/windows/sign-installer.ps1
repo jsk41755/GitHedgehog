@@ -18,21 +18,40 @@ if (-not (Test-Path -LiteralPath $TargetFile)) {
     throw "Target file to sign does not exist: $TargetFile"
 }
 
-$signArgs = @(
+$tsaServers = @(
+    "http://timestamp.digicert.com",
+    "http://timestamp.sectigo.com",
+    "http://timestamp.globalsign.com/tsa/r6advanced1"
+)
+
+$baseArgs = @(
     "sign",
     "/f", $env:WIN_CERT_PFX_PATH
 )
 if ($null -ne $env:WIN_CERT_PWD -and $env:WIN_CERT_PWD -ne "") {
-    $signArgs += @("/p", $env:WIN_CERT_PWD)
+    $baseArgs += @("/p", $env:WIN_CERT_PWD)
 }
-$signArgs += @(
+$baseArgs += @(
+    "/d", "GitHedgehog",
+    "/du", "https://github.com/jsk41755/GitHedgehog",
     "/fd", "SHA256",
-    "/tr", "http://timestamp.digicert.com",
-    "/td", "SHA256",
-    $TargetFile
+    "/td", "SHA256"
 )
 
-& $env:WIN_SIGNTOOL_PATH @signArgs
-if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+$signed = $false
+foreach ($tsa in $tsaServers) {
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $signArgs = $baseArgs + @("/tr", $tsa, $TargetFile)
+        & $env:WIN_SIGNTOOL_PATH @signArgs
+        if ($LASTEXITCODE -eq 0) {
+            $signed = $true
+            break
+        }
+        Write-Warning "signtool failed with TSA $tsa (attempt $attempt, exit=$LASTEXITCODE); retrying..."
+        Start-Sleep -Seconds 2
+    }
+    if ($signed) { break }
+}
+if (-not $signed) {
+    throw "Authenticode signing failed for $TargetFile across all configured TSA servers."
 }

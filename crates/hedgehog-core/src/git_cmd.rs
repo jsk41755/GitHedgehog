@@ -99,9 +99,36 @@ pub(crate) fn base_command(git_binary: &Path) -> Command {
     cmd.env_remove("LC_ALL")
         .env("LC_MESSAGES", "C")
         .env("LANGUAGE", "C");
+    // macOS GUI apps launched from Finder/Dock/Spotlight inherit a minimal PATH
+    // (`/usr/bin:/bin:/usr/sbin:/sbin`) that excludes Homebrew (`git`, `git-lfs`, `gpg`, `gh`).
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(enriched) = macos_enriched_path() {
+            cmd.env("PATH", enriched);
+        }
+    }
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[cfg(target_os = "macos")]
+fn macos_enriched_path() -> Option<OsString> {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<PathBuf> = std::env::split_paths(&current).collect();
+    let mut changed = false;
+    for extra in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+        let p = PathBuf::from(extra);
+        if p.is_dir() && !entries.iter().any(|e| e == &p) {
+            entries.push(p);
+            changed = true;
+        }
+    }
+    if changed {
+        std::env::join_paths(entries).ok()
+    } else {
+        None
+    }
 }
 
 /// Returns `true` strictly when `git merge-tree --write-tree` is unsupported by the installed

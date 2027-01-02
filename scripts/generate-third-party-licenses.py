@@ -118,6 +118,9 @@ def is_license_or_notice_file(pkg_dir: pathlib.Path, path: pathlib.Path) -> bool
     if any(part in SKIP_DIR_NAMES for part in rel_parts):
         return False
     low = path.name.lower()
+    # Explicitly permit `COPYING.LIB` (LGPL) before applying the `.lib` binary-archive filter.
+    if low == "copying.lib":
+        return True
     if low.endswith(SKIP_EXTENSIONS):
         return False
     if any(part in LICENSE_DIR_NAMES for part in rel_parts):
@@ -254,13 +257,19 @@ def main() -> int:
     out_path = pathlib.Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    mpl_crates = sorted({pkg["name"] for pkg in packages if "MPL-2.0" in (pkg.get("license") or "")})
+    mpl_line = (
+        f"Source code for unmodified MPL-2.0 crates ({', '.join(f'`{n}`' for n in mpl_crates)}) used as"
+        if mpl_crates
+        else "Source code for any unmodified MPL-2.0 crates used as"
+    )
     parts: list[str] = [
         "GitHedgehog — Third-Party Open-Source Licenses & Notices",
         "========================================================",
         "",
         "GitHedgehog is licensed under the Apache License, Version 2.0.",
         "This binary distribution incorporates third-party open-source components.",
-        "Source code for unmodified MPL-2.0 crates (`option-ext`) used as",
+        mpl_line,
         "part of this Larger Work (MPL-2.0 Section 3.3) is publicly available on",
         "https://crates.io/.",
         "",
