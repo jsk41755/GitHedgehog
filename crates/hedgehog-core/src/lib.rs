@@ -3477,4 +3477,182 @@ mod integration_tests {
 
         let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
+
+    #[test]
+    fn single_stage_file_and_unstage_file_preserve_nested_and_parent_conflict_stages() {
+        let engine = file_test_repo();
+        std::fs::create_dir_all(engine.repo_path.join("dir")).unwrap();
+        std::fs::write(engine.repo_path.join("dir/sub.txt"), "base\n").unwrap();
+        std::fs::write(engine.repo_path.join("item"), "item-base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        // Case 1: `dir/sub.txt` is UU-conflicted while regular file `dir` sits on disk.
+        // Single `stage_file("dir")` MUST refuse instead of wiping `dir/sub.txt`'s conflict stages!
+        engine.create_branch("other", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("dir/sub.txt"), "theirs\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("theirs", false, false).unwrap();
+
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("dir/sub.txt"), "ours\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("ours", false, false).unwrap();
+
+        let _ = engine.merge("other", false);
+        assert_eq!(engine.conflicted_paths().unwrap(), vec!["dir/sub.txt"]);
+
+        std::fs::remove_dir_all(engine.repo_path.join("dir")).unwrap();
+        std::fs::write(engine.repo_path.join("dir"), "file colliding with dir/sub.txt\n").unwrap();
+        let err_stage = engine
+            .stage_file("dir")
+            .expect_err("single stage_file('dir') must refuse to wipe nested unmerged dir/sub.txt");
+        assert!(err_stage.to_string().contains("dir"), "got: {err_stage}");
+        assert_eq!(
+            engine.conflicted_paths().unwrap(),
+            vec!["dir/sub.txt"],
+            "dir/sub.txt conflict stages must remain intact after refused stage_file('dir')"
+        );
+
+        // Also test `unstage_file("dir")` when `dir/sub.txt` is unmerged: MUST refuse instead of
+        // running `git reset -- dir` (which recursively clears all unmerged entries under `dir/`!).
+        let err_unstage = engine
+            .unstage_file("dir")
+            .expect_err("single unstage_file('dir') must refuse to wipe nested unmerged dir/sub.txt");
+        assert!(err_unstage.to_string().contains("dir"), "got: {err_unstage}");
+        assert_eq!(
+            engine.conflicted_paths().unwrap(),
+            vec!["dir/sub.txt"],
+            "dir/sub.txt conflict stages must remain intact after refused unstage_file('dir')"
+        );
+
+        // Staging the EXACT resolved conflicted file `dir/sub.txt` must STILL work!
+        std::fs::remove_file(engine.repo_path.join("dir")).unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("dir")).unwrap();
+        std::fs::write(engine.repo_path.join("dir/sub.txt"), "resolved\n").unwrap();
+        engine
+            .stage_file("dir/sub.txt")
+            .expect("staging the exact resolved conflicted file must remain allowed");
+        assert!(engine.conflicted_paths().unwrap().is_empty());
+        engine.merge_abort().unwrap();
+
+        // Case 2: `item` is UD-conflicted while `item/child.txt` exists on disk.
+        // Single `stage_file("item/child.txt")` MUST refuse instead of colliding with `item`!
+        engine.create_branch("del-item", None, true).unwrap();
+        engine.run_git(&["rm", "item"]).unwrap();
+        engine.commit("del item", false, false).unwrap();
+
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("item"), "ours-mod\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("mod item", false, false).unwrap();
+
+        let _ = engine.merge("del-item", false);
+        assert_eq!(engine.conflicted_paths().unwrap(), vec!["item"]);
+        std::fs::remove_file(engine.repo_path.join("item")).unwrap();
+        std::fs::create_dir_all(engine.repo_path.join("item")).unwrap();
+        std::fs::write(engine.repo_path.join("item/child.txt"), "child\n").unwrap();
+
+        let err_child = engine
+            .stage_file("item/child.txt")
+            .expect_err("single stage_file('item/child.txt') must refuse while parent 'item' is conflicted");
+        assert!(
+            err_child.to_string().contains("item/child.txt"),
+            "got: {err_child}"
+        );
+        assert_eq!(engine.conflicted_paths().unwrap(), vec!["item"]);
+
+        std::fs::remove_dir_all(engine.repo_path.join("item")).unwrap();
+        engine.merge_abort().unwrap();
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn concurrent_worktree_stash_push_during_drop_preserves_order_and_all_unselected_stashes() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join("a.txt"), "base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        // Create a linked worktree for concurrent external `git stash push` / `store`.
+        let wt_path = std::env::temp_dir().join(format!("hedgehog_wt_stash_{}", uuid::Uuid::new_v4()));
+        engine.add_worktree(&wt_path, "wt-branch", true).unwrap();
+        let wt_engine = GitEngine::open(&wt_path).unwrap();
+
+        // Create 4 initial stashes: newest-first `[S4, S3, S2, S1]`.
+        let mut initial_oids = Vec::new();
+        for i in 1..=4 {
+            std::fs::write(engine.repo_path.join("a.txt"), format!("init-{i}\n")).unwrap();
+            engine.stash_push(Some(&format!("init-{i}")), false).unwrap();
+            initial_oids.push(engine.list_stashes().unwrap()[0].oid.clone());
+        }
+        // `initial_oids` is oldest-first: [S1, S2, S3, S4].
+        let (s1, s2, s3, s4) = (
+            initial_oids[0].clone(),
+            initial_oids[1].clone(),
+            initial_oids[2].clone(),
+            initial_oids[3].clone(),
+        );
+
+        // Concurrent thread in linked worktree pushes 5 new external stashes while main repo
+        // drops S2 (middle), S4 (top), and S1 (oldest) — keeping S3 untouched!
+        let wt_for_thread = wt_engine.clone();
+        let pusher = std::thread::spawn(move || {
+            let mut ext_oids = Vec::new();
+            for j in 1..=5 {
+                std::fs::write(wt_for_thread.repo_path.join("a.txt"), format!("ext-{j}\n")).unwrap();
+                let oid = wt_for_thread
+                    .run_git(&["stash", "create", &format!("ext-{j}")])
+                    .unwrap()
+                    .trim()
+                    .to_string();
+                let mut stored = false;
+                for _ in 0..40 {
+                    if wt_for_thread
+                        .run_git(&["stash", "store", "-m", &format!("ext-{j}"), &oid])
+                        .is_ok()
+                    {
+                        stored = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(stored, "external worktree stash store {j} must succeed");
+                ext_oids.push(oid);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            ext_oids
+        });
+
+        engine.drop_stash_by_oid(&s2, 0).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        engine.drop_stash_by_oid(&s4, 0).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        engine.drop_stash_by_oid(&s1, 0).unwrap();
+
+        let ext_oids = pusher.join().unwrap();
+
+        // Final stash list (newest-first) MUST be EXACTLY `[ext_5, ext_4, ext_3, ext_2, ext_1, S3]`:
+        // - Zero unselected stashes lost (all 5 external stashes + S3 preserved!)
+        // - Strict chronological order preserved (S3 stays oldest, ext_1..ext_5 stay in order!)
+        let final_oids: Vec<String> = engine
+            .list_stashes()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.oid)
+            .collect();
+        let mut expected: Vec<String> = ext_oids.into_iter().rev().collect();
+        expected.push(s3);
+        assert_eq!(
+            final_oids, expected,
+            "concurrent worktree push + drop must preserve every unselected stash in exact order"
+        );
+
+        let fsck = engine.run_git(&["fsck", "--full"]).unwrap();
+        assert!(!fsck.contains("error"), "fsck must remain clean: {fsck}");
+
+        let _ = engine.remove_worktree(&wt_path, true);
+        let _ = std::fs::remove_dir_all(&wt_path);
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
 }

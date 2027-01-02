@@ -514,6 +514,64 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         "지금 GitHedgehog를 종료하면 저장하지 않은 파일 편집 내용과 충돌 해결 초안이 모두 사라집니다.",
                     ),
                 ),
+                DestructiveAction::RebaseSkip { dirty_files } => {
+                    let target = if dirty_files.is_empty() {
+                        l.t("git rebase --skip", "git rebase --skip").into()
+                    } else {
+                        let preview: Vec<&str> = dirty_files.iter().map(String::as_str).take(4).collect();
+                        let extra = dirty_files.len().saturating_sub(4);
+                        if extra > 0 {
+                            format!("{} (+{extra})", preview.join(", "))
+                        } else {
+                            preview.join(", ")
+                        }
+                    };
+                    let warning = if dirty_files.is_empty() {
+                        l.t(
+                            "Skipping this commit resets the index and working tree to HEAD before replaying the remaining commits.",
+                            "이 커밋을 건너뛰면 남은 커밋을 적용하기 전에 인덱스와 작업 트리가 HEAD 상태로 초기화됩니다.",
+                        )
+                    } else {
+                        l.t(
+                            "WARNING: Uncommitted edits in unrelated tracked files listed above will be permanently discarded by rebase --skip and cannot be undone.",
+                            "경고: 위 목록의 관련 없는 추적 파일 편집 내용이 리베이스 건너뛰기(하드 리셋)로 영구 삭제되며 복구할 수 없습니다.",
+                        )
+                    };
+                    (
+                        l.t("Skip current rebase commit?", "현재 리베이스 커밋을 건너뛸까요?"),
+                        target,
+                        warning,
+                    )
+                }
+                DestructiveAction::RebaseAbort { dirty_files } => {
+                    let target = if dirty_files.is_empty() {
+                        l.t("git rebase --abort", "git rebase --abort").into()
+                    } else {
+                        let preview: Vec<&str> = dirty_files.iter().map(String::as_str).take(4).collect();
+                        let extra = dirty_files.len().saturating_sub(4);
+                        if extra > 0 {
+                            format!("{} (+{extra})", preview.join(", "))
+                        } else {
+                            preview.join(", ")
+                        }
+                    };
+                    let warning = if dirty_files.is_empty() {
+                        l.t(
+                            "Aborting resets HEAD, the index, and the working tree back to the pre-rebase state.",
+                            "리베이스를 중단하면 HEAD, 인덱스, 작업 트리가 리베이스 이전 상태로 초기화됩니다.",
+                        )
+                    } else {
+                        l.t(
+                            "WARNING: Uncommitted edits in unrelated tracked files listed above will be permanently discarded by rebase --abort and cannot be undone.",
+                            "경고: 위 목록의 관련 없는 추적 파일 편집 내용이 리베이스 중단(하드 리셋)으로 영구 삭제되며 복구할 수 없습니다.",
+                        )
+                    };
+                    (
+                        l.t("Abort rebase?", "리베이스를 중단할까요?"),
+                        target,
+                        warning,
+                    )
+                }
                 DestructiveAction::InitGitFlow => (
                     l.t("Initialize Git Flow?", "Git Flow를 초기화할까요?"),
                     l.t("Creates 'develop' branch & sets gitflow.* config", "'develop' 브랜치를 생성하고 gitflow.* 설정을 기록합니다").into(),

@@ -5,8 +5,9 @@ use gpui_kit::*;
 use hedgehog_auth::{CloudPatchRecord, LOCAL_USER_ID, LocalStore, PatchPageCursor, WorkspaceRecord};
 use hedgehog_core::merge::load_conflict_file;
 use hedgehog_core::rebase::{
-    current_head_ref_and_oid, execute_interactive_rebase_for_head, plan_interactive_rebase, rebase_abort,
-    rebase_continue, rebase_skip,
+    current_head_ref_and_oid, execute_interactive_rebase_for_head, plan_interactive_rebase,
+    rebase_abort_discarding_edits, rebase_continue, rebase_skip_discarding_edits,
+    unrelated_rebase_dirty_files,
 };
 use hedgehog_core::{
     BlameLine, CommitNode, ConflictChoice, ConflictFile, FileDiff, GitEngine, GitFlow, GitFlowConfig, GitRef,
@@ -95,6 +96,12 @@ pub enum DestructiveAction {
     CloseWindowWithUnsavedEdits {
         repo_count: usize,
         file_count: usize,
+    },
+    RebaseSkip {
+        dirty_files: Vec<String>,
+    },
+    RebaseAbort {
+        dirty_files: Vec<String>,
     },
     InitGitFlow,
 }
@@ -4654,6 +4661,14 @@ impl GitHedgehogApp {
                 self.run_remove_worktree(root, path, force, cx)
             }
             DestructiveAction::InitGitFlow => self.gitflow_init(cx),
+            DestructiveAction::RebaseSkip { .. } => {
+                let engine = repo.engine.clone();
+                self.run_rebase(move || rebase_skip_discarding_edits(&engine), cx);
+            }
+            DestructiveAction::RebaseAbort { .. } => {
+                let engine = repo.engine.clone();
+                self.run_rebase(move || rebase_abort_discarding_edits(&engine), cx);
+            }
             DestructiveAction::Discard { path, untracked } => self.run_discard(&path, untracked, cx),
             DestructiveAction::Hunk { path, index, request } => {
                 if request == repo.file_request
@@ -6877,14 +6892,47 @@ impl GitHedgehogApp {
     pub fn rebase_control(&mut self, action: &'static str, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else { return };
         let engine = repo.engine.clone();
-        self.run_rebase(
-            move || match action {
-                "continue" => rebase_continue(&engine),
-                "skip" => rebase_skip(&engine),
-                _ => rebase_abort(&engine),
-            },
-            cx,
-        );
+        if action == "continue" {
+            self.run_rebase(move || rebase_continue(&engine), cx);
+            return;
+        }
+        // `git rebase --skip` and `git rebase --abort` execute a hard reset that can discard
+        // unrelated uncommitted edits. Inspect dirty tracked files off the UI thread first and
+        // always ask for explicit user confirmation before proceeding.
+        let root = engine.repo_path.clone();
+        let is_skip = action == "skip";
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let dirty_res = rt
+                .spawn_blocking(move || unrelated_rebase_dirty_files(&engine))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let dirty_files = match dirty_res {
+                    Ok(Ok(files)) => files,
+                    Ok(Err(e)) => {
+                        app.notify_toast(
+                            ToastKind::Error,
+                            format!("Cannot inspect working tree before rebase action: {e}"),
+                            cx,
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        app.notify_toast(ToastKind::Error, format!("Rebase pre-check task error: {e}"), cx);
+                        return;
+                    }
+                };
+                if app.active_repo().is_some_and(|r| r.engine.repo_path == root) {
+                    let confirm_action = if is_skip {
+                        DestructiveAction::RebaseSkip { dirty_files }
+                    } else {
+                        DestructiveAction::RebaseAbort { dirty_files }
+                    };
+                    app.ask_confirmation(confirm_action, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn run_rebase(

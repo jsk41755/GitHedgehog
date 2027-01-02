@@ -1,7 +1,7 @@
 use crate::error::{HedgehogError, Result};
 use crate::git_exec::{GitEngine, base_command};
 use crate::models::{RebaseAction, RebaseTodoItem, RepoState};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -320,9 +320,9 @@ fn pick_safe_comment_char(messages: &[String]) -> char {
 }
 
 fn saved_comment_char(engine: &GitEngine) -> Option<char> {
-    let raw = read_text_long_path(&engine.git_dir().join("rebase-merge").join("hc"))
+    let raw = read_text_lossy_long_path(&engine.git_dir().join("rebase-merge").join("hc"))
         .or_else(|_| {
-            read_text_long_path(
+            read_text_lossy_long_path(
                 &engine
                     .git_dir()
                     .join("rebase-merge")
@@ -338,20 +338,49 @@ fn saved_comment_char(engine: &GitEngine) -> Option<char> {
     }
 }
 
-fn read_text_long_path(path: &std::path::Path) -> std::io::Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => Ok(s),
+fn read_bytes_long_path(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(b),
         #[cfg(target_os = "windows")]
-        Err(_) => {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             let s = path.to_string_lossy();
             if !s.starts_with(r"\\?\") && path.is_absolute() {
-                std::fs::read_to_string(format!(r"\\?\{s}"))
+                std::fs::read(format!(r"\\?\{s}"))
             } else {
-                std::fs::read_to_string(path)
+                Err(e)
+            }
+        }
+        #[cfg(target_os = "windows")]
+        Err(e) => {
+            let s = path.to_string_lossy();
+            if !s.starts_with(r"\\?\") && path.is_absolute() && s.len() >= 240 {
+                std::fs::read(format!(r"\\?\{s}"))
+            } else {
+                Err(e)
             }
         }
         #[cfg(not(target_os = "windows"))]
         Err(e) => Err(e),
+    }
+}
+
+/// Lossy UTF-8 reader for Git rebase control/patch files (`git-rebase-todo`, `rebase-apply/0001..`).
+/// Never fails with `InvalidData` when external commits or patch contents contain CP949/EUC-KR/
+/// Shift-JIS/Latin-1 bytes: all Git structural keywords, hex OIDs, and C-quoted paths are ASCII.
+fn read_text_lossy_long_path(path: &std::path::Path) -> std::io::Result<String> {
+    read_bytes_long_path(path).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Reads an optional rebase metadata file, returning `Ok(None)` strictly on `NotFound` and
+/// failing closed (`Err`) on permission or I/O errors so guards are never silently bypassed.
+fn read_optional_rebase_file(path: &std::path::Path) -> Result<Option<String>> {
+    match read_text_lossy_long_path(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(HedgehogError::InvalidOperation(format!(
+            "Failed to read rebase metadata file '{}': {e}",
+            path.display()
+        ))),
     }
 }
 
@@ -432,18 +461,18 @@ fn extract_mbox_commit_oid(patch: &str) -> Option<String> {
 
 /// Parses remaining executable steps from `rebase-merge/git-rebase-todo` (including
 /// `--rebase-merges` `label`/`reset`/`merge` instructions and `autostash`), or remaining patches
-/// from `rebase-apply/0001..NNNN` (including binary/empty/quoted patches and `autostash`).
+/// from `rebase-apply/0001..NNNN` (including binary/empty/quoted/CP949 patches and `autostash`).
 /// Resolves all commit revisions in ONE batched `git cat-file --batch-check` invocation via stdin
 /// so large rebases (800+ commits) never spawn per-commit subprocesses or exceed Windows CLI limits.
-fn collect_pending_rebase_plan(engine: &GitEngine) -> crate::git_exec::PendingRebasePlan {
+/// Fails closed if an existing rebase metadata or patch file cannot be read.
+fn collect_pending_rebase_plan(engine: &GitEngine) -> Result<crate::git_exec::PendingRebasePlan> {
     use crate::git_exec::{PendingRebasePlan, RebaseResumeStep};
 
     let mut plan = PendingRebasePlan::default();
 
     let merge_todo = git_path_in_repo(engine, "rebase-merge/git-rebase-todo");
-    if let Ok(content) = read_text_long_path(&merge_todo) {
-        plan.autostash_oid = read_text_long_path(&git_path_in_repo(engine, "rebase-merge/autostash"))
-            .ok()
+    if let Some(content) = read_optional_rebase_file(&merge_todo)? {
+        plan.autostash_oid = read_optional_rebase_file(&git_path_in_repo(engine, "rebase-merge/autostash"))?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
@@ -466,7 +495,7 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> crate::git_exec::PendingRe
             }
         };
 
-        for raw_line in content.lines() {
+        for raw_line in content.trim_start_matches('\u{feff}').lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with(&comment_prefix) || line.starts_with('#') {
                 continue;
@@ -566,7 +595,8 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> crate::git_exec::PendingRe
                 }
             }
             if !plan.initial_labels.contains_key("onto")
-                && let Ok(onto_oid) = read_text_long_path(&git_path_in_repo(engine, "rebase-merge/onto"))
+                && let Some(onto_oid) =
+                    read_optional_rebase_file(&git_path_in_repo(engine, "rebase-merge/onto"))?
             {
                 let trimmed = onto_oid.trim();
                 if !trimmed.is_empty() {
@@ -615,7 +645,7 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> crate::git_exec::PendingRe
                 }
             }
         }
-        return plan;
+        return Ok(plan);
     }
 
     // Legacy `git rebase --apply` queue (`rebase-apply/next..last`) + `autostash`.
@@ -623,11 +653,12 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> crate::git_exec::PendingRe
     // and `--skip` (resets to HEAD) proceed by applying patches `(next + 1)..=last`.
     let apply_next = git_path_in_repo(engine, "rebase-apply/next");
     let apply_last = git_path_in_repo(engine, "rebase-apply/last");
-    if let (Ok(next_s), Ok(last_s)) = (read_text_long_path(&apply_next), read_text_long_path(&apply_last))
-        && let (Ok(next), Ok(last)) = (next_s.trim().parse::<usize>(), last_s.trim().parse::<usize>())
+    if let (Some(next_s), Some(last_s)) = (
+        read_optional_rebase_file(&apply_next)?,
+        read_optional_rebase_file(&apply_last)?,
+    ) && let (Ok(next), Ok(last)) = (next_s.trim().parse::<usize>(), last_s.trim().parse::<usize>())
     {
-        plan.autostash_oid = read_text_long_path(&git_path_in_repo(engine, "rebase-apply/autostash"))
-            .ok()
+        plan.autostash_oid = read_optional_rebase_file(&git_path_in_repo(engine, "rebase-apply/autostash"))?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
@@ -637,7 +668,7 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> crate::git_exec::PendingRe
         let mut seen_oids: HashSet<String> = HashSet::new();
         for i in start..=last {
             let patch_path = git_path_in_repo(engine, &format!("rebase-apply/{i:04}"));
-            if let Ok(patch) = read_text_long_path(&patch_path) {
+            if let Some(patch) = read_optional_rebase_file(&patch_path)? {
                 let maybe_oid = extract_mbox_commit_oid(&patch);
                 if let Some(ref oid) = maybe_oid
                     && seen_oids.insert(oid.clone())
@@ -654,18 +685,187 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> crate::git_exec::PendingRe
                 plan.steps.push(RebaseResumeStep::ApplyCommit(oid));
             } else {
                 // External mailbox patch (`git am`) whose commit is not in the local object store:
-                // parse ALL target paths including binary, empty, C-quoted, and custom-prefix diffs.
+                // parse ALL target paths including binary, empty, C-quoted, CP949, and custom-prefix diffs.
                 plan.extra_paths
                     .extend(crate::diff::extract_patch_target_paths(&patch));
             }
         }
     }
 
-    plan
+    Ok(plan)
+}
+
+/// Identifies tracked working-tree or staged edits that are UNRELATED to the currently paused
+/// rebase stop and would be silently discarded by `git rebase --skip` / `git rebase --abort`
+/// (`git reset --hard`):
+/// - On an `Edit` stop (or any clean pause without conflicts), Git paused with a clean index and
+///   worktree, so ANY tracked staged or unstaged modification is a user edit.
+/// - On a conflict stop, any unstaged modification to a non-conflicted tracked file is always a
+///   user edit, and any staged file whose path (and staged blob) does not originate from the
+///   paused commit (`REBASE_HEAD` / `stopped-sha` / `rebase-apply/original-commit` / `patch`) is
+///   likewise an unrelated user edit.
+pub fn unrelated_rebase_dirty_files(engine: &GitEngine) -> Result<Vec<String>> {
+    use crate::models::FileChangeKind;
+
+    let status = engine.working_tree_status()?;
+    let conflicted_set: HashSet<&str> = status.conflicted.iter().map(|c| c.path.as_str()).collect();
+
+    let is_edit_stop = git_path_in_repo(engine, "rebase-merge/amend").is_file();
+    let stopped_oid = if is_edit_stop {
+        None
+    } else {
+        read_optional_rebase_file(&git_path_in_repo(engine, "rebase-merge/stopped-sha"))
+            .ok()
+            .flatten()
+            .or_else(|| {
+                read_optional_rebase_file(&git_path_in_repo(engine, "rebase-apply/original-commit"))
+                    .ok()
+                    .flatten()
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                engine
+                    .run_git(&["rev-parse", "--verify", "--quiet", "REBASE_HEAD"])
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    };
+
+    let mut paused_paths: HashSet<String> = conflicted_set.iter().map(|s| (*s).to_string()).collect();
+    let mut paused_blobs: HashSet<String> = HashSet::new();
+
+    if !is_edit_stop {
+        if let Some(ref oid) = stopped_oid {
+            if let Ok(raw) = engine.run_git(&[
+                "diff-tree",
+                "--no-commit-id",
+                "-r",
+                "--root",
+                "--raw",
+                "-z",
+                oid,
+                "--",
+            ]) {
+                let mut iter = raw.split('\0');
+                while let Some(meta) = iter.next() {
+                    if meta.is_empty() {
+                        continue;
+                    }
+                    let Some(path) = iter.next() else {
+                        break;
+                    };
+                    if !path.is_empty() {
+                        paused_paths.insert(path.to_string());
+                    }
+                    // Raw format: `:old_mode new_mode old_oid new_oid status`
+                    let mut parts = meta.split_whitespace();
+                    let _old_mode = parts.next();
+                    let _new_mode = parts.next();
+                    let _old_oid = parts.next();
+                    if let Some(new_oid) = parts.next()
+                        && !new_oid.bytes().all(|b| b == b'0')
+                    {
+                        paused_blobs.insert(new_oid.to_string());
+                    }
+                }
+            }
+        } else if let Ok(Some(patch)) =
+            read_optional_rebase_file(&git_path_in_repo(engine, "rebase-apply/patch"))
+        {
+            for p in crate::diff::extract_patch_target_paths(&patch) {
+                paused_paths.insert(p);
+            }
+        }
+    }
+
+    let mut dirty: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut record = |p: &str| {
+        if seen.insert(p.to_string()) {
+            dirty.push(p.to_string());
+        }
+    };
+
+    // Any unstaged modification to a tracked non-conflicted file is ALWAYS a user edit.
+    for entry in &status.unstaged {
+        if entry.kind == FileChangeKind::Untracked {
+            continue;
+        }
+        if !conflicted_set.contains(entry.path.as_str()) {
+            record(&entry.path);
+        }
+    }
+
+    // Staged changes: on an `Edit` stop (or when no paused conflict commit exists), every staged
+    // file is a user edit; on a conflict stop, any staged file not belonging to the paused commit
+    // (by path or relocated blob OID) is an unrelated user edit.
+    let mut candidates_to_check_blob: Vec<&str> = Vec::new();
+    for entry in &status.staged {
+        if is_edit_stop || (stopped_oid.is_none() && paused_paths.is_empty()) {
+            record(&entry.path);
+            continue;
+        }
+        let matches_path = paused_paths.contains(entry.path.as_str())
+            || entry
+                .old_path
+                .as_deref()
+                .is_some_and(|old| paused_paths.contains(old));
+        if matches_path {
+            continue;
+        }
+        if !paused_blobs.is_empty() && entry.kind != FileChangeKind::Deleted {
+            candidates_to_check_blob.push(entry.path.as_str());
+        } else {
+            record(&entry.path);
+        }
+    }
+
+    if !candidates_to_check_blob.is_empty() {
+        let mut args = vec!["ls-files", "--stage", "-z", "--"];
+        args.extend(candidates_to_check_blob.iter().copied());
+        let mut path_to_blob: HashMap<String, String> = HashMap::new();
+        if let Ok(raw) = engine.run_git(&args) {
+            for rec in raw.split('\0').filter(|r| !r.is_empty()) {
+                if let Some((meta, p)) = rec.split_once('\t')
+                    && let Some(oid) = meta.split_whitespace().nth(1)
+                {
+                    path_to_blob.insert(p.to_string(), oid.to_string());
+                }
+            }
+        }
+        for p in candidates_to_check_blob {
+            let from_paused_blob = path_to_blob.get(p).is_some_and(|oid| paused_blobs.contains(oid));
+            if !from_paused_blob {
+                record(p);
+            }
+        }
+    }
+
+    dirty.sort();
+    Ok(dirty)
+}
+
+fn check_no_unrelated_rebase_edits(engine: &GitEngine, action: &str) -> Result<()> {
+    let dirty = unrelated_rebase_dirty_files(engine)?;
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<&str> = dirty.iter().map(String::as_str).take(5).collect();
+    let suffix = if dirty.len() > 5 {
+        format!(" (+{} more)", dirty.len() - 5)
+    } else {
+        String::new()
+    };
+    Err(HedgehogError::InvalidOperation(format!(
+        "Refusing to {action} rebase because uncommitted edits in unrelated tracked file(s) would be permanently discarded: {}{suffix}. Commit, stash, or explicitly confirm discarding them first.",
+        shown.join(", ")
+    )))
 }
 
 pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
-    let plan = collect_pending_rebase_plan(engine);
+    let plan = collect_pending_rebase_plan(engine)?;
     engine.check_rebase_resume_ignored_file_conflicts(&plan, false)?;
     let mut cmd = base_command(engine.git_binary());
     if let Some(ch) = saved_comment_char(engine) {
@@ -678,7 +878,14 @@ pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
 }
 
 pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
-    let plan = collect_pending_rebase_plan(engine);
+    check_no_unrelated_rebase_edits(engine, "skip")?;
+    rebase_skip_discarding_edits(engine)
+}
+
+/// Runs `git rebase --skip` after the user explicitly confirmed discarding uncommitted edits,
+/// while still enforcing all untracked/ignored local file and autostash protection guards.
+pub fn rebase_skip_discarding_edits(engine: &GitEngine) -> Result<String> {
+    let plan = collect_pending_rebase_plan(engine)?;
     engine.check_rebase_resume_ignored_file_conflicts(&plan, true)?;
     let mut cmd = base_command(engine.git_binary());
     if let Some(ch) = saved_comment_char(engine) {
@@ -691,14 +898,25 @@ pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
 }
 
 pub fn rebase_abort(engine: &GitEngine) -> Result<String> {
-    let orig_head = read_text_long_path(&git_path_in_repo(engine, "rebase-merge/orig-head"))
-        .or_else(|_| read_text_long_path(&git_path_in_repo(engine, "rebase-apply/orig-head")))
-        .ok()
+    check_no_unrelated_rebase_edits(engine, "abort")?;
+    rebase_abort_discarding_edits(engine)
+}
+
+/// Runs `git rebase --abort` after the user explicitly confirmed discarding uncommitted edits,
+/// while still enforcing all untracked/ignored local file and autostash protection guards.
+pub fn rebase_abort_discarding_edits(engine: &GitEngine) -> Result<String> {
+    let orig_head = read_optional_rebase_file(&git_path_in_repo(engine, "rebase-merge/orig-head"))?
+        .or(read_optional_rebase_file(&git_path_in_repo(
+            engine,
+            "rebase-apply/orig-head",
+        ))?)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let autostash = read_text_long_path(&git_path_in_repo(engine, "rebase-merge/autostash"))
-        .or_else(|_| read_text_long_path(&git_path_in_repo(engine, "rebase-apply/autostash")))
-        .ok()
+    let autostash = read_optional_rebase_file(&git_path_in_repo(engine, "rebase-merge/autostash"))?
+        .or(read_optional_rebase_file(&git_path_in_repo(
+            engine,
+            "rebase-apply/autostash",
+        ))?)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if orig_head.is_some() || autostash.is_some() {
@@ -1117,9 +1335,16 @@ mod tests {
         let fsck = engine.run_git(&["fsck", "--full"]).unwrap();
         assert!(!fsck.contains("invalid sha1 pointer"), "fsck: {fsck}");
 
-        // Once the ignored file is moved out of the way, abort succeeds cleanly.
+        // Once the ignored file is moved out of the way, `rebase_abort` still protects the
+        // staged `old_dir -> new_dir` edit made during Edit until explicitly confirmed!
         std::fs::remove_file(engine.repo_path.join("new_dir/relocated.env")).unwrap();
-        rebase_abort(&engine).unwrap();
+        let err_dirty = rebase_abort(&engine)
+            .expect_err("rebase_abort must refuse to silently discard staged edits made during Edit");
+        assert!(
+            err_dirty.to_string().contains("new_dir/keep.txt"),
+            "got: {err_dirty}"
+        );
+        rebase_abort_discarding_edits(&engine).unwrap();
         assert_eq!(engine.detect_repo_state(), RepoState::Clean);
         let _ = std::fs::remove_dir_all(engine.repo_path);
     }
@@ -1365,7 +1590,7 @@ mod tests {
 
         // 1. With local ignored `secret.env` present, check MUST NOT overflow CLI and MUST catch #800!
         std::fs::write(engine.repo_path.join("secret.env"), "KEEP_800\n").unwrap();
-        let plan = collect_pending_rebase_plan(&engine);
+        let plan = collect_pending_rebase_plan(&engine).unwrap();
         assert_eq!(plan.steps.len(), 800);
         let err = engine
             .check_rebase_resume_ignored_file_conflicts(&plan, false)
@@ -1378,6 +1603,177 @@ mod tests {
             .check_rebase_resume_ignored_file_conflicts(&plan, false)
             .expect("800-commit resume pre-check must succeed cleanly without CLI overflow");
 
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn cp949_korean_external_rebase_continue_and_skip_protect_ignored_files() {
+        // Raw CP949 bytes for "한글 커밋" (invalid UTF-8!).
+        let cp949_subject: &[u8] = &[0xc7, 0xd1, 0xb1, 0xdb, b' ', 0xc4, 0xbf, 0xb9, 0xd4, b'\n'];
+        let cp949_body: &[u8] = &[0xc7, 0xd1, 0xb1, 0xdb, b' ', 0xb3, 0xbb, 0xbf, 0xeb, b'\n'];
+
+        for use_apply in [false, true] {
+            let engine = repo();
+            // Match real CP949 environments (`i18n.commitEncoding=cp949` +
+            // `i18n.logOutputEncoding=cp949`) so Git writes raw non-UTF-8 CP949 bytes directly
+            // into `rebase-merge/git-rebase-todo` and `rebase-apply/0002`.
+            engine
+                .run_git(&["config", "i18n.commitEncoding", "cp949"])
+                .unwrap();
+            engine
+                .run_git(&["config", "i18n.logOutputEncoding", "cp949"])
+                .unwrap();
+            std::fs::write(engine.repo_path.join(".gitignore"), "*.env\n").unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "base\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("base", false, false).unwrap();
+
+            engine.create_branch("feat", None, true).unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "feat-c\n").unwrap();
+            engine.stage_all().unwrap();
+            let msg_path = engine.repo_path.join(".git/cp949_msg.txt");
+            std::fs::write(&msg_path, cp949_subject).unwrap();
+            engine
+                .run_git(&["commit", "-F", msg_path.to_str().unwrap()])
+                .unwrap();
+
+            std::fs::write(engine.repo_path.join("korean.txt"), cp949_body).unwrap();
+            std::fs::write(engine.repo_path.join("secret.env"), "FROM_CP949_COMMIT\n").unwrap();
+            engine
+                .run_git(&["add", "-f", "korean.txt", "secret.env"])
+                .unwrap();
+            engine
+                .run_git(&["commit", "-F", msg_path.to_str().unwrap()])
+                .unwrap();
+
+            engine.checkout("main").unwrap();
+            std::fs::write(engine.repo_path.join("c.txt"), "main-c\n").unwrap();
+            engine.stage_all().unwrap();
+            engine.commit("main-c", false, false).unwrap();
+
+            engine.checkout("feat").unwrap();
+            let _ = if use_apply {
+                engine.run_git(&["rebase", "--apply", "main"])
+            } else {
+                engine.run_git(&["rebase", "main"])
+            };
+            assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+
+            // Confirm the rebase metadata/patch file actually contains raw non-UTF-8 CP949 bytes!
+            // - For `rebase --apply`, Git writes the raw CP949 bytes of `korean.txt` directly into
+            //   `rebase-apply/0002`!
+            // - For `rebase-merge`, append raw CP949 subject bytes to `git-rebase-todo` (as written
+            //   by a CP949 editor or `i18n.commitEncoding=cp949` interactive session) so non-UTF-8
+            //   handling is verified directly on `git-rebase-todo` as well.
+            let raw_file = if use_apply {
+                engine.git_dir().join("rebase-apply/0002")
+            } else {
+                let todo_path = engine.git_dir().join("rebase-merge/git-rebase-todo");
+                let mut bytes = std::fs::read(&todo_path).unwrap();
+                if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
+                    let mut patched = Vec::with_capacity(bytes.len() + cp949_subject.len());
+                    patched.extend_from_slice(&bytes[..nl]);
+                    patched.push(b' ');
+                    patched.extend_from_slice(&cp949_subject[..cp949_subject.len() - 1]);
+                    patched.extend_from_slice(&bytes[nl..]);
+                    bytes = patched;
+                }
+                std::fs::write(&todo_path, &bytes).unwrap();
+                todo_path
+            };
+            let raw_bytes = std::fs::read(&raw_file).unwrap();
+            assert!(
+                std::str::from_utf8(&raw_bytes).is_err(),
+                "test setup must produce non-UTF-8 CP949 bytes in {}",
+                raw_file.display()
+            );
+
+            // Resolve conflict and create local ignored `secret.env`.
+            std::fs::write(engine.repo_path.join("c.txt"), "resolved\n").unwrap();
+            engine.stage_file("c.txt").unwrap();
+            std::fs::write(engine.repo_path.join("secret.env"), "LOCAL_CP949_KEEP\n").unwrap();
+
+            let err_c =
+                rebase_continue(&engine).expect_err("CP949 external rebase_continue must protect secret.env");
+            assert!(err_c.to_string().contains("secret.env"), "got: {err_c}");
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+                "LOCAL_CP949_KEEP\n"
+            );
+
+            let err_s = rebase_skip(&engine).expect_err("CP949 external rebase_skip must protect secret.env");
+            assert!(err_s.to_string().contains("secret.env"), "got: {err_s}");
+            assert_eq!(
+                std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+                "LOCAL_CP949_KEEP\n"
+            );
+
+            std::fs::remove_file(engine.repo_path.join("secret.env")).unwrap();
+            rebase_abort(&engine).unwrap();
+            let _ = std::fs::remove_dir_all(&engine.repo_path);
+        }
+    }
+
+    #[test]
+    fn rebase_skip_and_abort_protect_unrelated_tracked_edits_until_confirmed() {
+        let engine = repo();
+        std::fs::write(engine.repo_path.join("c.txt"), "base\n").unwrap();
+        std::fs::write(engine.repo_path.join("unrelated.txt"), "orig\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        engine.create_branch("feat", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("c.txt"), "feat-c\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("feat-c", false, false).unwrap();
+
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("c.txt"), "main-c\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("main-c", false, false).unwrap();
+
+        // Pause on conflict in `c.txt`.
+        engine.checkout("feat").unwrap();
+        let _ = engine.run_git(&["rebase", "main"]);
+        assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+
+        // No unrelated edits yet: `unrelated_rebase_dirty_files` must be empty.
+        assert!(unrelated_rebase_dirty_files(&engine).unwrap().is_empty());
+
+        // User edits `unrelated.txt` (unstaged) during conflict pause -> BOTH skip & abort MUST refuse!
+        std::fs::write(engine.repo_path.join("unrelated.txt"), "IMPORTANT_EDIT\n").unwrap();
+        let err_skip =
+            rebase_skip(&engine).expect_err("rebase_skip must not silently discard unrelated edit");
+        assert!(err_skip.to_string().contains("unrelated.txt"), "got: {err_skip}");
+        let err_abort =
+            rebase_abort(&engine).expect_err("rebase_abort must not silently discard unrelated edit");
+        assert!(
+            err_abort.to_string().contains("unrelated.txt"),
+            "got: {err_abort}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("unrelated.txt")).unwrap(),
+            "IMPORTANT_EDIT\n"
+        );
+
+        // Even if staged, `unrelated.txt` is NOT part of the paused commit -> still protected!
+        engine.stage_file("unrelated.txt").unwrap();
+        let err_staged_skip =
+            rebase_skip(&engine).expect_err("rebase_skip must protect staged unrelated edit");
+        assert!(
+            err_staged_skip.to_string().contains("unrelated.txt"),
+            "got: {err_staged_skip}"
+        );
+        let err_staged_abort =
+            rebase_abort(&engine).expect_err("rebase_abort must protect staged unrelated edit");
+        assert!(
+            err_staged_abort.to_string().contains("unrelated.txt"),
+            "got: {err_staged_abort}"
+        );
+
+        // Explicitly confirmed `rebase_abort_discarding_edits` succeeds cleanly.
+        rebase_abort_discarding_edits(&engine).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
         let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
 }
