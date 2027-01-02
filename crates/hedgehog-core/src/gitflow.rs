@@ -1,6 +1,8 @@
 use crate::error::{HedgehogError, Result};
+use crate::git_cmd::GitExecProfile;
 use crate::git_exec::GitEngine;
 use crate::models::{GitFlowConfig, RepoState};
+use crate::txn::GitConfigTxn;
 
 /// Native GitFlow implementation (does not require external `git-flow` plugin).
 pub struct GitFlow;
@@ -81,23 +83,25 @@ impl GitFlow {
             engine.create_branch(&cfg.develop_branch, Some(&master_ref), true)?;
         }
 
-        engine.run_git(&["config", "--local", "gitflow.branch.master", &effective_master])?;
-        engine.run_git(&["config", "--local", "gitflow.branch.develop", &cfg.develop_branch])?;
-        engine.run_git(&["config", "--local", "gitflow.prefix.feature", &cfg.feature_prefix])?;
-        engine.run_git(&["config", "--local", "gitflow.prefix.release", &cfg.release_prefix])?;
-        engine.run_git(&["config", "--local", "gitflow.prefix.hotfix", &cfg.hotfix_prefix])?;
-        engine.run_git(&[
-            "config",
-            "--local",
-            "gitflow.prefix.versiontag",
-            &cfg.version_tag_prefix,
-        ])?;
+        let mut txn = GitConfigTxn::begin(engine);
+        txn.set_local("gitflow.branch.master", &effective_master)?;
+        txn.set_local("gitflow.branch.develop", &cfg.develop_branch)?;
+        txn.set_local("gitflow.prefix.feature", &cfg.feature_prefix)?;
+        txn.set_local("gitflow.prefix.release", &cfg.release_prefix)?;
+        txn.set_local("gitflow.prefix.hotfix", &cfg.hotfix_prefix)?;
+        txn.set_local("gitflow.prefix.versiontag", &cfg.version_tag_prefix)?;
+        txn.commit();
         Ok(())
     }
 
     pub fn read_config(engine: &GitEngine) -> GitFlowConfig {
         let mut cfg = GitFlowConfig::default();
-        if let Ok(out) = engine.run_git(&["config", "--get-regexp", "^gitflow\\."]) {
+        if let Ok(Some(out)) = engine
+            .git_cmd()
+            .profile(GitExecProfile::RawConfig)
+            .args(["config", "--get-regexp", "^gitflow\\."])
+            .run_optional_exit0_or_1()
+        {
             for line in out.lines() {
                 if let Some((key, val)) = line.split_once(' ') {
                     let v = val.trim();

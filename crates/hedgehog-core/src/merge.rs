@@ -1,8 +1,8 @@
 use crate::error::{HedgehogError, Result};
 use crate::git_exec::checked_working_file_path;
 use crate::models::{ConflictChoice, ConflictFile, ConflictHunk, ConflictSegment};
+use crate::txn::write_text_file_cas;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 /// Keep a malformed file intact for preview. Only complete, well-ordered hunks can be saved.
@@ -265,31 +265,24 @@ impl ConflictFile {
         }
 
         let full = checked_working_file_path(repo_root, &self.path)?;
-        let permissions = full.metadata()?.permissions();
-        if permissions.readonly() {
+        let meta = fs::symlink_metadata(&full)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(HedgehogError::Conflict("Invalid conflict file.".into()));
+        }
+        if meta.permissions().readonly() {
             return Err(HedgehogError::Conflict("The file is read-only.".into()));
         }
         let output = self.render_output();
-        let temp = full.with_file_name(format!(".hedgehog-merge-{}.tmp", uuid::Uuid::new_v4()));
-        let mut file = fs::File::create_new(&temp)?;
-        let result = (|| {
-            file.set_permissions(permissions)?;
-            file.write_all(output.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            let path = checked_working_file_path(repo_root, &self.path)?;
-            if fs::read(&path)? != self.original.as_bytes() {
-                return Err(HedgehogError::Conflict(
-                    "This file changed on disk. Reopen the conflict before saving.".into(),
-                ));
+        match write_text_file_cas(&full, &self.original, &output) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(HedgehogError::Conflict(
+                "This file changed on disk. Reopen the conflict before saving.".into(),
+            )),
+            Err(HedgehogError::InvalidOperation(msg)) if msg.contains("read-only") => {
+                Err(HedgehogError::Conflict("The file is read-only.".into()))
             }
-            fs::rename(&temp, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
+            Err(e) => Err(e),
         }
-        result
     }
 }
 

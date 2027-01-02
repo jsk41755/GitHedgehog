@@ -1,6 +1,8 @@
 use crate::error::{HedgehogError, Result};
+use crate::git_cmd::GitExecProfile;
 use crate::git_exec::GitEngine;
 use crate::models::{RepoState, ResetMode};
+use crate::txn::HeadSnapshot;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -203,13 +205,8 @@ fn current_branch(engine: &GitEngine) -> Result<Option<String>> {
 }
 
 fn verify_head(engine: &GitEngine, oid: &str, branch: &Option<String>) -> Result<()> {
-    if engine.run_git(&["rev-parse", "--verify", "HEAD"])?.trim() != oid || &current_branch(engine)? != branch
-    {
-        return Err(HedgehogError::InvalidOperation(
-            "HEAD or the current branch changed since this operation".into(),
-        ));
-    }
-    Ok(())
+    HeadSnapshot::from_parts(branch.clone(), Some(oid.to_string()))
+        .verify_unchanged(engine, "HEAD or the current branch changed since this operation")
 }
 
 fn verify_index(engine: &GitEngine, oid: &str) -> Result<()> {
@@ -462,17 +459,15 @@ impl UndoActionKind {
                 // subsequent edits). Pass explicit `-p1` matching canonical `a/`/`b/`
                 // headers so patches never target another file. Git fails atomically on
                 // conflicting hunks.
-                let mut args = vec![
-                    "-c",
-                    "apply.ignoreWhitespace=no",
+                let mut cmd = engine.git_cmd().profile(GitExecProfile::PatchApply).args([
                     "apply",
                     "-p1",
                     "--whitespace=nowarn",
-                ];
+                ]);
                 if redo {
-                    args.push("--reverse");
+                    cmd = cmd.arg("--reverse");
                 }
-                engine.run_git_with_stdin(&args, patch)?;
+                cmd.run_with_stdin(patch)?;
             }
         }
         Ok(())

@@ -118,16 +118,12 @@ fn load_tracked_noisy_paths(repo_path: &Path) -> Option<TrackedNoisyPaths> {
         return Some(tracked);
     }
     let git_bin = crate::git_exec::detect_git_binary().ok()?;
-    let mut cmd = crate::git_exec::base_command(&git_bin);
-    cmd.current_dir(repo_path)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["ls-files", "--cached", "-z"]);
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    let stdout = crate::git_cmd::GitCmd::in_repo(&git_bin, repo_path)
+        .args(["ls-files", "--cached", "-z"])
+        .run_bytes()
+        .ok()?;
     // Scan raw NUL-delimited bytes in place so non-noisy paths allocate nothing.
-    for entry in output.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+    for entry in stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         if entry
             .split(|&b| b == b'/')
             .any(|seg| std::str::from_utf8(seg).is_ok_and(is_noisy_worktree_dir))

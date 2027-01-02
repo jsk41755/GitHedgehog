@@ -1,9 +1,10 @@
 use crate::error::{HedgehogError, Result};
-use crate::git_exec::{GitEngine, base_command};
+use crate::git_cmd::{GitCmd, GitExecProfile, for_each_path_chunk};
+use crate::git_exec::GitEngine;
 use crate::models::{RebaseAction, RebaseTodoItem, RepoState};
+use crate::txn::HeadSnapshot;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Command;
 
 /// Returns the currently checked-out symbolic branch (or `None` if detached) and HEAD OID.
 pub fn current_head_ref_and_oid(engine: &GitEngine) -> Result<(Option<String>, String)> {
@@ -169,12 +170,12 @@ pub fn execute_interactive_rebase_for_head(
     expected_head_oid: &str,
     items: &[RebaseTodoItem],
 ) -> Result<String> {
-    let (cur_branch, cur_head_oid) = current_head_ref_and_oid(engine)?;
-    if &cur_branch != expected_branch || cur_head_oid != expected_head_oid.trim() {
-        return Err(HedgehogError::InvalidOperation(
-            "Current branch or HEAD changed since the rebase plan was opened. Reopen the rebase plan.".into(),
-        ));
-    }
+    let expected_snapshot =
+        HeadSnapshot::from_parts(expected_branch.clone(), Some(expected_head_oid.to_string()));
+    expected_snapshot.verify_unchanged(
+        engine,
+        "Current branch or HEAD changed since the rebase plan was opened. Reopen the rebase plan.",
+    )?;
     let base = engine.run_git(&[
         "rev-parse",
         "--verify",
@@ -268,45 +269,31 @@ pub fn execute_interactive_rebase_for_head(
     // Re-verify live HEAD branch & OID right before spawning `git rebase -i` to close the TOCTOU
     // window across pre-checks and plan preparation, and pass the expected ref/OID into
     // `SEQUENCE_EDITOR` so Git aborts cleanly before detaching HEAD if a switch happens mid-launch.
-    let (pre_launch_branch, pre_launch_head_oid) = current_head_ref_and_oid(engine)?;
-    if &pre_launch_branch != expected_branch || pre_launch_head_oid != expected_head_oid.trim() {
-        return Err(HedgehogError::InvalidOperation(
-            "Current branch or HEAD changed while preparing the rebase. Reopen the rebase plan.".into(),
-        ));
-    }
+    expected_snapshot.verify_unchanged(
+        engine,
+        "Current branch or HEAD changed while preparing the rebase. Reopen the rebase plan.",
+    )?;
     let expected_full_ref = expected_branch
         .as_deref()
         .map(|b| format!("refs/heads/{b}"))
         .unwrap_or_default();
 
-    let mut cmd = base_command(engine.git_binary());
-    cmd.env("HEDGEHOG_PLAN", &plan.0)
-        .env("HEDGEHOG_EXPECTED_REF", &expected_full_ref)
+    let mut cmd = engine
+        .git_cmd()
+        .profile(GitExecProfile::Utf8Write)
+        .profile(GitExecProfile::ControlledRebase)
+        .env("HEDGEHOG_PLAN", plan.0.to_string_lossy().into_owned())
+        .env("HEDGEHOG_EXPECTED_REF", expected_full_ref)
         .env("HEDGEHOG_EXPECTED_HEAD", expected_head_oid.trim())
         .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
-        .args([
-            "-c",
-            "i18n.commitEncoding=UTF-8",
-            "-c",
-            &format!("core.commentChar={safe_comment_char}"),
-        ]);
+        .config(format!("core.commentChar={safe_comment_char}"))
+        .config("rebase.abbreviateCommands=false");
     #[cfg(target_os = "windows")]
-    cmd.args(["-c", "core.longpaths=true"]);
-    cmd.args([
-        "-c",
-        "rebase.autoStash=false",
-        "-c",
-        "rebase.abbreviateCommands=false",
-        "-c",
-        "rebase.updateRefs=false",
-        "-c",
-        "rebase.rebaseMerges=false",
-        "rebase",
-        "-i",
-        "--no-autosquash",
-        onto,
-    ]);
-    run_rebase(engine, cmd)
+    {
+        cmd = cmd.config("core.longpaths=true");
+    }
+    cmd = cmd.args(["rebase", "-i", "--no-autosquash", onto]);
+    run_rebase(cmd)
 }
 
 fn pick_safe_comment_char(messages: &[String]) -> char {
@@ -391,19 +378,8 @@ fn read_optional_rebase_file(path: &std::path::Path) -> Result<Option<String>> {
     }
 }
 
-fn run_rebase(engine: &GitEngine, mut cmd: Command) -> Result<String> {
-    let output = cmd
-        .current_dir(&engine.repo_path)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_EDITOR", MESSAGE_EDITOR)
-        .output()?;
-    if !output.status.success() {
-        return Err(HedgehogError::GitCommandFailed {
-            command: "git rebase".into(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+fn run_rebase(cmd: GitCmd<'_>) -> Result<String> {
+    cmd.env("GIT_EDITOR", MESSAGE_EDITOR).run_utf8()
 }
 
 fn git_path_in_repo(engine: &GitEngine, rel: &str) -> PathBuf {
@@ -437,43 +413,33 @@ fn active_rebase_comment_prefix(engine: &GitEngine, todo_content: &str) -> Resul
         return Ok(ch.to_string());
     }
     // Check both `core.commentString` (Git 2.45+, takes precedence) and `core.commentChar`
-    // in one single config query, failing closed on real config errors.
+    // in one single fail-closed config query.
     let mut comment_string: Option<String> = None;
     let mut comment_char: Option<String> = None;
-    let mut cmd = base_command(engine.git_binary());
-    cmd.current_dir(&engine.repo_path)
-        .env("GIT_TERMINAL_PROMPT", "0")
+    if let Some(raw) = engine
+        .git_cmd()
+        .profile(GitExecProfile::RawConfig)
         .args([
             "config",
             "--null",
             "--get-regexp",
             "^core\\.comment(string|char)$",
-        ]);
-    let output = cmd.output()?;
-    match output.status.code() {
-        Some(0) => {
-            let raw = String::from_utf8_lossy(&output.stdout);
-            for record in raw.split('\0').filter(|r| !r.is_empty()) {
-                let Some((key, val)) = record.split_once('\n') else {
-                    continue;
-                };
-                let v = val.trim();
-                if v.is_empty() {
-                    continue;
-                }
-                match key.to_ascii_lowercase().as_str() {
-                    "core.commentstring" => comment_string = Some(v.to_string()),
-                    "core.commentchar" => comment_char = Some(v.to_string()),
-                    _ => {}
-                }
+        ])
+        .run_optional_exit0_or_1()?
+    {
+        for record in raw.split('\0').filter(|r| !r.is_empty()) {
+            let Some((key, val)) = record.split_once('\n') else {
+                continue;
+            };
+            let v = val.trim();
+            if v.is_empty() {
+                continue;
             }
-        }
-        Some(1) if output.stderr.is_empty() => {}
-        _ => {
-            return Err(HedgehogError::GitCommandFailed {
-                command: "git config --null --get-regexp ^core\\.comment(string|char)$".into(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
+            match key.to_ascii_lowercase().as_str() {
+                "core.commentstring" => comment_string = Some(v.to_string()),
+                "core.commentchar" => comment_char = Some(v.to_string()),
+                _ => {}
+            }
         }
     }
     if let Some(detected) = detect_comment_prefix_from_todo(todo_content) {
@@ -784,45 +750,44 @@ pub fn unrelated_rebase_dirty_files(engine: &GitEngine) -> Result<Vec<String>> {
 
     if !is_edit_stop {
         if let Some(ref oid) = stopped_oid {
-            if let Ok(raw) = engine.run_git(&[
-                "-c",
-                "diff.ignoreSubmodules=none",
-                "-c",
-                "diff.relative=false",
-                "diff-tree",
-                "--no-commit-id",
-                "-r",
-                "--root",
-                "--raw",
-                "-z",
-                oid,
-                "--",
-            ]) {
-                let mut iter = raw.split('\0');
-                while let Some(meta) = iter.next() {
-                    if meta.is_empty() {
-                        continue;
-                    }
-                    let Some(path) = iter.next() else {
-                        break;
-                    };
-                    if !path.is_empty() {
-                        paused_paths.insert(path.to_string());
-                    }
-                    // Raw format: `:old_mode new_mode old_oid new_oid status`
-                    let mut parts = meta.split_whitespace();
-                    let _old_mode = parts.next();
-                    let _new_mode = parts.next();
-                    let _old_oid = parts.next();
-                    if let Some(new_oid) = parts.next()
-                        && !new_oid.bytes().all(|b| b == b'0')
-                    {
-                        paused_blobs.insert(new_oid.to_string());
-                    }
+            let raw = engine
+                .git_cmd()
+                .profile(GitExecProfile::PlumbingDiff)
+                .args([
+                    "diff-tree",
+                    "--no-commit-id",
+                    "-r",
+                    "--root",
+                    "--raw",
+                    "-z",
+                    oid,
+                    "--",
+                ])
+                .run_utf8()?;
+            let mut iter = raw.split('\0');
+            while let Some(meta) = iter.next() {
+                if meta.is_empty() {
+                    continue;
+                }
+                let Some(path) = iter.next() else {
+                    break;
+                };
+                if !path.is_empty() {
+                    paused_paths.insert(path.to_string());
+                }
+                // Raw format: `:old_mode new_mode old_oid new_oid status`
+                let mut parts = meta.split_whitespace();
+                let _old_mode = parts.next();
+                let _new_mode = parts.next();
+                let _old_oid = parts.next();
+                if let Some(new_oid) = parts.next()
+                    && !new_oid.bytes().all(|b| b == b'0')
+                {
+                    paused_blobs.insert(new_oid.to_string());
                 }
             }
-        } else if let Ok(Some(patch)) =
-            read_optional_rebase_file(&git_path_in_repo(engine, "rebase-apply/patch"))
+        } else if let Some(patch) =
+            read_optional_rebase_file(&git_path_in_repo(engine, "rebase-apply/patch"))?
         {
             for p in crate::diff::extract_patch_target_paths(&patch) {
                 paused_paths.insert(p);
@@ -873,10 +838,15 @@ pub fn unrelated_rebase_dirty_files(engine: &GitEngine) -> Result<Vec<String>> {
     }
 
     if !candidates_to_check_blob.is_empty() {
-        let mut args = vec!["ls-files", "--stage", "-z", "--"];
-        args.extend(candidates_to_check_blob.iter().copied());
         let mut path_to_blob: HashMap<String, String> = HashMap::new();
-        if let Ok(raw) = engine.run_git(&args) {
+        for_each_path_chunk(&candidates_to_check_blob, 16_000, 256, |slice| {
+            let raw = engine
+                .git_cmd()
+                .profile(GitExecProfile::LiteralPathspecs)
+                .config("core.quotePath=false")
+                .args(["ls-files", "--stage", "-z", "--"])
+                .args(slice.iter().copied())
+                .run_utf8()?;
             for rec in raw.split('\0').filter(|r| !r.is_empty()) {
                 if let Some((meta, p)) = rec.split_once('\t')
                     && let Some(oid) = meta.split_whitespace().nth(1)
@@ -884,7 +854,8 @@ pub fn unrelated_rebase_dirty_files(engine: &GitEngine) -> Result<Vec<String>> {
                     path_to_blob.insert(p.to_string(), oid.to_string());
                 }
             }
-        }
+            Ok(())
+        })?;
         for p in candidates_to_check_blob {
             let from_paused_blob = path_to_blob.get(p).is_some_and(|oid| paused_blobs.contains(oid));
             if !from_paused_blob {
@@ -934,31 +905,22 @@ pub fn unrelated_rebase_dirty_snapshot(engine: &GitEngine) -> Result<RebaseDirty
 
     // 1. Capture live index blob OIDs in batched chunks.
     let mut index_blobs: HashMap<String, String> = HashMap::with_capacity(dirty.len());
-    let mut chunk_start = 0;
-    while chunk_start < dirty.len() {
-        let mut chunk_end = chunk_start;
-        let mut chunk_bytes = 0usize;
-        while chunk_end < dirty.len() {
-            let add_len = dirty[chunk_end].len() + 3;
-            if chunk_end > chunk_start && (chunk_bytes + add_len > 16_000 || chunk_end - chunk_start >= 256) {
-                break;
-            }
-            chunk_bytes += add_len;
-            chunk_end += 1;
-        }
-        let slice = &dirty[chunk_start..chunk_end];
-        let mut args = Vec::with_capacity(6 + slice.len());
-        args.extend(["-c", "core.quotePath=false", "ls-files", "--stage", "-z", "--"]);
-        args.extend(slice.iter().map(String::as_str));
-        let raw = engine.run_git(&args)?;
+    for_each_path_chunk(&dirty, 16_000, 256, |slice| {
+        let raw = engine
+            .git_cmd()
+            .profile(GitExecProfile::LiteralPathspecs)
+            .config("core.quotePath=false")
+            .args(["ls-files", "--stage", "-z", "--"])
+            .args(slice.iter().map(String::as_str))
+            .run_utf8()?;
         for rec in raw.split('\0').filter(|r| !r.is_empty()) {
             if let Some((meta, p)) = rec.split_once('\t') {
                 // Keep mode + blob OID so executable-bit changes are captured too.
                 index_blobs.insert(p.to_string(), meta.to_string());
             }
         }
-        chunk_start = chunk_end;
-    }
+        Ok(())
+    })?;
 
     // 2. Capture live working-tree fingerprints for regular files (via one batched `git hash-object`),
     //    symlinks (link target bytes), directories, or missing/deleted entries.
@@ -1083,17 +1045,18 @@ fn check_no_unrelated_rebase_edits(engine: &GitEngine, action: &str) -> Result<(
 pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
     let plan = collect_pending_rebase_plan(engine)?;
     engine.check_rebase_resume_ignored_file_conflicts(&plan, false)?;
-    let mut cmd = base_command(engine.git_binary());
+    let mut cmd = engine.git_cmd();
     if git_path_in_repo(engine, "rebase-merge/hm/i").is_file() {
-        cmd.args(["-c", "i18n.commitEncoding=UTF-8"]);
+        cmd = cmd.profile(GitExecProfile::Utf8Write);
     }
     if let Some(ch) = saved_comment_char(engine) {
-        cmd.args(["-c", &format!("core.commentChar={ch}")]);
+        cmd = cmd.config(format!("core.commentChar={ch}"));
     }
     #[cfg(target_os = "windows")]
-    cmd.args(["-c", "core.longpaths=true"]);
-    cmd.args(["rebase", "--continue"]);
-    run_rebase(engine, cmd)
+    {
+        cmd = cmd.config("core.longpaths=true");
+    }
+    run_rebase(cmd.args(["rebase", "--continue"]))
 }
 
 pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
@@ -1116,17 +1079,18 @@ pub fn rebase_skip_with_confirmed_snapshot(
 pub fn rebase_skip_discarding_edits(engine: &GitEngine) -> Result<String> {
     let plan = collect_pending_rebase_plan(engine)?;
     engine.check_rebase_resume_ignored_file_conflicts(&plan, true)?;
-    let mut cmd = base_command(engine.git_binary());
+    let mut cmd = engine.git_cmd();
     if git_path_in_repo(engine, "rebase-merge/hm/i").is_file() {
-        cmd.args(["-c", "i18n.commitEncoding=UTF-8"]);
+        cmd = cmd.profile(GitExecProfile::Utf8Write);
     }
     if let Some(ch) = saved_comment_char(engine) {
-        cmd.args(["-c", &format!("core.commentChar={ch}")]);
+        cmd = cmd.config(format!("core.commentChar={ch}"));
     }
     #[cfg(target_os = "windows")]
-    cmd.args(["-c", "core.longpaths=true"]);
-    cmd.args(["rebase", "--skip"]);
-    run_rebase(engine, cmd)
+    {
+        cmd = cmd.config("core.longpaths=true");
+    }
+    run_rebase(cmd.args(["rebase", "--skip"]))
 }
 
 pub fn rebase_abort(engine: &GitEngine) -> Result<String> {
@@ -1456,13 +1420,14 @@ mod tests {
             .trim()
             .to_string();
 
-        let mut cmd = base_command(engine.git_binary());
-        cmd.env("HEDGEHOG_PLAN", &plan_dir)
+        let cmd = engine
+            .git_cmd()
+            .env("HEDGEHOG_PLAN", &plan_dir)
             .env("HEDGEHOG_EXPECTED_REF", "refs/heads/main")
             .env("HEDGEHOG_EXPECTED_HEAD", &head_before)
             .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
             .args(["rebase", "-i", "--no-autosquash", &onto]);
-        let err = run_rebase(&engine, cmd)
+        let err = run_rebase(cmd)
             .expect_err("SEQUENCE_EDITOR must abort rebase before detaching HEAD when branch changed");
         assert!(
             err.to_string().contains("Current branch or HEAD changed"),

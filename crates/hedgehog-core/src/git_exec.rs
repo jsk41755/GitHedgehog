@@ -1,24 +1,25 @@
 use crate::diff::{build_hunk_patch, build_hunk_patch_for_unstage, build_line_patch, parse_unified_diff};
 use crate::error::{HedgehogError, Result};
+#[cfg(test)]
+pub(crate) use crate::git_cmd::base_command;
+use crate::git_cmd::{GitCmd, GitExecProfile, MergeTreeOutcome, for_each_path_chunk, is_valid_oid};
 use crate::graph::compute_commit_graph_layout;
 use crate::models::{
     BlameLine, CommitNode, FileChange, FileChangeKind, FileDiff, GitFlowConfig, GitRef, HookInfo,
     LfsFileInfo, PullMode, RefKind, RemoteInfo, RepoState, RepoSummary, ResetMode, StashEntry, SubmoduleInfo,
     WorkingTreeStatus, WorktreeInfo,
 };
+use crate::txn::{
+    FileLock, GitConfigTxn, HeadSnapshot, commit_two_phase_locked, rename_with_retry, write_text_file_cas,
+};
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 static LFS_INSTALLED: OnceLock<bool> = OnceLock::new();
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Combined working-tree status + live HEAD snapshot returned by a single
 /// `git status --porcelain=v2 --branch -z -uall` invocation (avoids spawning
@@ -70,16 +71,17 @@ impl GitEngine {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let git_binary = detect_git_binary()?;
         let raw = path.as_ref().to_path_buf();
-        let mut cmd = base_command(&git_binary);
-        cmd.current_dir(&raw).args([
-            "rev-parse",
-            "--show-toplevel",
-            "--absolute-git-dir",
-            "--git-common-dir",
-        ]);
         // Only ordinary non-repositories may offer Init. Propagate bare repos,
         // dubious ownership, damaged metadata and I/O failures to the caller.
-        let toplevel = match exec_checked(cmd, "git rev-parse --show-toplevel") {
+        let toplevel = match GitCmd::in_repo(&git_binary, &raw)
+            .args([
+                "rev-parse",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--git-common-dir",
+            ])
+            .run_utf8()
+        {
             Err(HedgehogError::GitCommandFailed { stderr, .. })
                 if stderr.starts_with("fatal: not a git repository")
                     && raw
@@ -146,6 +148,7 @@ impl GitEngine {
         &self.git_common_dir
     }
 
+    #[cfg(test)]
     pub(crate) fn git_binary(&self) -> &Path {
         &self.git_binary
     }
@@ -153,10 +156,9 @@ impl GitEngine {
     pub fn init_repo<P: AsRef<Path>>(path: P, default_branch: &str) -> Result<Self> {
         let git_binary = detect_git_binary()?;
         std::fs::create_dir_all(path.as_ref())?;
-        let mut cmd = base_command(&git_binary);
-        cmd.current_dir(path.as_ref())
-            .args(["init", "-b", default_branch]);
-        exec_checked(cmd, "git init")?;
+        GitCmd::in_repo(&git_binary, path.as_ref())
+            .args(["init", "-b", default_branch])
+            .run_utf8()?;
         Self::open(path)
     }
 
@@ -167,21 +169,22 @@ impl GitEngine {
         if let Some(parent) = dest.as_ref().parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut cmd = base_command(&git_binary);
-        cmd.env("GIT_TERMINAL_PROMPT", "0")
+        GitCmd::standalone(&git_binary)
             .args(["clone", "--progress", "--", url])
-            .arg(dest.as_ref());
-        exec_checked(cmd, "git clone")?;
+            .arg(dest.as_ref())
+            .run_utf8()?;
         Self::open(dest)
+    }
+
+    /// Returns a unified [`GitCmd`] builder scoped to this repository with automatic env
+    /// scrubbing, locale isolation, and UTF-8 output encoding enforcement.
+    pub(crate) fn git_cmd(&self) -> GitCmd<'_> {
+        GitCmd::in_repo(&self.git_binary, &self.repo_path)
     }
 
     /// Runs a git command in `self.repo_path` and returns UTF-8 stdout.
     pub fn run_git(&self, args: &[&str]) -> Result<String> {
-        let mut cmd = base_command(&self.git_binary);
-        cmd.current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(args);
-        exec_checked(cmd, &format!("git {}", args.join(" ")))
+        self.git_cmd().args(args.iter().copied()).run_utf8()
     }
 
     pub fn run_git_network(&self, args: &[&str]) -> Result<String> {
@@ -189,13 +192,10 @@ impl GitEngine {
     }
 
     fn run_git_noninteractive_editor(&self, args: &[&str]) -> Result<String> {
-        let mut cmd = base_command(&self.git_binary);
-        cmd.current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_EDITOR", "true")
-            .args(["-c", "core.editor=true"])
-            .args(args);
-        exec_checked(cmd, &format!("git {}", args.join(" ")))
+        self.git_cmd()
+            .noninteractive_editor()
+            .args(args.iter().copied())
+            .run_utf8()
     }
 
     pub fn run_git_with_stdin(&self, args: &[&str], stdin_data: &str) -> Result<String> {
@@ -203,46 +203,9 @@ impl GitEngine {
     }
 
     pub fn run_git_with_stdin_bytes(&self, args: &[&str], stdin_data: &[u8]) -> Result<String> {
-        let mut cmd = base_command(&self.git_binary);
-        cmd.current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn()?;
-        let stdin_pipe = child.stdin.take();
-        let data = stdin_data;
-        // Write stdin concurrently while wait_with_output() drains stdout/stderr to prevent pipe deadlocks
-        // and preserve Git's real stderr even when Git exits early (BrokenPipe).
-        let (write_res, output_res) = std::thread::scope(|s| {
-            let writer = s.spawn(move || {
-                if let Some(mut stdin) = stdin_pipe {
-                    stdin.write_all(data)
-                } else {
-                    Ok(())
-                }
-            });
-            let output_res = child.wait_with_output();
-            let write_res = writer
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
-            (write_res, output_res)
-        });
-        let output = output_res?;
-        if !output.status.success() {
-            return Err(HedgehogError::GitCommandFailed {
-                command: format!("git {}", args.join(" ")),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
-        }
-        if let Err(e) = write_res
-            && e.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(e.into());
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        self.git_cmd()
+            .args(args.iter().copied())
+            .run_with_stdin_bytes(stdin_data)
     }
 
     /// Returns the canonical checked-out branch name (e.g. `v1`, never Git's disambiguated
@@ -830,68 +793,26 @@ impl GitEngine {
     /// File paths from status must never be reconstructed from lossy UTF-8
     /// or interpreted as wildcard pathspecs by a subsequent Git command.
     fn file_command(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let mut cmd = base_command(&self.git_binary);
-        cmd.current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .arg("--literal-pathspecs")
-            .args(args);
-        exec_checked_bytes(cmd, &format!("git {}", args.join(" ")))
+        self.git_cmd()
+            .profile(GitExecProfile::LiteralPathspecs)
+            .args(args.iter().copied())
+            .run_bytes()
     }
 
     /// Streams Git stdout with a strict byte ceiling, killing the child immediately on overflow
     /// so huge diffs or binary files never exhaust memory.
     fn run_git_bytes_limited(&self, args: &[&str], max_bytes: u64, limit_msg: &str) -> Result<Vec<u8>> {
-        let mut cmd = base_command(&self.git_binary);
-        let mut child = cmd
-            .current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .arg("--literal-pathspecs")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        std::thread::scope(|scope| {
-            let errors = scope.spawn(move || {
-                let mut prefix = Vec::new();
-                let _ = stderr.by_ref().take(8192).read_to_end(&mut prefix);
-                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-                prefix
-            });
-            let mut bytes = Vec::new();
-            let read_res = stdout.take(max_bytes + 1).read_to_end(&mut bytes);
-            let overflow = read_res.is_ok() && bytes.len() as u64 > max_bytes;
-            if read_res.is_err() || overflow {
-                let _ = child.kill();
-            }
-            let status = child.wait()?;
-            read_res?;
-            if overflow {
-                return Err(HedgehogError::InvalidOperation(limit_msg.to_string()));
-            }
-            if !status.success() {
-                return Err(HedgehogError::GitCommandFailed {
-                    command: format!("git {}", args.join(" ")),
-                    stderr: String::from_utf8_lossy(&errors.join().expect("stderr reader"))
-                        .trim()
-                        .to_owned(),
-                });
-            }
-            Ok(bytes)
-        })
+        self.git_cmd()
+            .profile(GitExecProfile::LiteralPathspecs)
+            .args(args.iter().copied())
+            .run_bytes_limited(max_bytes, limit_msg)
     }
 
-    /// Bound stdout before parsing. Returning a partial patch would make
-    /// line and hunk staging unsafe, so fail the whole preview on overflow.
-    fn preview_command(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let mut cmd = base_command(&self.git_binary);
-        let mut child = cmd
-            .current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .arg("--literal-pathspecs")
-            .args(args)
+    /// Runs `cmd` with bounded preview reading (`MAX_PREVIEW_BYTES` / `MAX_PREVIEW_LINES`),
+    /// killing the child immediately on overflow so partial patches are never parsed.
+    fn run_preview_cmd(&self, git_cmd: GitCmd<'_>, label: &str) -> Result<Vec<u8>> {
+        let mut child = git_cmd
+            .build_command()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -914,7 +835,7 @@ impl GitEngine {
             let bytes = output?;
             if !status.success() {
                 return Err(HedgehogError::GitCommandFailed {
-                    command: format!("git {}", args.join(" ")),
+                    command: label.to_string(),
                     stderr: String::from_utf8_lossy(&errors.join().expect("stderr reader"))
                         .trim()
                         .to_owned(),
@@ -922,6 +843,20 @@ impl GitEngine {
             }
             Ok(bytes)
         })
+    }
+
+    /// Bound stdout before parsing. Returning a partial patch would make
+    /// line and hunk staging unsafe, so fail the whole preview on overflow.
+    fn preview_canonical_diff(&self, extra_configs: &[&str], args: &[&str]) -> Result<Vec<u8>> {
+        let mut cmd = self
+            .git_cmd()
+            .profile(GitExecProfile::LiteralPathspecs)
+            .profile(GitExecProfile::CanonicalUnifiedDiff);
+        for &kv in extra_configs {
+            cmd = cmd.config(kv);
+        }
+        cmd = cmd.args(args.iter().copied());
+        self.run_preview_cmd(cmd, &format!("git {}", args.join(" ")))
     }
 
     /// NUL-separated paths are unquoted and preserve whitespace. Git emits
@@ -1112,17 +1047,15 @@ impl GitEngine {
             // - Tracked non-submodule entry: remove strictly that index entry via `update-index`.
             // - Already absent from index (e.g., repeated Stage clicks): no-op; NEVER fall through
             //   to `git add -- <dir>` on a directory!
-            let ls = self
-                .file_command(&[
-                    "-c",
-                    "core.quotePath=false",
-                    "ls-files",
-                    "--stage",
-                    "-z",
-                    "--",
-                    path,
-                ])
-                .unwrap_or_default();
+            let ls = self.file_command(&[
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "--stage",
+                "-z",
+                "--",
+                path,
+            ])?;
             let mut is_tracked_entry = false;
             let mut is_submodule = false;
             for entry in ls.split(|&b| b == 0).filter(|e| !e.is_empty()) {
@@ -1248,21 +1181,7 @@ impl GitEngine {
             let mut tracked_modes: HashMap<String, bool> =
                 HashMap::with_capacity(deleted_replaced_by_dir.len());
             // Query index stages in bounded chunks (1 call for <= ~200 paths; never hits Windows 32 KiB limit).
-            let mut chunk_start = 0;
-            while chunk_start < deleted_replaced_by_dir.len() {
-                let mut chunk_end = chunk_start;
-                let mut chunk_bytes = 0usize;
-                while chunk_end < deleted_replaced_by_dir.len() {
-                    let add_len = deleted_replaced_by_dir[chunk_end].len() + 3;
-                    if chunk_end > chunk_start
-                        && (chunk_bytes + add_len > 16_000 || chunk_end - chunk_start >= 256)
-                    {
-                        break;
-                    }
-                    chunk_bytes += add_len;
-                    chunk_end += 1;
-                }
-                let slice = &deleted_replaced_by_dir[chunk_start..chunk_end];
+            for_each_path_chunk(&deleted_replaced_by_dir, 16_000, 256, |slice| {
                 let mut args = Vec::with_capacity(6 + slice.len());
                 args.extend(["-c", "core.quotePath=false", "ls-files", "--stage", "-z", "--"]);
                 args.extend(slice.iter().map(String::as_str));
@@ -1277,8 +1196,8 @@ impl GitEngine {
                             .or_insert(is_submodule);
                     }
                 }
-                chunk_start = chunk_end;
-            }
+                Ok(())
+            })?;
             let mut remove_from_index: Vec<String> = Vec::new();
             for p in deleted_replaced_by_dir {
                 match tracked_modes.get(&p).copied() {
@@ -1459,20 +1378,11 @@ impl GitEngine {
     /// `diff.dstPrefix`, `diff.noprefix`, `diff.mnemonicPrefix`, `diff.relative`, and
     /// `diff.suppressBlankEmpty`) without buffering arbitrarily large binary files in RAM.
     pub fn discard_patch(&self, path: &str) -> Result<String> {
-        let bytes = self.run_git_bytes_limited(
-            &[
-                "-c",
-                "diff.noprefix=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
-                "-c",
-                "diff.srcPrefix=a/",
-                "-c",
-                "diff.dstPrefix=b/",
-                "-c",
-                "diff.relative=false",
-                "-c",
-                "diff.suppressBlankEmpty=false",
+        let bytes = self
+            .git_cmd()
+            .profile(GitExecProfile::LiteralPathspecs)
+            .profile(GitExecProfile::CanonicalUnifiedDiff)
+            .args([
                 "diff",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
@@ -1483,10 +1393,8 @@ impl GitEngine {
                 "--no-color",
                 "--",
                 path,
-            ],
-            MAX_PREVIEW_BYTES,
-            "Undo patch exceeds 16 MiB limit.",
-        )?;
+            ])
+            .run_bytes_limited(MAX_PREVIEW_BYTES, "Undo patch exceeds 16 MiB limit.")?;
         String::from_utf8(bytes).map_err(|_| {
             HedgehogError::InvalidOperation("Cannot capture undo patch for non-UTF-8 diff".into())
         })
@@ -1698,20 +1606,6 @@ impl GitEngine {
 
         let run_diff = |rename_src: Option<&str>| -> Result<FileDiff> {
             let mut args = vec![
-                "-c",
-                "diff.noprefix=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
-                "-c",
-                "diff.srcPrefix=a/",
-                "-c",
-                "diff.dstPrefix=b/",
-                "-c",
-                "diff.relative=false",
-                "-c",
-                "diff.suppressBlankEmpty=false",
-                "-c",
-                "diff.renames=true",
                 "diff",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
@@ -1731,7 +1625,7 @@ impl GitEngine {
                 args.push(src);
             }
             args.push(path);
-            let bytes = self.preview_command(&args)?;
+            let bytes = self.preview_canonical_diff(&["diff.renames=true"], &args)?;
             // A lossy conversion could stage replacement characters into an
             // otherwise valid patch. Treat non-UTF-8 as binary instead.
             let raw = std::str::from_utf8(&bytes).ok().filter(|s| !s.contains('\0'));
@@ -1791,20 +1685,47 @@ impl GitEngine {
         Ok(diff)
     }
 
+    /// Re-verifies that the live diff at `file.path` (staged or unstaged) still contains the
+    /// exact expected hunk at `hunk_index` (matching line coordinates and content) so external
+    /// edits can never cause `git apply` to shift and mutate a different block in the file.
+    fn verify_live_hunk_matches(
+        &self,
+        file: &FileDiff,
+        hunk_index: usize,
+        staged: bool,
+        action: &str,
+    ) -> Result<FileDiff> {
+        let expected_hunk = file
+            .hunks
+            .get(hunk_index)
+            .ok_or_else(|| HedgehogError::InvalidOperation(format!("Hunk {hunk_index} out of range")))?;
+        let live = self.file_diff_with_old_path(&file.path, file.old_path.as_deref(), staged, false)?;
+        if live.is_binary || live.hunks.get(hunk_index) != Some(expected_hunk) {
+            return Err(HedgehogError::InvalidOperation(format!(
+                "Cannot {action} because '{}' changed on disk since this diff was loaded. Refresh and try again.",
+                file.path
+            )));
+        }
+        Ok(live)
+    }
+
     pub fn stage_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
-        let patch = build_hunk_patch(file, hunk_index)?;
-        self.run_git_with_stdin(
-            &[
-                "-c",
-                "apply.ignoreWhitespace=no",
-                "apply",
-                "-p1",
-                "--cached",
-                "--unidiff-zero",
-                "--whitespace=nowarn",
-            ],
-            &patch,
-        )?;
+        let live = self.verify_live_hunk_matches(file, hunk_index, false, "stage hunk")?;
+        let patch = build_hunk_patch(&live, hunk_index)?;
+        let has_context = live.hunks[hunk_index]
+            .lines
+            .iter()
+            .any(|l| l.kind == crate::models::DiffLineKind::Context);
+        let mut cmd = self.git_cmd().profile(GitExecProfile::PatchApply).args([
+            "apply",
+            "-p1",
+            "--cached",
+            "--whitespace=nowarn",
+        ]);
+        if !has_context {
+            cmd = cmd.arg("--unidiff-zero");
+        }
+        cmd.run_with_stdin(&patch)?;
         Ok(())
     }
 
@@ -1817,73 +1738,59 @@ impl GitEngine {
                     .into(),
             ));
         }
-        let patch = build_hunk_patch_for_unstage(file, hunk_index)?;
-        self.run_git_with_stdin(
-            &[
-                "-c",
-                "apply.ignoreWhitespace=no",
-                "apply",
-                "-p1",
-                "--cached",
-                "-R",
-                "--unidiff-zero",
-                "--whitespace=nowarn",
-            ],
-            &patch,
-        )?;
+        let live = self.verify_live_hunk_matches(file, hunk_index, true, "unstage hunk")?;
+        let patch = build_hunk_patch_for_unstage(&live, hunk_index)?;
+        let has_context = live.hunks[hunk_index]
+            .lines
+            .iter()
+            .any(|l| l.kind == crate::models::DiffLineKind::Context);
+        let mut cmd = self.git_cmd().profile(GitExecProfile::PatchApply).args([
+            "apply",
+            "-p1",
+            "--cached",
+            "-R",
+            "--whitespace=nowarn",
+        ]);
+        if !has_context {
+            cmd = cmd.arg("--unidiff-zero");
+        }
+        cmd.run_with_stdin(&patch)?;
         Ok(())
     }
 
     pub fn discard_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
-        let expected_hunk = file
-            .hunks
-            .get(hunk_index)
-            .ok_or_else(|| HedgehogError::InvalidOperation(format!("Hunk {hunk_index} out of range")))?;
-        // Re-verify the live unstaged diff right before reverting so external edits that shifted
-        // line numbers or duplicated context can never cause `git apply -R` to revert a different
-        // region of the file.
-        let live = self.file_diff(&file.path, false, false)?;
-        let live_hunk = live.hunks.get(hunk_index);
-        if live.is_binary || live_hunk != Some(expected_hunk) {
-            return Err(HedgehogError::InvalidOperation(format!(
-                "Cannot discard hunk because '{}' changed on disk since this diff was loaded. Refresh and try again.",
-                file.path
-            )));
-        }
+        let live = self.verify_live_hunk_matches(file, hunk_index, false, "discard hunk")?;
         let patch = build_hunk_patch(&live, hunk_index)?;
-        let has_context = expected_hunk
+        let has_context = live.hunks[hunk_index]
             .lines
             .iter()
             .any(|l| l.kind == crate::models::DiffLineKind::Context);
-        let mut args = vec![
-            "-c",
-            "apply.ignoreWhitespace=no",
+        let mut cmd = self.git_cmd().profile(GitExecProfile::PatchApply).args([
             "apply",
             "-p1",
             "-R",
             "--whitespace=nowarn",
-        ];
+        ]);
         if !has_context {
-            args.push("--unidiff-zero");
+            cmd = cmd.arg("--unidiff-zero");
         }
-        self.run_git_with_stdin(&args, &patch)?;
+        cmd.run_with_stdin(&patch)?;
         Ok(())
     }
 
     pub fn stage_lines(&self, file: &FileDiff, hunk_index: usize, line_indices: &[usize]) -> Result<()> {
-        let patch = build_line_patch(file, hunk_index, line_indices, false)?;
-        self.run_git_with_stdin(
-            &[
-                "-c",
-                "apply.ignoreWhitespace=no",
+        let live = self.verify_live_hunk_matches(file, hunk_index, false, "stage lines")?;
+        let patch = build_line_patch(&live, hunk_index, line_indices, false)?;
+        self.git_cmd()
+            .profile(GitExecProfile::PatchApply)
+            .args([
                 "apply",
                 "-p1",
                 "--cached",
                 "--unidiff-zero",
                 "--whitespace=nowarn",
-            ],
-            &patch,
-        )?;
+            ])
+            .run_with_stdin(&patch)?;
         Ok(())
     }
 
@@ -1896,20 +1803,19 @@ impl GitEngine {
                     .into(),
             ));
         }
-        let patch = build_line_patch(file, hunk_index, line_indices, true)?;
-        self.run_git_with_stdin(
-            &[
-                "-c",
-                "apply.ignoreWhitespace=no",
+        let live = self.verify_live_hunk_matches(file, hunk_index, true, "unstage lines")?;
+        let patch = build_line_patch(&live, hunk_index, line_indices, true)?;
+        self.git_cmd()
+            .profile(GitExecProfile::PatchApply)
+            .args([
                 "apply",
                 "-p1",
                 "--cached",
                 "-R",
                 "--unidiff-zero",
                 "--whitespace=nowarn",
-            ],
-            &patch,
-        )?;
+            ])
+            .run_with_stdin(&patch)?;
         Ok(())
     }
 
@@ -1917,35 +1823,24 @@ impl GitEngine {
     /// Includes `-m --first-parent` so merge commits show their real changes against the mainline parent.
     pub fn commit_diff(&self, oid: &str) -> Result<Vec<FileDiff>> {
         validate_non_flag(oid, "commit OID")?;
-        let raw = self.preview_command(&[
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.srcPrefix=a/",
-            "-c",
-            "diff.dstPrefix=b/",
-            "-c",
-            "diff.relative=false",
-            "-c",
-            "diff.suppressBlankEmpty=false",
-            "show",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "-m",
-            "--first-parent",
-            "--format=",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-show-signature",
-            "--no-color",
-            "-U3",
-            oid,
-            "--",
-        ])?;
+        let raw = self.preview_canonical_diff(
+            &[],
+            &[
+                "show",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-m",
+                "--first-parent",
+                "--format=",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-show-signature",
+                "--no-color",
+                "-U3",
+                oid,
+                "--",
+            ],
+        )?;
         Ok(parse_unified_diff(&String::from_utf8_lossy(&raw)))
     }
 
@@ -1956,33 +1851,22 @@ impl GitEngine {
     }
 
     fn stash_diff_by_oid(&self, stash_oid: &str) -> Result<Vec<FileDiff>> {
-        let raw = self.preview_command(&[
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.srcPrefix=a/",
-            "-c",
-            "diff.dstPrefix=b/",
-            "-c",
-            "diff.relative=false",
-            "-c",
-            "diff.suppressBlankEmpty=false",
-            "stash",
-            "show",
-            "-p",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--include-untracked",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "-U3",
-            stash_oid,
-        ])?;
+        let raw = self.preview_canonical_diff(
+            &[],
+            &[
+                "stash",
+                "show",
+                "-p",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--include-untracked",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "-U3",
+                stash_oid,
+            ],
+        )?;
         Ok(parse_unified_diff(&String::from_utf8_lossy(&raw)))
     }
 
@@ -2002,18 +1886,6 @@ impl GitEngine {
         const LIMIT_MSG: &str =
             "Patch exceeds the 4 MiB limit for Saved Patches. Commit or split large changes first.";
         let base_args = [
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.srcPrefix=a/",
-            "-c",
-            "diff.dstPrefix=b/",
-            "-c",
-            "diff.relative=false",
-            "-c",
-            "diff.suppressBlankEmpty=false",
             "diff",
             "--src-prefix=a/",
             "--dst-prefix=b/",
@@ -2023,25 +1895,23 @@ impl GitEngine {
             "--no-color",
             "--binary",
         ];
-        let has_head = self
-            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
-            .is_ok();
-        let raw = if has_head {
-            let mut head_args = base_args.to_vec();
-            head_args.push("HEAD");
-            self.run_git_bytes_limited(&head_args, MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?
+        let target_rev = if self.resolve_head_oid_checked()?.is_some() {
+            "HEAD".to_string()
         } else {
             // Before the first commit (unborn HEAD), diff the working tree of all indexed files
             // against the repository's empty tree (works for both SHA-1 and SHA-256 repos) so
             // staging multiple files and re-editing one never drops the other staged files.
-            let empty_tree = self
-                .run_git_with_stdin_bytes(&["hash-object", "-t", "tree", "--stdin"], b"")?
+            self.run_git_with_stdin_bytes(&["hash-object", "-t", "tree", "--stdin"], b"")?
                 .trim()
-                .to_string();
-            let mut root_args = base_args.to_vec();
-            root_args.push(&empty_tree);
-            self.run_git_bytes_limited(&root_args, MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?
+                .to_string()
         };
+        let raw = self
+            .git_cmd()
+            .profile(GitExecProfile::LiteralPathspecs)
+            .profile(GitExecProfile::CanonicalUnifiedDiff)
+            .args(base_args)
+            .arg(&target_rev)
+            .run_bytes_limited(MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?;
         if raw.iter().all(u8::is_ascii_whitespace) {
             return Ok(String::new());
         }
@@ -2054,19 +1924,17 @@ impl GitEngine {
     }
 
     pub fn apply_patch(&self, patch_content: &str) -> Result<()> {
-        let apply_args = [
-            "-c",
-            "apply.ignoreWhitespace=no",
+        let cmd = self.git_cmd().profile(GitExecProfile::PatchApply).args([
             "apply",
             "-p1",
             "--3way",
             "--whitespace=nowarn",
-        ];
+        ]);
         if let Some(encoded) = patch_content.strip_prefix(RAW_PATCH_BASE64_HEADER) {
             let raw = decode_base64(encoded)?;
-            self.run_git_with_stdin_bytes(&apply_args, &raw)?;
+            cmd.run_with_stdin_bytes(&raw)?;
         } else {
-            self.run_git_with_stdin_bytes(&apply_args, patch_content.as_bytes())?;
+            cmd.run_with_stdin_bytes(patch_content.as_bytes())?;
         }
         Ok(())
     }
@@ -2080,13 +1948,14 @@ impl GitEngine {
         expected_branch: Option<&str>,
         expected_head_oid: Option<&str>,
     ) -> Result<()> {
-        let (live_branch, live_oid) = self.head_snapshot();
-        if live_branch.as_deref() != expected_branch || live_oid.as_deref() != expected_head_oid {
-            return Err(HedgehogError::InvalidOperation(
-                "The checked-out branch or HEAD commit changed before the patch could be applied. Switch back or apply again on the current branch."
-                    .into(),
-            ));
-        }
+        HeadSnapshot::from_parts(
+            expected_branch.map(str::to_string),
+            expected_head_oid.map(str::to_string),
+        )
+        .verify_unchanged(
+            self,
+            "The checked-out branch or HEAD commit changed before the patch could be applied. Switch back or apply again on the current branch.",
+        )?;
         self.apply_patch(patch_content)
     }
 
@@ -2094,26 +1963,19 @@ impl GitEngine {
 
     pub fn commit(&self, message: &str, amend: bool, sign: bool) -> Result<String> {
         // `--cleanup=verbatim` prevents user `commit.cleanup=strip` from stripping `#`-prefixed lines.
-        // Force `i18n.commitEncoding=UTF-8` and pass the UTF-8 message via `-F -` stdin so repos
-        // configured with legacy encodings (e.g. `i18n.commitEncoding=cp949`) never mislabel raw
-        // UTF-8 bytes as CP949 and corrupt non-ASCII subjects/bodies on commit or Amend.
-        let mut args = vec![
-            "-c",
-            "i18n.commitEncoding=UTF-8",
+        // `GitExecProfile::Utf8Write` forces `i18n.commitEncoding=UTF-8` while `-F -` feeds UTF-8
+        // over stdin so legacy encodings (e.g. `cp949`) never corrupt commit or Amend messages.
+        let mut cmd = self.git_cmd().profile(GitExecProfile::Utf8Write).args([
             "commit",
             "--cleanup=verbatim",
             "-F",
             "-",
-        ];
+        ]);
         if amend {
-            args.push("--amend");
+            cmd = cmd.arg("--amend");
         }
-        if sign {
-            args.push("-S");
-        } else {
-            args.push("--no-gpg-sign");
-        }
-        self.run_git_with_stdin(&args, message)
+        cmd = cmd.arg(if sign { "-S" } else { "--no-gpg-sign" });
+        cmd.run_with_stdin(message)
     }
 
     /// Commits staged changes, and when amending verifies that live `HEAD` branch and commit OID
@@ -2126,13 +1988,15 @@ impl GitEngine {
         sign: bool,
     ) -> Result<String> {
         if let Some((expected_branch, expected_oid)) = amend_expected_head {
-            let live_oid = self
-                .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
-                .map_err(|_| HedgehogError::InvalidOperation("No HEAD commit to amend.".into()))?
-                .trim()
-                .to_string();
-            let live_branch = self.current_branch_name()?;
-            if live_oid != expected_oid.trim() || live_branch.as_deref() != expected_branch {
+            let live = HeadSnapshot::capture(self)?;
+            if live.oid.is_none() {
+                return Err(HedgehogError::InvalidOperation("No HEAD commit to amend.".into()));
+            }
+            let expected = HeadSnapshot::from_parts(
+                expected_branch.map(str::to_string),
+                Some(expected_oid.to_string()),
+            );
+            if live != expected {
                 return Err(HedgehogError::InvalidOperation(
                     "HEAD changed since Amend was enabled. Re-enable Amend to edit the new HEAD commit."
                         .into(),
@@ -2269,17 +2133,12 @@ impl GitEngine {
         // Anchor the variable segment (`[^.]+$`) AND filter exact case-sensitive prefix in Rust
         // so deleting `feature` NEVER captures dotted sibling branches like `feature.2` or `Feature`.
         let pattern = format!("^branch\\.{escaped}\\.[^.]+$");
-        let mut cmd = base_command(&self.git_binary);
-        cmd.current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["config", "--local", "--null", "--get-regexp", &pattern]);
-        let Ok(output) = cmd.output() else {
-            return Vec::new();
-        };
-        if !output.status.success() {
-            return Vec::new();
-        }
-        let Ok(raw) = std::str::from_utf8(&output.stdout) else {
+        let Ok(Some(raw)) = self
+            .git_cmd()
+            .profile(GitExecProfile::RawConfig)
+            .args(["config", "--local", "--null", "--get-regexp", &pattern])
+            .run_optional_exit0_or_1()
+        else {
             return Vec::new();
         };
         let exact_prefix = format!("branch.{branch_name}.");
@@ -2323,7 +2182,10 @@ impl GitEngine {
         validate_non_flag(name, "tag name")?;
         validate_non_flag(target_oid, "target commit")?;
         if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
-            self.run_git(&["tag", "-a", "-m", msg, "--", name, target_oid])?;
+            self.git_cmd()
+                .profile(GitExecProfile::Utf8Write)
+                .args(["tag", "-a", "-m", msg, "--", name, target_oid])
+                .run_utf8()?;
         } else {
             self.run_git(&["tag", "--", name, target_oid])?;
         }
@@ -2381,17 +2243,23 @@ impl GitEngine {
         self.run_git_noninteractive_editor(&["merge", "--continue"])
     }
 
+    /// Resolves the first parent of `oid`, returning `Ok(None)` strictly for a root commit (no
+    /// first parent) and failing closed (`Err`) on invalid OIDs or Git errors.
+    fn resolve_first_parent_checked(&self, oid: &str) -> Result<Option<String>> {
+        let parents_line = self
+            .git_cmd()
+            .args(["rev-list", "--parents", "-n", "1", "--end-of-options", oid, "--"])
+            .run_utf8()?;
+        let mut parts = parents_line.split_whitespace();
+        let _commit = parts.next();
+        Ok(parts.next().map(str::to_string))
+    }
+
     pub fn cherry_pick(&self, oid: &str) -> Result<String> {
         validate_non_flag(oid, "commit OID")?;
         self.check_commit_delta_ignored_file_conflicts(oid, false)?;
-        if let Ok(parent) = self.run_git(&[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &format!("{oid}^1^{{commit}}"),
-        ]) {
-            self.check_merge_tree_ignored_file_conflicts(Some(parent.trim()), oid)?;
+        if let Some(parent) = self.resolve_first_parent_checked(oid)? {
+            self.check_merge_tree_ignored_file_conflicts(Some(&parent), oid)?;
         }
         self.run_git(&["cherry-pick", oid])
     }
@@ -2409,14 +2277,8 @@ impl GitEngine {
         validate_non_flag(oid, "commit OID")?;
         // Reverting a commit that deleted a file restores that path; guard deleted paths too.
         self.check_commit_delta_ignored_file_conflicts(oid, true)?;
-        if let Ok(parent) = self.run_git(&[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &format!("{oid}^1^{{commit}}"),
-        ]) {
-            self.check_merge_tree_ignored_file_conflicts(Some(oid), parent.trim())?;
+        if let Some(parent) = self.resolve_first_parent_checked(oid)? {
+            self.check_merge_tree_ignored_file_conflicts(Some(oid), &parent)?;
         }
         self.run_git(&["revert", "--no-edit", oid])
     }
@@ -2583,22 +2445,10 @@ impl GitEngine {
 
                 if let Some(fork_oid) = fork_point {
                     self.check_rebase_onto_ignored_file_conflicts(&target_oid, Some(&fork_oid), false)?;
-                    self.run_git(&[
-                        "-c",
-                        "rebase.autoStash=false",
-                        "-c",
-                        "rebase.rebaseMerges=false",
-                        "-c",
-                        "rebase.autoSquash=false",
-                        "-c",
-                        "rebase.updateRefs=false",
-                        "-c",
-                        "rebase.backend=merge",
-                        "rebase",
-                        "--onto",
-                        &target_oid,
-                        &fork_oid,
-                    ])
+                    self.git_cmd()
+                        .profile(GitExecProfile::ControlledRebase)
+                        .args(["rebase", "--onto", &target_oid, &fork_oid])
+                        .run_utf8()
                 } else {
                     // Only short-circuit as up-to-date when no retracted fork-point exists AND
                     // `target_oid` is already an ancestor of `HEAD`.
@@ -2606,20 +2456,10 @@ impl GitEngine {
                         return Ok("Already up to date.".into());
                     }
                     self.check_rebase_onto_ignored_file_conflicts(&target_oid, None, true)?;
-                    self.run_git(&[
-                        "-c",
-                        "rebase.autoStash=false",
-                        "-c",
-                        "rebase.rebaseMerges=false",
-                        "-c",
-                        "rebase.autoSquash=false",
-                        "-c",
-                        "rebase.updateRefs=false",
-                        "-c",
-                        "rebase.backend=merge",
-                        "rebase",
-                        &target_oid,
-                    ])
+                    self.git_cmd()
+                        .profile(GitExecProfile::ControlledRebase)
+                        .args(["rebase", &target_oid])
+                        .run_utf8()
                 }
             }
         }
@@ -2642,50 +2482,29 @@ impl GitEngine {
     /// exit 0, `Ok(false)` on exit 1 with empty stderr, and failing closed (`Err`) on real Git
     /// or I/O errors so rebase guards are never silently bypassed on query failure.
     fn is_ancestor_checked(&self, ancestor: &str, descendant: &str) -> Result<bool> {
-        let mut cmd = base_command(self.git_binary());
-        cmd.current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["merge-base", "--is-ancestor", ancestor, descendant]);
-        let output = cmd.output()?;
-        match output.status.code() {
-            Some(0) => Ok(true),
-            Some(1) if output.stderr.is_empty() => Ok(false),
-            _ => Err(HedgehogError::GitCommandFailed {
-                command: format!("git merge-base --is-ancestor {ancestor} {descendant}"),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            }),
-        }
+        self.git_cmd()
+            .args(["merge-base", "--is-ancestor", ancestor, descendant])
+            .run_bool_exit0_or_1()
     }
 
     /// Runs `git merge-base <a_rev> <b_rev>`, returning `Ok(Some(oid))` on exit 0, `Ok(None)` on
     /// exit 1 with empty stderr (unrelated histories), and failing closed (`Err`) on real errors.
     fn merge_base_checked(&self, a_rev: &str, b_rev: &str) -> Result<Option<String>> {
-        let mut cmd = base_command(self.git_binary());
-        cmd.current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["merge-base", a_rev, b_rev]);
-        let output = cmd.output()?;
-        match output.status.code() {
-            Some(0) => {
-                let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                Ok((!s.is_empty()).then_some(s))
-            }
-            Some(1) if output.stderr.is_empty() => Ok(None),
-            _ => Err(HedgehogError::GitCommandFailed {
-                command: format!("git merge-base {a_rev} {b_rev}"),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            }),
-        }
+        Ok(self
+            .git_cmd()
+            .args(["merge-base", a_rev, b_rev])
+            .run_optional_exit0_or_1()?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
     }
 
     /// Checks whether `HEAD` points to an existing commit, distinguishing unborn repositories
     /// (`Ok(None)`) from real Git execution or repository errors (`Err`).
-    fn resolve_head_oid_checked(&self) -> Result<Option<String>> {
-        let mut cmd = base_command(self.git_binary());
-        cmd.current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["rev-parse", "--verify", "HEAD^{commit}"]);
-        let output = cmd.output()?;
+    pub(crate) fn resolve_head_oid_checked(&self) -> Result<Option<String>> {
+        let output = self
+            .git_cmd()
+            .args(["rev-parse", "--verify", "HEAD^{commit}"])
+            .output()?;
         if output.status.success() {
             let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
             return Ok((!oid.is_empty()).then_some(oid));
@@ -2795,40 +2614,51 @@ impl GitEngine {
         if live_index.is_file() {
             std::fs::copy(&live_index, &sim_index)?;
         }
-        let mut wt_cmd = base_command(self.git_binary());
-        wt_cmd
-            .current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OBJECT_DIRECTORY", sim_dir)
-            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt_env_val)
-            .env("GIT_INDEX_FILE", &sim_index)
-            .arg("write-tree");
-        let idx_tree = exec_checked(wt_cmd, "git write-tree")?.trim().to_string();
+        let idx_tree = self
+            .git_cmd()
+            .in_temp_objects(sim_dir, alt_env_val)
+            .with_index_file(&sim_index)
+            .arg("write-tree")
+            .run_utf8()?
+            .trim()
+            .to_string();
         let head_oid = self.resolve_head_oid_checked()?;
-        let mut ct_cmd = base_command(self.git_binary());
-        ct_cmd
-            .current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OBJECT_DIRECTORY", sim_dir)
-            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt_env_val)
-            .args([
-                "-c",
-                "commit.gpgSign=false",
-                "-c",
-                "i18n.commitEncoding=UTF-8",
-                "-c",
-                "user.name=GitHedgehog",
-                "-c",
-                "user.email=sim@local",
-                "commit-tree",
-                &idx_tree,
-            ]);
+        let mut ct_cmd = self
+            .git_cmd()
+            .profile(GitExecProfile::Utf8Write)
+            .in_temp_objects(sim_dir, alt_env_val)
+            .config("commit.gpgSign=false")
+            .config("user.name=GitHedgehog")
+            .config("user.email=sim@local")
+            .args(["commit-tree", &idx_tree]);
         if let Some(ref h) = head_oid {
-            ct_cmd.args(["-p", h]);
+            ct_cmd = ct_cmd.args(["-p", h]);
         }
-        ct_cmd.args(["-m", "sim-index"]);
-        let idx_commit = exec_checked(ct_cmd, "git commit-tree")?.trim().to_string();
+        let idx_commit = ct_cmd.args(["-m", "sim-index"]).run_utf8()?.trim().to_string();
         Ok((idx_tree, idx_commit))
+    }
+
+    /// Creates an ephemeral commit inside `sim_dir` wrapping `tree_oid` with `parents`.
+    fn commit_tree_in_temp_obj_dir(
+        &self,
+        sim_dir: &Path,
+        alt_env_val: &str,
+        tree_oid: &str,
+        parents: &[&str],
+        msg: &str,
+    ) -> Result<String> {
+        let mut cmd = self
+            .git_cmd()
+            .profile(GitExecProfile::Utf8Write)
+            .in_temp_objects(sim_dir, alt_env_val)
+            .config("commit.gpgSign=false")
+            .config("user.name=GitHedgehog")
+            .config("user.email=sim@local")
+            .args(["commit-tree", tree_oid]);
+        for &p in parents {
+            cmd = cmd.args(["-p", p]);
+        }
+        Ok(cmd.args(["-m", msg]).run_utf8()?.trim().to_string())
     }
 
     /// Reads the repository's effective merge rename settings in one single `git config --null`
@@ -2844,65 +2674,51 @@ impl GitEngine {
         let mut diff_limit: Option<u32> = None;
         let mut dir_renames_enabled = true;
 
-        let mut cmd = base_command(self.git_binary());
-        cmd.current_dir(&self.repo_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
+        if let Some(stdout) = self
+            .git_cmd()
+            .profile(GitExecProfile::RawConfig)
             .args([
                 "config",
                 "--null",
                 "--get-regexp",
                 "^(merge|diff)\\.(renamelimit|directoryrenames)$",
-            ]);
-        let output = cmd.output()?;
-        match output.status.code() {
-            Some(0) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for record in stdout.split('\0').filter(|r| !r.is_empty()) {
-                    let (key, val_opt) = match record.split_once('\n') {
-                        Some((k, v)) => (k, Some(v.trim())),
-                        None => (record, None),
-                    };
-                    match key.to_ascii_lowercase().as_str() {
-                        "merge.renamelimit" => {
-                            if let Some(v) = val_opt {
-                                if let Some(n) = parse_git_config_int(v) {
-                                    merge_limit =
-                                        Some(if n <= 0 { 0 } else { n.min(u32::MAX as i64) as u32 });
-                                } else {
-                                    merge_limit = Some(0);
-                                }
+            ])
+            .run_optional_exit0_or_1()?
+        {
+            for record in stdout.split('\0').filter(|r| !r.is_empty()) {
+                let (key, val_opt) = match record.split_once('\n') {
+                    Some((k, v)) => (k, Some(v.trim())),
+                    None => (record, None),
+                };
+                match key.to_ascii_lowercase().as_str() {
+                    "merge.renamelimit" => {
+                        if let Some(v) = val_opt {
+                            if let Some(n) = parse_git_config_int(v) {
+                                merge_limit = Some(if n <= 0 { 0 } else { n.min(u32::MAX as i64) as u32 });
+                            } else {
+                                merge_limit = Some(0);
                             }
                         }
-                        "diff.renamelimit" => {
-                            if let Some(v) = val_opt {
-                                if let Some(n) = parse_git_config_int(v) {
-                                    diff_limit = Some(if n <= 0 { 0 } else { n.min(u32::MAX as i64) as u32 });
-                                } else {
-                                    diff_limit = Some(0);
-                                }
-                            }
-                        }
-                        "merge.directoryrenames" => {
-                            dir_renames_enabled = match val_opt {
-                                None => true,
-                                Some(v) => !matches!(
-                                    v.to_ascii_lowercase().as_str(),
-                                    "false" | "no" | "off" | "0" | ""
-                                ),
-                            };
-                        }
-                        _ => {}
                     }
+                    "diff.renamelimit" => {
+                        if let Some(v) = val_opt {
+                            if let Some(n) = parse_git_config_int(v) {
+                                diff_limit = Some(if n <= 0 { 0 } else { n.min(u32::MAX as i64) as u32 });
+                            } else {
+                                diff_limit = Some(0);
+                            }
+                        }
+                    }
+                    "merge.directoryrenames" => {
+                        dir_renames_enabled = match val_opt {
+                            None => true,
+                            Some(v) => {
+                                !matches!(v.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0" | "")
+                            }
+                        };
+                    }
+                    _ => {}
                 }
-            }
-            // Exit code 1 with empty stderr means no matching config keys are set (use Git defaults).
-            Some(1) if output.stderr.is_empty() => {}
-            _ => {
-                return Err(HedgehogError::GitCommandFailed {
-                    command: "git config --null --get-regexp ^(merge|diff)\\.(renamelimit|directoryrenames)$"
-                        .into(),
-                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                });
             }
         }
 
@@ -3039,12 +2855,9 @@ impl GitEngine {
                 owned_sim = self.make_temp_obj_dir()?;
                 (owned_sim.0.0.as_path(), owned_sim.1.as_str())
             };
-            let mut mt_cmd = base_command(self.git_binary());
-            mt_cmd
-                .current_dir(&self.repo_path)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_OBJECT_DIRECTORY", sim_dir)
-                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt_env_val)
+            match self
+                .git_cmd()
+                .in_temp_objects(sim_dir, alt_env_val)
                 .args([
                     "merge-tree",
                     "--write-tree",
@@ -3052,52 +2865,30 @@ impl GitEngine {
                     &format!("--merge-base={base_ref}"),
                     target_commit,
                     stash_oid,
-                ]);
-            let output = mt_cmd.output()?;
-            let code = output.status.code().unwrap_or(2);
-            if code <= 1 {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let Some(merged_tree) = stdout.lines().next().map(str::trim) else {
-                    return Err(HedgehogError::Parse(
-                        "Unexpected empty output from git merge-tree --write-tree".into(),
-                    ));
-                };
-                if !(merged_tree.len() == 40 || merged_tree.len() == 64)
-                    || !merged_tree.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(HedgehogError::Parse(format!(
-                        "Invalid tree OID from git merge-tree --write-tree: {merged_tree}"
-                    )));
+                ])
+                .run_merge_tree()?
+            {
+                MergeTreeOutcome::Tree(merged_tree) => {
+                    let delta = self
+                        .git_cmd()
+                        .profile(GitExecProfile::PlumbingDiff)
+                        .in_temp_objects(sim_dir, alt_env_val)
+                        .args([
+                            "diff-tree",
+                            "-r",
+                            "--no-commit-id",
+                            "--name-only",
+                            "--diff-filter=ACMRT",
+                            "-z",
+                            target_commit,
+                            &merged_tree,
+                            "--",
+                        ])
+                        .run_utf8()?;
+                    candidates.extend(delta.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
+                    return self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str));
                 }
-                let mut dt_cmd = base_command(self.git_binary());
-                dt_cmd
-                    .current_dir(&self.repo_path)
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GIT_OBJECT_DIRECTORY", sim_dir)
-                    .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt_env_val)
-                    .args([
-                        "-c",
-                        "diff.ignoreSubmodules=none",
-                        "-c",
-                        "diff.relative=false",
-                        "diff-tree",
-                        "-r",
-                        "--no-commit-id",
-                        "--name-only",
-                        "--diff-filter=ACMRT",
-                        "-z",
-                        target_commit,
-                        merged_tree,
-                        "--",
-                    ]);
-                let delta = exec_checked(dt_cmd, "git diff-tree")?;
-                candidates.extend(delta.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
-                return self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str));
-            } else if !is_merge_tree_unsupported(&output) {
-                return Err(HedgehogError::GitCommandFailed {
-                    command: "git merge-tree --write-tree".into(),
-                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                });
+                MergeTreeOutcome::Unsupported => {}
             }
         }
 
@@ -3419,17 +3210,11 @@ impl GitEngine {
                     if from == to {
                         return Ok(());
                     }
-                    let mut log_cmd = base_command(self.git_binary());
-                    log_cmd
-                        .current_dir(&self.repo_path)
-                        .env("GIT_TERMINAL_PROMPT", "0")
-                        .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
+                    let delta = self
+                        .git_cmd()
+                        .profile(GitExecProfile::PlumbingDiff)
+                        .in_temp_objects(&sim_dir.0, &alt_env_val)
                         .args([
-                            "-c",
-                            "diff.ignoreSubmodules=none",
-                            "-c",
-                            "diff.relative=false",
                             "log",
                             "--root",
                             "--no-show-signature",
@@ -3441,8 +3226,8 @@ impl GitEngine {
                             "-z",
                             &format!("{from}..{to}"),
                             "--",
-                        ]);
-                    let delta = exec_checked(log_cmd, "git log")?;
+                        ])
+                        .run_utf8()?;
                     out.extend(delta.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
                     Ok(())
                 };
@@ -3452,17 +3237,11 @@ impl GitEngine {
                     if from == to {
                         return Ok(());
                     }
-                    let mut dt_cmd = base_command(self.git_binary());
-                    dt_cmd
-                        .current_dir(&self.repo_path)
-                        .env("GIT_TERMINAL_PROMPT", "0")
-                        .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
+                    let delta = self
+                        .git_cmd()
+                        .profile(GitExecProfile::PlumbingDiff)
+                        .in_temp_objects(&sim_dir.0, &alt_env_val)
                         .args([
-                            "-c",
-                            "diff.ignoreSubmodules=none",
-                            "-c",
-                            "diff.relative=false",
                             "diff-tree",
                             "-r",
                             "--no-commit-id",
@@ -3472,8 +3251,8 @@ impl GitEngine {
                             from,
                             to,
                             "--",
-                        ]);
-                    let delta = exec_checked(dt_cmd, "git diff-tree")?;
+                        ])
+                        .run_utf8()?;
                     out.extend(delta.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
                     Ok(())
                 };
@@ -3491,9 +3270,7 @@ impl GitEngine {
                         } else {
                             target.clone()
                         };
-                        if !(resolved.len() == 40 || resolved.len() == 64)
-                            || !resolved.bytes().all(|b| b.is_ascii_hexdigit())
-                        {
+                        if !is_valid_oid(&resolved) {
                             return Err(HedgehogError::InvalidOperation(format!(
                                 "Cannot verify rebase safety: unresolved reset target '{target}' in todo."
                             )));
@@ -3508,76 +3285,38 @@ impl GitEngine {
                         flush_segment(&seg_start, &cur_commit, &mut sim_touched)?;
                         for p in parents {
                             let resolved = labels.get(p).cloned().unwrap_or_else(|| p.clone());
-                            if !(resolved.len() == 40 || resolved.len() == 64)
-                                || !resolved.bytes().all(|b| b.is_ascii_hexdigit())
-                            {
+                            if !is_valid_oid(&resolved) {
                                 return Err(HedgehogError::InvalidOperation(format!(
                                     "Cannot verify rebase safety: unresolved merge parent '{p}' in todo."
                                 )));
                             }
-                            let mut cmd = base_command(self.git_binary());
-                            cmd.current_dir(&self.repo_path)
-                                .env("GIT_TERMINAL_PROMPT", "0")
-                                .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
+                            match self
+                                .git_cmd()
+                                .in_temp_objects(&sim_dir.0, &alt_env_val)
                                 .args([
                                     "merge-tree",
                                     "--write-tree",
                                     "--no-messages",
                                     &cur_commit,
                                     &resolved,
-                                ]);
-                            let output = cmd.output()?;
-                            if output.status.code().unwrap_or(2) > 1 {
-                                if is_merge_tree_unsupported(&output) {
+                                ])
+                                .run_merge_tree()?
+                            {
+                                MergeTreeOutcome::Tree(next_tree) => {
+                                    diff_commits_in_sim(&cur_commit, &next_tree, &mut sim_touched)?;
+                                    cur_commit = self.commit_tree_in_temp_obj_dir(
+                                        &sim_dir.0,
+                                        &alt_env_val,
+                                        &next_tree,
+                                        &[&cur_commit, &resolved],
+                                        "sim-merge",
+                                    )?;
+                                }
+                                MergeTreeOutcome::Unsupported => {
                                     merge_tree_unsupported = true;
                                     break;
                                 }
-                                return Err(HedgehogError::GitCommandFailed {
-                                    command: "git merge-tree --write-tree".into(),
-                                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                                });
                             }
-                            let stdout = String::from_utf8_lossy(&output.stdout);
-                            let Some(next_tree) = stdout.lines().next().map(str::trim) else {
-                                return Err(HedgehogError::Parse(
-                                    "Unexpected empty output from git merge-tree --write-tree".into(),
-                                ));
-                            };
-                            if !(next_tree.len() == 40 || next_tree.len() == 64)
-                                || !next_tree.bytes().all(|b| b.is_ascii_hexdigit())
-                            {
-                                return Err(HedgehogError::Parse(format!(
-                                    "Invalid tree OID from git merge-tree --write-tree: {next_tree}"
-                                )));
-                            }
-                            diff_commits_in_sim(&cur_commit, next_tree, &mut sim_touched)?;
-                            let mut ct_cmd = base_command(self.git_binary());
-                            ct_cmd
-                                .current_dir(&self.repo_path)
-                                .env("GIT_TERMINAL_PROMPT", "0")
-                                .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
-                                .args([
-                                    "-c",
-                                    "commit.gpgSign=false",
-                                    "-c",
-                                    "i18n.commitEncoding=UTF-8",
-                                    "-c",
-                                    "user.name=GitHedgehog",
-                                    "-c",
-                                    "user.email=sim@local",
-                                    "commit-tree",
-                                    next_tree,
-                                    "-p",
-                                    &cur_commit,
-                                    "-p",
-                                    &resolved,
-                                    "-m",
-                                    "sim-merge",
-                                ]);
-                            let next_commit = exec_checked(ct_cmd, "git commit-tree")?;
-                            cur_commit = next_commit.trim().to_string();
                         }
                         if merge_tree_unsupported {
                             break;
@@ -3590,11 +3329,9 @@ impl GitEngine {
                             // directly via `per_commit` above.
                             continue;
                         };
-                        let mut cmd = base_command(self.git_binary());
-                        cmd.current_dir(&self.repo_path)
-                            .env("GIT_TERMINAL_PROMPT", "0")
-                            .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
+                        match self
+                            .git_cmd()
+                            .in_temp_objects(&sim_dir.0, &alt_env_val)
                             .args([
                                 "merge-tree",
                                 "--write-tree",
@@ -3602,55 +3339,23 @@ impl GitEngine {
                                 &format!("--merge-base={parent_oid}"),
                                 &cur_commit,
                                 commit_oid,
-                            ]);
-                        let output = cmd.output()?;
-                        if output.status.code().unwrap_or(2) > 1 {
-                            if is_merge_tree_unsupported(&output) {
+                            ])
+                            .run_merge_tree()?
+                        {
+                            MergeTreeOutcome::Tree(next_tree) => {
+                                cur_commit = self.commit_tree_in_temp_obj_dir(
+                                    &sim_dir.0,
+                                    &alt_env_val,
+                                    &next_tree,
+                                    &[&cur_commit],
+                                    "sim-resume",
+                                )?;
+                            }
+                            MergeTreeOutcome::Unsupported => {
                                 merge_tree_unsupported = true;
                                 break;
                             }
-                            return Err(HedgehogError::GitCommandFailed {
-                                command: "git merge-tree --write-tree".into(),
-                                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                            });
                         }
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        let Some(next_tree) = stdout.lines().next().map(str::trim) else {
-                            return Err(HedgehogError::Parse(
-                                "Unexpected empty output from git merge-tree --write-tree".into(),
-                            ));
-                        };
-                        if !(next_tree.len() == 40 || next_tree.len() == 64)
-                            || !next_tree.bytes().all(|b| b.is_ascii_hexdigit())
-                        {
-                            return Err(HedgehogError::Parse(format!(
-                                "Invalid tree OID from git merge-tree --write-tree: {next_tree}"
-                            )));
-                        }
-                        let mut ct_cmd = base_command(self.git_binary());
-                        ct_cmd
-                            .current_dir(&self.repo_path)
-                            .env("GIT_TERMINAL_PROMPT", "0")
-                            .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
-                            .args([
-                                "-c",
-                                "commit.gpgSign=false",
-                                "-c",
-                                "i18n.commitEncoding=UTF-8",
-                                "-c",
-                                "user.name=GitHedgehog",
-                                "-c",
-                                "user.email=sim@local",
-                                "commit-tree",
-                                next_tree,
-                                "-p",
-                                &cur_commit,
-                                "-m",
-                                "sim-resume",
-                            ]);
-                        let next_commit = exec_checked(ct_cmd, "git commit-tree")?;
-                        cur_commit = next_commit.trim().to_string();
                     }
                 }
             }
@@ -4015,11 +3720,9 @@ impl GitEngine {
                     .to_string()
                 };
 
-                let mut cmd = base_command(self.git_binary());
-                cmd.current_dir(&self.repo_path)
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                    .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
+                match self
+                    .git_cmd()
+                    .in_temp_objects(&sim_dir.0, &alt_env_val)
                     .args([
                         "merge-tree",
                         "--write-tree",
@@ -4027,74 +3730,34 @@ impl GitEngine {
                         &format!("--merge-base={parent_oid}"),
                         &cur_commit,
                         commit_oid,
-                    ]);
-                let output = cmd.output()?;
-                let code = output.status.code().unwrap_or(2);
-                if code > 1 {
-                    if is_merge_tree_unsupported(&output) {
+                    ])
+                    .run_merge_tree()?
+                {
+                    MergeTreeOutcome::Tree(next_tree) => {
+                        // Wrap `next_tree` in an ephemeral commit inside `sim_dir` so all intermediate
+                        // steps form a single chain `effective_start..cur_commit`.
+                        cur_commit = self.commit_tree_in_temp_obj_dir(
+                            &sim_dir.0,
+                            &alt_env_val,
+                            &next_tree,
+                            &[&cur_commit],
+                            "sim",
+                        )?;
+                    }
+                    MergeTreeOutcome::Unsupported => {
                         merge_tree_unsupported = true;
                         break;
                     }
-                    return Err(HedgehogError::GitCommandFailed {
-                        command: "git merge-tree --write-tree".into(),
-                        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                    });
                 }
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let Some(next_tree) = stdout.lines().next().map(str::trim) else {
-                    return Err(HedgehogError::Parse(
-                        "Unexpected empty output from git merge-tree --write-tree".into(),
-                    ));
-                };
-                if !(next_tree.len() == 40 || next_tree.len() == 64)
-                    || !next_tree.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(HedgehogError::Parse(format!(
-                        "Invalid tree OID from git merge-tree --write-tree: {next_tree}"
-                    )));
-                }
-
-                // Wrap `next_tree` in an ephemeral commit inside `sim_dir` so all intermediate
-                // steps form a single chain `effective_start..cur_commit`.
-                let mut ct_cmd = base_command(self.git_binary());
-                ct_cmd
-                    .current_dir(&self.repo_path)
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                    .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
-                    .args([
-                        "-c",
-                        "commit.gpgSign=false",
-                        "-c",
-                        "i18n.commitEncoding=UTF-8",
-                        "-c",
-                        "user.name=GitHedgehog",
-                        "-c",
-                        "user.email=sim@local",
-                        "commit-tree",
-                        next_tree,
-                        "-p",
-                        &cur_commit,
-                        "-m",
-                        "sim",
-                    ]);
-                let next_commit = exec_checked(ct_cmd, "git commit-tree")?;
-                cur_commit = next_commit.trim().to_string();
             }
 
             if !merge_tree_unsupported {
                 if cur_commit != effective_start {
-                    let mut log_cmd = base_command(self.git_binary());
-                    log_cmd
-                        .current_dir(&self.repo_path)
-                        .env("GIT_TERMINAL_PROMPT", "0")
-                        .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
+                    let delta = self
+                        .git_cmd()
+                        .profile(GitExecProfile::PlumbingDiff)
+                        .in_temp_objects(&sim_dir.0, &alt_env_val)
                         .args([
-                            "-c",
-                            "diff.ignoreSubmodules=none",
-                            "-c",
-                            "diff.relative=false",
                             "log",
                             "--root",
                             "--no-show-signature",
@@ -4106,8 +3769,8 @@ impl GitEngine {
                             "-z",
                             &format!("{effective_start}..{cur_commit}"),
                             "--",
-                        ]);
-                    let delta = exec_checked(log_cmd, "git log")?;
+                        ])
+                        .run_utf8()?;
                     let sim_paths: std::collections::HashSet<&str> =
                         delta.split('\0').filter(|p| !p.is_empty()).collect();
                     if !sim_paths.is_empty() {
@@ -4439,63 +4102,36 @@ impl GitEngine {
 
         if !skip_merge_tree {
             let (sim_dir, alt_env_val) = self.make_temp_obj_dir()?;
-            let mut cmd = base_command(self.git_binary());
-            cmd.current_dir(&self.repo_path)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
-                .args(["merge-tree", "--write-tree", "--no-messages"]);
+            let mut cmd = self.git_cmd().in_temp_objects(&sim_dir.0, &alt_env_val).args([
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+            ]);
             if let Some(base) = merge_base {
-                cmd.arg(format!("--merge-base={base}"));
+                cmd = cmd.arg(format!("--merge-base={base}"));
             }
-            cmd.args(["HEAD", other_oid]);
-            let output = cmd.output()?;
-            // `git merge-tree --write-tree` exits 0 on clean merge and 1 on conflict while
-            // printing the merged tree OID on line 1. Exit 129 (`unknown option` on Git < 2.38)
-            // falls through to the universal 3-way fallback below; real errors fail closed.
-            let code = output.status.code().unwrap_or(2);
-            if code <= 1 {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let Some(tree_oid) = stdout.lines().next().map(str::trim) else {
-                    return Err(HedgehogError::Parse(
-                        "Unexpected empty output from git merge-tree --write-tree".into(),
-                    ));
-                };
-                if !(tree_oid.len() == 40 || tree_oid.len() == 64)
-                    || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(HedgehogError::Parse(format!(
-                        "Invalid tree OID from git merge-tree --write-tree: {tree_oid}"
-                    )));
+            match cmd.args(["HEAD", other_oid]).run_merge_tree()? {
+                MergeTreeOutcome::Tree(tree_oid) => {
+                    let raw = self
+                        .git_cmd()
+                        .profile(GitExecProfile::PlumbingDiff)
+                        .in_temp_objects(&sim_dir.0, &alt_env_val)
+                        .args([
+                            "diff-tree",
+                            "-r",
+                            "--no-commit-id",
+                            "--name-only",
+                            "--diff-filter=ACMRT",
+                            "-z",
+                            "HEAD",
+                            &tree_oid,
+                            "--",
+                        ])
+                        .run_utf8()?;
+                    return self
+                        .check_untracked_conflicts_for_paths(raw.split('\0').filter(|p| !p.is_empty()));
                 }
-                let mut dt_cmd = base_command(self.git_binary());
-                dt_cmd
-                    .current_dir(&self.repo_path)
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                    .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
-                    .args([
-                        "-c",
-                        "diff.ignoreSubmodules=none",
-                        "-c",
-                        "diff.relative=false",
-                        "diff-tree",
-                        "-r",
-                        "--no-commit-id",
-                        "--name-only",
-                        "--diff-filter=ACMRT",
-                        "-z",
-                        "HEAD",
-                        tree_oid,
-                        "--",
-                    ]);
-                let raw = exec_checked(dt_cmd, "git diff-tree")?;
-                return self.check_untracked_conflicts_for_paths(raw.split('\0').filter(|p| !p.is_empty()));
-            } else if !is_merge_tree_unsupported(&output) {
-                return Err(HedgehogError::GitCommandFailed {
-                    command: "git merge-tree --write-tree".into(),
-                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                });
+                MergeTreeOutcome::Unsupported => {}
             }
         }
 
@@ -4561,47 +4197,24 @@ impl GitEngine {
     }
 
     fn run_git_with_rename_config(&self, cfg: &MergeRenameConfig, args: &[&str]) -> Result<String> {
-        let mut cmd = base_command(self.git_binary());
-        cmd.current_dir(&self.repo_path).env("GIT_TERMINAL_PROMPT", "0");
         let limit_cfg = format!("diff.renameLimit={}", cfg.rename_limit);
-        cmd.args([
-            "-c",
-            "diff.renames=true",
-            "-c",
-            "diff.ignoreSubmodules=none",
-            "-c",
-            "diff.relative=false",
-            "-c",
-            &limit_cfg,
-        ])
-        .args(args);
-        let output = cmd.output()?;
-        if !output.status.success() {
-            return Err(HedgehogError::GitCommandFailed {
-                command: format!("git {}", args.join(" ")),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let (stdout, stderr) = self
+            .git_cmd()
+            .profile(GitExecProfile::PlumbingDiff)
+            .config("diff.renames=true")
+            .config(limit_cfg)
+            .args(args.iter().copied())
+            .run_utf8_with_stderr()?;
         if cfg.rename_limit == 0 && stderr.contains("rename detection was skipped") {
-            let mut retry = base_command(self.git_binary());
-            retry
-                .current_dir(&self.repo_path)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .args([
-                    "-c",
-                    "diff.renames=true",
-                    "-c",
-                    "diff.ignoreSubmodules=none",
-                    "-c",
-                    "diff.relative=false",
-                    "-c",
-                    "diff.renameLimit=1000000",
-                ])
-                .args(args);
-            return exec_checked(retry, &format!("git {}", args.join(" ")));
+            return self
+                .git_cmd()
+                .profile(GitExecProfile::PlumbingDiff)
+                .config("diff.renames=true")
+                .config("diff.renameLimit=1000000")
+                .args(args.iter().copied())
+                .run_utf8();
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(stdout)
     }
 
     fn run_git_with_rename_config_stdin(
@@ -4611,61 +4224,21 @@ impl GitEngine {
         stdin_data: &[u8],
     ) -> Result<String> {
         let limit_cfg = format!("diff.renameLimit={}", cfg.rename_limit);
-        let run_once = |limit: &str| -> Result<(String, String)> {
-            let mut cmd = base_command(self.git_binary());
-            cmd.current_dir(&self.repo_path)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .args([
-                    "-c",
-                    "diff.renames=true",
-                    "-c",
-                    "diff.ignoreSubmodules=none",
-                    "-c",
-                    "diff.relative=false",
-                    "-c",
-                    limit,
-                ])
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut child = cmd.spawn()?;
-            let stdin_pipe = child.stdin.take();
-            let (write_res, output_res) = std::thread::scope(|s| {
-                let writer = s.spawn(move || {
-                    if let Some(mut stdin) = stdin_pipe {
-                        stdin.write_all(stdin_data)
-                    } else {
-                        Ok(())
-                    }
-                });
-                let output_res = child.wait_with_output();
-                let write_res = writer
-                    .join()
-                    .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
-                (write_res, output_res)
-            });
-            let output = output_res?;
-            if !output.status.success() {
-                return Err(HedgehogError::GitCommandFailed {
-                    command: format!("git {}", args.join(" ")),
-                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                });
-            }
-            if let Err(e) = write_res
-                && e.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(e.into());
-            }
-            Ok((
-                String::from_utf8_lossy(&output.stdout).into_owned(),
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            ))
-        };
-        let (stdout, stderr) = run_once(&limit_cfg)?;
+        let (stdout, stderr) = self
+            .git_cmd()
+            .profile(GitExecProfile::PlumbingDiff)
+            .config("diff.renames=true")
+            .config(limit_cfg)
+            .args(args.iter().copied())
+            .run_with_stdin_bytes_and_stderr(stdin_data)?;
         if cfg.rename_limit == 0 && stderr.contains("rename detection was skipped") {
-            let (retry_out, _) = run_once("diff.renameLimit=1000000")?;
-            return Ok(retry_out);
+            return self
+                .git_cmd()
+                .profile(GitExecProfile::PlumbingDiff)
+                .config("diff.renames=true")
+                .config("diff.renameLimit=1000000")
+                .args(args.iter().copied())
+                .run_with_stdin_bytes(stdin_data);
         }
         Ok(stdout)
     }
@@ -4801,12 +4374,9 @@ impl GitEngine {
         if !skip_merge_tree {
             let (sim_dir, alt_env_val) = self.make_temp_obj_dir()?;
             let (idx_tree, idx_commit) = self.write_index_commit_in_temp_obj_dir(&sim_dir.0, &alt_env_val)?;
-            let mut mt_cmd = base_command(self.git_binary());
-            mt_cmd
-                .current_dir(&self.repo_path)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
+            match self
+                .git_cmd()
+                .in_temp_objects(&sim_dir.0, &alt_env_val)
                 .args([
                     "merge-tree",
                     "--write-tree",
@@ -4814,67 +4384,46 @@ impl GitEngine {
                     &format!("--merge-base={base_ref}"),
                     &idx_commit,
                     stash_oid,
-                ]);
-            let output = mt_cmd.output()?;
-            if output.status.code().unwrap_or(2) <= 1 {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let Some(merged_tree) = stdout.lines().next().map(str::trim) else {
-                    return Err(HedgehogError::Parse(
-                        "Unexpected empty output from git merge-tree --write-tree".into(),
-                    ));
-                };
-                if !(merged_tree.len() == 40 || merged_tree.len() == 64)
-                    || !merged_tree.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(HedgehogError::Parse(format!(
-                        "Invalid tree OID from git merge-tree --write-tree: {merged_tree}"
-                    )));
+                ])
+                .run_merge_tree()?
+            {
+                MergeTreeOutcome::Tree(merged_tree) => {
+                    let delta = self
+                        .git_cmd()
+                        .profile(GitExecProfile::PlumbingDiff)
+                        .in_temp_objects(&sim_dir.0, &alt_env_val)
+                        .args([
+                            "diff-tree",
+                            "-r",
+                            "--no-commit-id",
+                            "--name-only",
+                            "--diff-filter=ACMRT",
+                            "-z",
+                            &idx_tree,
+                            &merged_tree,
+                            "--",
+                        ])
+                        .run_utf8()?;
+                    candidates.extend(delta.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
+                    // Also guard direct paths in `stash^1..stash` in case the working
+                    // tree has untracked files colliding with modified/added paths.
+                    let direct = self
+                        .git_cmd()
+                        .profile(GitExecProfile::PlumbingDiff)
+                        .args([
+                            "diff",
+                            "--name-only",
+                            "--diff-filter=ACMRT",
+                            "-z",
+                            &base_ref,
+                            stash_oid,
+                            "--",
+                        ])
+                        .run_utf8()?;
+                    candidates.extend(direct.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
+                    return self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str));
                 }
-                let mut dt_cmd = base_command(self.git_binary());
-                dt_cmd
-                    .current_dir(&self.repo_path)
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GIT_OBJECT_DIRECTORY", &sim_dir.0)
-                    .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt_env_val)
-                    .args([
-                        "-c",
-                        "diff.ignoreSubmodules=none",
-                        "-c",
-                        "diff.relative=false",
-                        "diff-tree",
-                        "-r",
-                        "--no-commit-id",
-                        "--name-only",
-                        "--diff-filter=ACMRT",
-                        "-z",
-                        &idx_tree,
-                        merged_tree,
-                        "--",
-                    ]);
-                let delta = exec_checked(dt_cmd, "git diff-tree")?;
-                candidates.extend(delta.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
-                // Also guard direct paths in `stash^1..stash` in case the working
-                // tree has untracked files colliding with modified/added paths.
-                let direct = self.run_git(&[
-                    "-c",
-                    "diff.ignoreSubmodules=none",
-                    "-c",
-                    "diff.relative=false",
-                    "diff",
-                    "--name-only",
-                    "--diff-filter=ACMRT",
-                    "-z",
-                    &base_ref,
-                    stash_oid,
-                    "--",
-                ])?;
-                candidates.extend(direct.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
-                return self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str));
-            } else if !is_merge_tree_unsupported(&output) {
-                return Err(HedgehogError::GitCommandFailed {
-                    command: "git merge-tree --write-tree".into(),
-                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                });
+                MergeTreeOutcome::Unsupported => {}
             }
         }
 
@@ -5337,47 +4886,28 @@ impl GitEngine {
 
     /// Serializes stash mutations across GitHedgehog tabs/worktrees sharing the same
     /// `git_common_dir` via an exclusive advisory lock file.
-    fn acquire_stash_lock(&self) -> Result<StashLockGuard> {
-        let lock_path = self.git_common_dir.join("hedgehog-stash.lock");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(_) => return Ok(StashLockGuard(lock_path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = std::fs::metadata(&lock_path)
-                        && let Ok(modified) = meta.modified()
-                        && modified.elapsed().unwrap_or_default() > std::time::Duration::from_secs(60)
-                    {
-                        let _ = std::fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(HedgehogError::InvalidOperation(
-                            "Another stash operation is currently in progress. Please try again.".into(),
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
+    fn acquire_stash_lock(&self) -> Result<FileLock> {
+        FileLock::acquire_with_stale_timeout(
+            self.git_common_dir.join("hedgehog-stash.lock"),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            "Another stash operation is currently in progress. Please try again.",
+        )
     }
 
     pub fn stash_push(&self, message: Option<&str>, include_untracked: bool) -> Result<String> {
         let _lock = self.acquire_stash_lock()?;
-        let mut args = vec!["stash", "push"];
+        let mut cmd = self
+            .git_cmd()
+            .profile(GitExecProfile::Utf8Write)
+            .args(["stash", "push"]);
         if include_untracked {
-            args.push("-u");
+            cmd = cmd.arg("-u");
         }
         if let Some(m) = message.filter(|s| !s.trim().is_empty()) {
-            args.push("-m");
-            args.push(m);
+            cmd = cmd.args(["-m", m]);
         }
-        self.run_git(&args)
+        cmd.run_utf8()
     }
 
     fn resolve_stash_oid(&self, index: usize) -> Result<String> {
@@ -5493,49 +5023,18 @@ impl GitEngine {
         }
         let refs_dir = self.git_common_dir.join("refs");
         let ref_path = refs_dir.join("stash");
-        let ref_lock_path = refs_dir.join("stash.lock");
-
-        // Acquire Git's native `refs/stash.lock` with bounded retries for transient concurrent pushes.
-        let mut ref_lock_file = None;
-        for attempt in 0..40 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&ref_lock_path)
-            {
-                Ok(f) => {
-                    ref_lock_file = Some(f);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if attempt + 1 < 40 {
-                        std::thread::sleep(std::time::Duration::from_millis(15));
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let Some(mut ref_lock_file) = ref_lock_file else {
-            return Err(HedgehogError::InvalidOperation(
-                "Could not acquire refs/stash.lock because another Git operation is modifying stashes."
-                    .into(),
-            ));
-        };
-        let mut ref_lock_guard = FileLockGuard::new(ref_lock_path.clone());
+        let ref_lock = FileLock::acquire(
+            refs_dir.join("stash.lock"),
+            40,
+            Duration::from_millis(15),
+            "Could not acquire refs/stash.lock because another Git operation is modifying stashes.",
+        )?;
 
         // Re-read `logs/refs/stash` WHILE holding `refs/stash.lock`.
         let raw_log = match std::fs::read(&log_path) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                drop(ref_lock_file);
-                drop(ref_lock_guard);
-                return Ok(None);
-            }
-            Err(e) => {
-                drop(ref_lock_file);
-                drop(ref_lock_guard);
-                return Err(e.into());
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
 
         // Parse oldest-first reflog lines as raw bytes: `<old_oid> <new_oid> <rest>\n`.
@@ -5545,14 +5044,10 @@ impl GitEngine {
                 continue;
             }
             let Some(sp1) = raw_line.iter().position(|&b| b == b' ') else {
-                drop(ref_lock_file);
-                drop(ref_lock_guard);
                 return Ok(None);
             };
             let after_old = &raw_line[sp1 + 1..];
             let Some(sp2) = after_old.iter().position(|&b| b == b' ') else {
-                drop(ref_lock_file);
-                drop(ref_lock_guard);
                 return Ok(None);
             };
             let old_oid = &raw_line[..sp1];
@@ -5561,40 +5056,24 @@ impl GitEngine {
             let valid_oid =
                 |o: &[u8]| (o.len() == 40 || o.len() == 64) && o.iter().all(u8::is_ascii_hexdigit);
             if !valid_oid(old_oid) || !valid_oid(new_oid) {
-                drop(ref_lock_file);
-                drop(ref_lock_guard);
                 return Ok(None);
             }
             lines.push((old_oid, new_oid, rest));
         }
-
         if lines.is_empty() {
-            drop(ref_lock_file);
-            drop(ref_lock_guard);
             return Ok(None);
         }
 
         // Verify loose `refs/stash` (when present) matches the top reflog entry before rewriting
         // so we never mutate an already-desynchronized reflog/ref pair.
         if ref_path.is_file() {
-            match std::fs::read(&ref_path) {
-                Ok(ref_bytes) => {
-                    let trimmed = ref_bytes
-                        .iter()
-                        .copied()
-                        .filter(|b| !b.is_ascii_whitespace())
-                        .collect::<Vec<u8>>();
-                    if trimmed.as_slice() != lines.last().unwrap().1 {
-                        drop(ref_lock_file);
-                        drop(ref_lock_guard);
-                        return Ok(None);
-                    }
-                }
-                Err(e) => {
-                    drop(ref_lock_file);
-                    drop(ref_lock_guard);
-                    return Err(e.into());
-                }
+            let ref_bytes = std::fs::read(&ref_path)?;
+            let trimmed: Vec<u8> = ref_bytes
+                .into_iter()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            if trimmed.as_slice() != lines.last().unwrap().1 {
+                return Ok(None);
             }
         }
 
@@ -5603,8 +5082,6 @@ impl GitEngine {
         let (remove_idx, live_stash_idx, target_oid_str) = match selector {
             FilesStashSelector::ByIndex(idx) => {
                 if idx >= total {
-                    drop(ref_lock_file);
-                    drop(ref_lock_guard);
                     return Err(HedgehogError::InvalidOperation(format!(
                         "Stash entry stash@{{{idx}}} not found"
                     )));
@@ -5616,8 +5093,6 @@ impl GitEngine {
             FilesStashSelector::CheckedIndex { index, expected_oid } => {
                 let expected = expected_oid.trim().as_bytes();
                 if index >= total || lines[total - 1 - index].1 != expected {
-                    drop(ref_lock_file);
-                    drop(ref_lock_guard);
                     return Err(HedgehogError::InvalidOperation(
                         "Stash list changed since it was selected. Refresh and try again.".into(),
                     ));
@@ -5634,57 +5109,25 @@ impl GitEngine {
                     .find(|&si| lines[total - 1 - si].1 == target)
                     .or_else(|| (0..total).find(|&si| lines[total - 1 - si].1 == target));
                 let Some(si) = found_stash_idx else {
-                    drop(ref_lock_file);
-                    drop(ref_lock_guard);
                     return Ok(Some(FilesStashDropOutcome::AlreadyGone));
                 };
                 (total - 1 - si, si, target_oid.trim().to_string())
             }
         };
 
-        // Sole remaining stash: release `refs/stash.lock` and let Git's atomic CAS
+        // Sole remaining stash: release `refs/stash.lock` (on drop) and let Git's atomic CAS
         // `git update-ref -d refs/stash <oid>` clean loose ref, packed-refs, and reflog together.
-        // If a concurrent push lands before CAS, CAS fails harmlessly and the caller retries into
-        // the `total > 1` branch above, preserving both the new push and exact order!
         if total == 1 {
-            drop(ref_lock_file);
-            drop(ref_lock_guard);
             return Ok(Some(FilesStashDropOutcome::SoleEntry(target_oid_str)));
         }
 
         // Acquire `logs/refs/stash.lock` while still holding `refs/stash.lock`.
-        let log_lock_path = self.git_common_dir.join("logs").join("refs").join("stash.lock");
-        let mut log_lock_file = None;
-        for attempt in 0..20 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&log_lock_path)
-            {
-                Ok(f) => {
-                    log_lock_file = Some(f);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if attempt + 1 < 20 {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-                Err(e) => {
-                    drop(ref_lock_file);
-                    drop(ref_lock_guard);
-                    return Err(e.into());
-                }
-            }
-        }
-        let Some(mut log_lock_file) = log_lock_file else {
-            drop(ref_lock_file);
-            drop(ref_lock_guard);
-            return Err(HedgehogError::InvalidOperation(
-                "Could not acquire logs/refs/stash.lock during stash drop.".into(),
-            ));
-        };
-        let mut log_lock_guard = FileLockGuard::new(log_lock_path.clone());
+        let mut log_lock = FileLock::acquire(
+            self.git_common_dir.join("logs").join("refs").join("stash.lock"),
+            20,
+            Duration::from_millis(10),
+            "Could not acquire logs/refs/stash.lock during stash drop.",
+        )?;
 
         // Build rewritten reflog bytes omitting `remove_idx` and patching the next line's
         // `old_oid` to `lines[remove_idx].0` (matching `git reflog delete --rewrite`).
@@ -5707,88 +5150,33 @@ impl GitEngine {
             }
         }
 
-        if let Err(e) = log_lock_file
-            .write_all(&rewritten)
-            .and_then(|()| log_lock_file.sync_all())
-        {
-            drop(log_lock_file);
-            drop(log_lock_guard);
-            drop(ref_lock_file);
-            drop(ref_lock_guard);
-            return Err(e.into());
-        }
-        // Close handle before rename (required on Windows).
-        drop(log_lock_file);
-
-        // When dropping the top stash (`stash@{0}`), prepare and flush `refs/stash.lock` FIRST
-        // (before touching `logs/refs/stash`), then commit both files. If renaming `refs/stash.lock`
-        // over `refs/stash` fails (e.g. read-only or locked `refs/stash`), immediately roll back
-        // `logs/refs/stash` to `raw_log` while STILL holding `refs/stash.lock` so `git stash list`
-        // and `refs/stash` can NEVER end up out of sync.
-        let dropping_top = remove_idx + 1 == total;
-        if dropping_top {
-            let new_top_oid = lines[remove_idx - 1].1;
-            let write_res = ref_lock_file
-                .write_all(new_top_oid)
-                .and_then(|()| ref_lock_file.write_all(b"\n"))
-                .and_then(|()| ref_lock_file.sync_all());
-            drop(ref_lock_file);
-            if let Err(e) = write_res {
-                drop(log_lock_guard);
-                drop(ref_lock_guard);
-                return Err(e.into());
-            }
-            if let Err(e) = rename_with_retry(&log_lock_path, &log_path) {
-                drop(log_lock_guard);
-                drop(ref_lock_guard);
-                return Err(e.into());
-            }
-            log_lock_guard.disarm();
-            let ref_rename_res = {
-                #[cfg(test)]
-                let simulated = if self.fail_stash_ref_rename_for_test {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "simulated refs/stash rename failure",
-                    ))
-                } else {
-                    rename_with_retry(&ref_lock_path, &ref_path)
-                };
-                #[cfg(not(test))]
-                let simulated = rename_with_retry(&ref_lock_path, &ref_path);
-                simulated
-            };
-            if let Err(e) = ref_rename_res {
-                // Roll back `logs/refs/stash` atomically while `refs/stash.lock` is still exclusively held.
-                if let Ok(mut rb_file) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&log_lock_path)
-                {
-                    let mut rb_guard = FileLockGuard::new(log_lock_path.clone());
-                    let rb_ok = rb_file
-                        .write_all(&raw_log)
-                        .and_then(|()| rb_file.sync_all())
-                        .is_ok();
-                    drop(rb_file);
-                    if rb_ok && rename_with_retry(&log_lock_path, &log_path).is_ok() {
-                        rb_guard.disarm();
+        if remove_idx + 1 == total {
+            let mut new_ref_bytes = Vec::with_capacity(lines[remove_idx - 1].1.len() + 1);
+            new_ref_bytes.extend_from_slice(lines[remove_idx - 1].1);
+            new_ref_bytes.push(b'\n');
+            commit_two_phase_locked(
+                ref_lock,
+                &ref_path,
+                &new_ref_bytes,
+                log_lock,
+                &log_path,
+                &raw_log,
+                &rewritten,
+                |from, to| {
+                    #[cfg(test)]
+                    if self.fail_stash_ref_rename_for_test {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "simulated refs/stash rename failure",
+                        ));
                     }
-                }
-                drop(ref_lock_guard);
-                return Err(e.into());
-            }
-            ref_lock_guard.disarm();
+                    rename_with_retry(from, to)
+                },
+            )?;
         } else {
-            if let Err(e) = rename_with_retry(&log_lock_path, &log_path) {
-                drop(log_lock_guard);
-                drop(ref_lock_file);
-                drop(ref_lock_guard);
-                return Err(e.into());
-            }
-            log_lock_guard.disarm();
-            drop(ref_lock_file);
-            drop(ref_lock_guard);
+            log_lock.write_and_close(&rewritten)?;
+            log_lock.commit_over(&log_path)?;
+            drop(ref_lock);
         }
 
         Ok(Some(FilesStashDropOutcome::Dropped(format!(
@@ -6105,19 +5493,20 @@ impl GitEngine {
                 self.repo_path.join(path)
             };
             if resolved.is_dir() {
-                let mut cmd = base_command(&self.git_binary);
-                cmd.current_dir(&resolved).env("GIT_TERMINAL_PROMPT", "0").args([
-                    "ls-files",
-                    "--others",
-                    "--ignored",
-                    "--exclude-standard",
-                    "-z",
-                ]);
-                let output = cmd.output().map_err(|e| {
-                    HedgehogError::InvalidOperation(format!(
-                        "Cannot verify ignored local files in worktree before removing: {e}. Use --force to remove anyway."
-                    ))
-                })?;
+                let output = GitCmd::in_repo(&self.git_binary, &resolved)
+                    .args([
+                        "ls-files",
+                        "--others",
+                        "--ignored",
+                        "--exclude-standard",
+                        "-z",
+                    ])
+                    .output()
+                    .map_err(|e| {
+                        HedgehogError::InvalidOperation(format!(
+                            "Cannot verify ignored local files in worktree before removing: {e}. Use --force to remove anyway."
+                        ))
+                    })?;
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                     return Err(HedgehogError::InvalidOperation(format!(
@@ -6335,9 +5724,6 @@ impl GitEngine {
         expected_original: &str,
         content: &str,
     ) -> Result<bool> {
-        if content.contains('\0') {
-            return Err(HedgehogError::InvalidOperation("Binary content".into()));
-        }
         let target = self.working_file_path(rel_path)?;
         let initial_meta = std::fs::symlink_metadata(&target)?;
         if initial_meta.file_type().is_symlink() || !initial_meta.is_file() {
@@ -6348,84 +5734,7 @@ impl GitEngine {
         if initial_meta.permissions().readonly() {
             return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
         }
-
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            let mut file = match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(0)
-                .open(&target)
-            {
-                Ok(f) => f,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(e.raw_os_error(), Some(32) | Some(33)) =>
-                {
-                    return Ok(false);
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if file.metadata()?.permissions().readonly() {
-                return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
-            }
-            let bytes = match read_preview(&mut file) {
-                Ok(b) => b,
-                Err(_) => return Ok(false),
-            };
-            let Ok(existing) = String::from_utf8(bytes) else {
-                return Ok(false);
-            };
-            if existing.contains('\0') || existing != expected_original {
-                return Ok(false);
-            }
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(content.as_bytes())?;
-            file.set_len(content.len() as u64)?;
-            file.sync_all()?;
-            Ok(true)
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&target)?;
-            file.lock()?;
-            let fd_meta = file.metadata()?;
-            if fd_meta.permissions().readonly() {
-                return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
-            }
-            let path_meta = std::fs::symlink_metadata(&target)?;
-            if path_meta.file_type().is_symlink()
-                || path_meta.dev() != fd_meta.dev()
-                || path_meta.ino() != fd_meta.ino()
-            {
-                return Ok(false);
-            }
-            let bytes = match read_preview(&mut file) {
-                Ok(b) => b,
-                Err(_) => return Ok(false),
-            };
-            let Ok(existing) = String::from_utf8(bytes) else {
-                return Ok(false);
-            };
-            if existing.contains('\0') || existing != expected_original {
-                return Ok(false);
-            }
-            let path_meta2 = std::fs::symlink_metadata(&target)?;
-            if path_meta2.file_type().is_symlink()
-                || path_meta2.dev() != fd_meta.dev()
-                || path_meta2.ino() != fd_meta.ino()
-            {
-                return Ok(false);
-            }
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(content.as_bytes())?;
-            file.set_len(content.len() as u64)?;
-            file.sync_all()?;
-            Ok(true)
-        }
+        write_text_file_cas(&target, expected_original, content)
     }
 
     pub fn write_working_file(&self, rel_path: &str, content: &str) -> Result<()> {
@@ -6438,7 +5747,8 @@ impl GitEngine {
         Ok(())
     }
 
-    /// Set the commit identity for this repository only.
+    /// Set the commit identity for this repository only (transactional: rolls back `user.name`
+    /// automatically if updating `user.email` fails).
     pub fn configure_identity(&self, name: &str, email: &str) -> Result<()> {
         let name = name.trim();
         let email = email.trim();
@@ -6454,32 +5764,15 @@ impl GitEngine {
                 "Enter a name and email address".into(),
             ));
         }
-        let previous = self.run_git(&["config", "--local", "--get", "user.name"]).ok();
-        self.run_git(&["config", "--local", "user.name", name])?;
-        if let Err(e) = self.run_git(&["config", "--local", "user.email", email]) {
-            // Git may reject a multi-valued key. Roll back only our own value.
-            let rollback = if let Some(old) = previous {
-                self.run_git(&[
-                    "config",
-                    "--local",
-                    "--fixed-value",
-                    "user.name",
-                    old.trim_end_matches(['\r', '\n']),
-                    name,
-                ])
-            } else {
-                self.run_git(&["config", "--local", "--fixed-value", "--unset", "user.name", name])
-            };
-            if rollback.is_err() {
-                return Err(HedgehogError::InvalidOperation(format!(
-                    "Could not restore user.name after email update failed: {e}"
-                )));
-            }
-            return Err(e);
-        }
+        let mut txn = GitConfigTxn::begin(self);
+        txn.set_local("user.name", name)?;
+        txn.set_local("user.email", email)?;
+        txn.commit();
         Ok(())
     }
 
+    /// Configures commit signing for this repository transactionally (rolls back earlier keys if
+    /// writing a later key fails).
     pub fn configure_signing(&self, enable: bool, format: &str, key: Option<&str>) -> Result<()> {
         let fmt = format.trim().to_ascii_lowercase();
         if !matches!(fmt.as_str(), "openpgp" | "ssh" | "x509") {
@@ -6492,16 +5785,13 @@ impl GitEngine {
         {
             return Err(HedgehogError::InvalidOperation("Invalid signing key".into()));
         }
-        self.run_git(&[
-            "config",
-            "--local",
-            "commit.gpgsign",
-            if enable { "true" } else { "false" },
-        ])?;
-        self.run_git(&["config", "--local", "gpg.format", &fmt])?;
+        let mut txn = GitConfigTxn::begin(self);
+        txn.set_local("commit.gpgsign", if enable { "true" } else { "false" })?;
+        txn.set_local("gpg.format", &fmt)?;
         if let Some(k) = key.map(str::trim).filter(|s| !s.is_empty()) {
-            self.run_git(&["config", "--local", "user.signingkey", k])?;
+            txn.set_local("user.signingkey", k)?;
         }
+        txn.commit();
         Ok(())
     }
 }
@@ -6767,9 +6057,11 @@ fn validate_non_flag(value: &str, label: &str) -> Result<()> {
 
 fn is_git_lfs_installed(git_binary: &Path) -> bool {
     *LFS_INSTALLED.get_or_init(|| {
-        let mut cmd = base_command(git_binary);
-        cmd.args(["lfs", "version"]);
-        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+        GitCmd::standalone(git_binary)
+            .args(["lfs", "version"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     })
 }
 
@@ -6849,59 +6141,14 @@ pub(crate) fn checked_working_file_path(root: &Path, rel_path: &str) -> Result<P
     Ok(path)
 }
 
-pub(crate) fn base_command(git_binary: &Path) -> Command {
-    let mut cmd = Command::new(git_binary);
-    // Strip inherited Git repository-override variables so an outer shell/IDE/hook with
-    // `GIT_DIR` or `GIT_INDEX_FILE` set can never redirect Git commands to another repository.
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
-        "GIT_SUPER_PREFIX",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_ICASE_PATHSPECS",
-        "GIT_GLOB_PATHSPECS",
-        "GIT_NOGLOB_PATHSPECS",
-        "GIT_LITERAL_PATHSPECS",
-    ] {
-        cmd.env_remove(var);
-    }
-    // Keep Git's messages in English across all OS locales without forcing `LC_CTYPE=C`
-    // (which would break UTF-8 hooks, GPG/pinentry, and Unicode `--regexp-ignore-case` search).
-    cmd.env_remove("LC_ALL")
-        .env("LC_MESSAGES", "C")
-        .env("LANGUAGE", "C");
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-fn exec_checked(cmd: Command, label: &str) -> Result<String> {
-    Ok(String::from_utf8_lossy(&exec_checked_bytes(cmd, label)?).into_owned())
-}
-
-fn exec_checked_bytes(mut cmd: Command, label: &str) -> Result<Vec<u8>> {
-    let output = cmd.output()?;
-    if !output.status.success() {
-        return Err(HedgehogError::GitCommandFailed {
-            command: label.to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
-    }
-    Ok(output.stdout)
-}
-
 pub fn detect_git_binary() -> Result<PathBuf> {
     let candidate = PathBuf::from("git");
-    let mut cmd = base_command(&candidate);
-    cmd.arg("--version");
-    if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
+    if GitCmd::standalone(&candidate)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
         return Ok(candidate);
     }
     Err(HedgehogError::GitNotFound)
@@ -6943,37 +6190,6 @@ impl Drop for TempObjDir {
     }
 }
 
-struct StashLockGuard(PathBuf);
-
-impl Drop for StashLockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-struct FileLockGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl FileLockGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 enum FilesStashSelector<'a> {
     ByIndex(usize),
     CheckedIndex { index: usize, expected_oid: &'a str },
@@ -6986,41 +6202,10 @@ enum FilesStashDropOutcome {
     SoleEntry(String),
 }
 
-/// Atomically renames `from` over `to`, retrying briefly on Windows sharing violations when a
-/// concurrent reader (e.g. `git stash list`) temporarily holds the destination open.
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    for attempt in 0..10 {
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e)
-                if cfg!(target_os = "windows")
-                    && (e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)))
-                    && attempt + 1 < 10 =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    std::fs::rename(from, to)
-}
-
 #[derive(Clone, Copy)]
 struct MergeRenameConfig {
     dir_renames_enabled: bool,
     rename_limit: u32,
-}
-
-/// Returns `true` strictly when `git merge-tree --write-tree` is unsupported by the installed
-/// Git version (exit code 129 / usage error on Git < 2.38 such as Ubuntu 22.04's Git 2.34.1),
-/// distinguishing missing CLI support from real repository or I/O errors (which must fail closed).
-fn is_merge_tree_unsupported(output: &std::process::Output) -> bool {
-    if output.status.code() == Some(129) {
-        return true;
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    stderr.contains("unknown option") || stderr.contains("usage: git merge-tree")
 }
 
 /// Parses Git integer configuration values including optional sign, hex (`0x`), octal (`0`),

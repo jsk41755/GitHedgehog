@@ -1,11 +1,13 @@
 pub mod diff;
 pub mod error;
+pub(crate) mod git_cmd;
 pub mod git_exec;
 pub mod gitflow;
 pub mod graph;
 pub mod merge;
 pub mod models;
 pub mod rebase;
+pub mod txn;
 pub mod undo;
 pub mod watcher;
 
@@ -14,6 +16,7 @@ pub use git_exec::{DeletedBranchInfo, GitEngine, RepoConfigSnapshot, WorkingTree
 pub use gitflow::{GitFlow, GitFlowFinishOutcome};
 pub use graph::{CommitGraphRow, PagedCommitHistory};
 pub use models::*;
+pub use txn::HeadSnapshot;
 pub use undo::{UndoActionKind, UndoManager};
 pub use watcher::RepoWatcher;
 
@@ -4051,5 +4054,83 @@ mod integration_tests {
         );
         let _ = std::fs::remove_dir_all(&local_dir);
         let _ = std::fs::remove_dir_all(&remote_dir);
+    }
+
+    #[test]
+    fn stage_and_unstage_hunk_reject_stale_diff_and_utf8_write_protects_cp949_tag_and_stash() {
+        let repo = file_test_repo();
+        let file_path = repo.repo_path.join("lines.txt");
+        let base_lines = "a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\n";
+        std::fs::write(&file_path, base_lines).unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("seed lines", false, false).unwrap();
+
+        // 1. Stale `stage_hunk` must be rejected after an external edit shifts the file.
+        std::fs::write(&file_path, "a1\nMODIFIED_A2\na3\na4\na5\na6\na7\na8\na9\na10\n").unwrap();
+        let stale_unstaged = repo.file_diff("lines.txt", false, false).unwrap();
+        assert_eq!(stale_unstaged.hunks.len(), 1);
+        std::fs::write(
+            &file_path,
+            "INSERTED_TOP\na1\nMODIFIED_A2\na3\na4\na5\na6\na7\na8\na9\na10\n",
+        )
+        .unwrap();
+        let err = repo
+            .stage_hunk(&stale_unstaged, 0)
+            .expect_err("stage_hunk must reject stale diff after external file edit");
+        assert!(err.to_string().contains("changed on disk"), "got: {err}");
+        assert!(
+            repo.run_git(&["diff", "--cached", "--name-only"])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "index must stay clean after rejected stale stage_hunk"
+        );
+
+        // 2. Stale `unstage_hunk` must be rejected after an external index modification.
+        repo.stage_file("lines.txt").unwrap();
+        let stale_staged = repo.file_diff("lines.txt", true, false).unwrap();
+        assert_eq!(stale_staged.hunks.len(), 1);
+        std::fs::write(
+            &file_path,
+            "INSERTED_TOP\na1\nSECOND_EDIT\na3\na4\na5\na6\na7\na8\na9\na10\n",
+        )
+        .unwrap();
+        repo.stage_file("lines.txt").unwrap();
+        let err = repo
+            .unstage_hunk(&stale_staged, 0)
+            .expect_err("unstage_hunk must reject stale diff after index changed");
+        assert!(err.to_string().contains("changed on disk"), "got: {err}");
+
+        // Reset clean before testing CP949 tag and stash UTF-8 preservation.
+        repo.run_git(&["reset", "--hard", "HEAD"]).unwrap();
+        repo.run_git(&["config", "--local", "i18n.commitEncoding", "cp949"])
+            .unwrap();
+        repo.run_git(&["config", "--local", "i18n.logOutputEncoding", "cp949"])
+            .unwrap();
+
+        // 3. Annotated tag and stash push must preserve UTF-8 Korean messages cleanly.
+        let head = repo.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let tag_msg = "릴리즈 v1.0 한글 태그";
+        repo.create_tag("v1.0-ko", &head, Some(tag_msg)).unwrap();
+        let raw_tag = repo.run_git(&["cat-file", "-p", "refs/tags/v1.0-ko"]).unwrap();
+        assert!(
+            raw_tag.contains(tag_msg),
+            "annotated tag must store exact UTF-8 Korean message: {raw_tag}"
+        );
+        let read_tag = repo
+            .run_git(&["for-each-ref", "--format=%(contents)", "refs/tags/v1.0-ko"])
+            .unwrap();
+        assert_eq!(read_tag.trim(), tag_msg);
+
+        std::fs::write(&file_path, "stash-change\n").unwrap();
+        let stash_msg = "임시 작업 한글 스태시";
+        repo.stash_push(Some(stash_msg), false).unwrap();
+        let stashes = repo.list_stashes().unwrap();
+        assert!(
+            stashes.iter().any(|s| s.message.contains(stash_msg)),
+            "stash must preserve UTF-8 Korean message under CP949 config: {stashes:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo.repo_path);
     }
 }
