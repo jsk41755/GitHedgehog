@@ -15,7 +15,10 @@ use gpui_kit::*;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+
+actions!(hedgehog, [QuitApp]);
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -164,6 +167,8 @@ fn report_startup_error(err: &str, log_path: Option<&Path>) {
     }
     #[cfg(target_os = "linux")]
     {
+        // `zenity --error` exits 0 on OK, 1 on Esc/window-close, 5 on timeout; only fall back to
+        // `kdialog` when `zenity` could not run or failed to display (not when user dismissed it).
         let shown = std::process::Command::new("zenity")
             .args([
                 "--error",
@@ -173,7 +178,7 @@ fn report_startup_error(err: &str, log_path: Option<&Path>) {
                 &msg,
             ])
             .status()
-            .is_ok_and(|s| s.success());
+            .is_ok_and(|s| matches!(s.code(), Some(0 | 1 | 5)));
         if !shown {
             let _ = std::process::Command::new("kdialog")
                 .args(["--title", "GitHedgehog Startup Error", "--error", &msg])
@@ -326,12 +331,20 @@ fn parse_cli_args() -> CliAction {
                 _ => {}
             }
         }
+        // Ignore macOS LaunchServices process serial number flag (`-psn_0_...`).
+        if cfg!(target_os = "macos") && arg.to_str().is_some_and(|s| s.starts_with("-psn_")) {
+            continue;
+        }
         if repo_arg.is_none() {
             let path = PathBuf::from(arg);
-            // Resolve file arguments to their parent directory (matching drag-and-drop), while
-            // preserving nonexistent paths so `restore_tabs` surfaces a clear error toast.
+            // Resolve file arguments to their parent directory (matching drag-and-drop), handling
+            // bare filenames like `README.md` whose `.parent()` is `Some("")` by falling back to CWD,
+            // while preserving nonexistent paths so `restore_tabs` surfaces a clear error toast.
             let target = if path.is_file() {
-                path.parent().map(Path::to_path_buf).unwrap_or(path)
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
             } else {
                 path
             };
@@ -368,6 +381,8 @@ fn main() {
         .init();
 
     let log_path_for_err = log_path.clone();
+    let exit_code = Arc::new(AtomicI32::new(0));
+    let exit_code_run = Arc::clone(&exit_code);
     gpui_kit::application()
         .with_assets(HedgehogAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -375,6 +390,46 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Light, None, cx);
             crate::theme::apply_tooltip_theme_colors(false, cx);
+
+            // Always flush pending preference writes on app quit (especially on macOS, where
+            // `[NSApp terminate:]` invokes `on_app_quit` and calls `exit(0)` without returning
+            // from `.run(...)`).
+            cx.on_app_quit(|_| async {
+                i18n::flush_prefs();
+            })
+            .detach();
+
+            type MainWindowSlot =
+                std::rc::Rc<std::cell::RefCell<Option<(AnyWindowHandle, WeakEntity<GitHedgehogApp>)>>>;
+            let main_window: MainWindowSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+
+            // Route macOS Cmd+Q and Menu Bar Quit through `request_window_close` so unsaved
+            // code-editor and 3-way merge-conflict drafts are protected instead of silently lost.
+            #[cfg(target_os = "macos")]
+            {
+                cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
+                cx.set_menus(vec![Menu {
+                    name: "GitHedgehog".into(),
+                    items: vec![MenuItem::action("Quit GitHedgehog", QuitApp)],
+                }]);
+            }
+            let main_window_for_quit = std::rc::Rc::clone(&main_window);
+            cx.on_action(move |_: &QuitApp, cx| {
+                let target = main_window_for_quit.borrow().clone();
+                if let Some((win_handle, weak_app)) = target
+                    && let Some(app_entity) = weak_app.upgrade()
+                {
+                    let can_quit = win_handle
+                        .update(cx, |_, window, cx| {
+                            app_entity.update(cx, |app, cx| app.request_window_close(window, cx))
+                        })
+                        .unwrap_or(true);
+                    if !can_quit {
+                        return;
+                    }
+                }
+                cx.quit();
+            });
 
             let bounds = Bounds::centered(None, size(px(1420.0), px(880.0)), cx);
             let options = WindowOptions {
@@ -387,20 +442,28 @@ fn main() {
 
             let repo_arg = initial_repo_arg.clone();
             let err_log_path = log_path_for_err.clone();
+            let main_window_for_open = std::rc::Rc::clone(&main_window);
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("GitHedgehog");
                 let app_entity = cx.new(|cx| GitHedgehogApp::new(repo_arg, window, cx));
+                *main_window_for_open.borrow_mut() = Some((window.window_handle(), app_entity.downgrade()));
                 let app_for_close = app_entity.clone();
                 window.on_window_should_close(cx, move |window, cx| {
                     app_for_close.update(cx, |app, cx| app.request_window_close(window, cx))
                 });
                 app_entity
             });
+            let exit_code_err = Arc::clone(&exit_code_run);
             cx.spawn(async move |cx| {
                 if let Err(err) = open_task.await {
                     report_startup_error(&err.to_string(), err_log_path.as_deref());
+                    exit_code_err.store(1, Ordering::SeqCst);
+                    i18n::flush_prefs();
                     // Quit explicitly because `QuitMode::LastWindowClosed` only fires when an
                     // opened window closes; without `quit()`, a failed startup hangs headlessly.
+                    #[cfg(target_os = "macos")]
+                    std::process::exit(1);
+                    #[cfg(not(target_os = "macos"))]
                     cx.update(|cx| cx.quit());
                 }
             })
@@ -410,6 +473,10 @@ fn main() {
         });
 
     i18n::flush_prefs();
+    let code = exit_code.load(Ordering::SeqCst);
+    if code != 0 {
+        std::process::exit(code);
+    }
 }
 
 #[cfg(test)]

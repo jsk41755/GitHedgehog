@@ -22,10 +22,14 @@ VersionInfoTextVersion={#MyAppVersion}
 VersionInfoProductName=GitHedgehog
 VersionInfoProductVersion={#MyAppNumericVersion}
 VersionInfoProductTextVersion={#MyAppVersion}
+AppCopyright=Copyright (C) 2026 GitHedgehog Contributors
+VersionInfoCopyright=Copyright (C) 2026 GitHedgehog Contributors
 AppPublisher=GitHedgehog Contributors
 AppPublisherURL=https://github.com/jsk41755/GitHedgehog
 AppSupportURL=https://github.com/jsk41755/GitHedgehog/issues
 AppUpdatesURL=https://github.com/jsk41755/GitHedgehog/releases
+; Windows 10 1809+ (build 17763) required by ConPTY (`CreatePseudoConsole`) and `icuuc.dll`.
+MinVersion=10.0.17763
 DefaultDirName={autopf}\GitHedgehog
 DefaultGroupName=GitHedgehog
 DisableProgramGroupPage=yes

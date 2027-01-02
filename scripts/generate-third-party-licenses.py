@@ -233,7 +233,11 @@ def main() -> int:
 
         pkg_dir = pathlib.Path(pkg["manifest_path"]).parent
         if not pkg_dir.is_dir():
-            continue
+            print(
+                f"Error: crate source directory missing for {name} {version}: {pkg_dir}",
+                file=sys.stderr,
+            )
+            return 1
         files = find_crate_license_files(pkg, pkg_dir)
         for path in files:
             try:

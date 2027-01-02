@@ -18,7 +18,7 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
     let head_changed = !repo.rebase_head_oid.is_empty()
         && (repo.summary.head_branch != repo.rebase_branch
             || repo.summary.head_oid.as_deref() != Some(repo.rebase_head_oid.as_str()));
-    let items = repo.rebase_items.clone();
+    let items = &repo.rebase_items;
     let len = items.len();
     let l = app.language;
     let paused = repo.summary.state == hedgehog_core::RepoState::Rebasing;
@@ -156,8 +156,12 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                     )),
                             )
                         })
-                        .children(items.into_iter().enumerate().map(|(idx, item)| {
-                            let subject = if item.action == RebaseAction::Reword { item.new_message.clone().unwrap_or(item.subject) } else { item.subject };
+                        .children(items.iter().enumerate().map(|(idx, item)| {
+                            let subject = if item.action == RebaseAction::Reword {
+                                item.new_message.clone().unwrap_or_else(|| item.subject.clone())
+                            } else {
+                                item.subject.clone()
+                            };
                             let edit_subject = subject.clone();
                             let action_bg = match item.action {
                                 RebaseAction::Pick => p.accent_teal,
@@ -242,7 +246,7 @@ pub fn render_rebase_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>
                                 .w(px(70.))
                                 .text_xs()
                                 .text_color(p.accent_teal)
-                                .child(item.short_oid),
+                                .child(item.short_oid.clone()),
                         )
                         .child(
                             div()

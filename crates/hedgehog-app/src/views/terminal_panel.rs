@@ -45,27 +45,31 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
     let active_term_weak = active_term.as_ref().map(Arc::downgrade);
     let last_size_atomic = Arc::clone(&repo.last_terminal_size);
     let resize_rt = Arc::clone(&app.runtime);
-    let lines: Arc<Vec<String>> = active_term.as_ref().map(|t| t.lines_arc()).unwrap_or_else(|| {
-        if active_starting {
-            let mut msg = vec![format!(
-                "{} ({active_cwd_display})...",
-                l.t("Starting shell in", "셸 시작 중")
-            )];
-            if active_pending_count > 0 {
-                msg.push(match l {
-                    crate::i18n::AppLanguage::En => {
-                        format!("Queued {active_pending_count} command(s) for this worktree...")
-                    }
-                    crate::i18n::AppLanguage::Ko => {
-                        format!("이 작업 트리에 명령 {active_pending_count}개 실행 대기 중...")
-                    }
-                });
+    let (lines, widest_line) = active_term
+        .as_ref()
+        .map(|t| t.lines_arc_with_widest())
+        .unwrap_or_else(|| {
+            if active_starting {
+                let mut msg = vec![format!(
+                    "{} ({active_cwd_display})...",
+                    l.t("Starting shell in", "셸 시작 중")
+                )];
+                if active_pending_count > 0 {
+                    msg.push(match l {
+                        crate::i18n::AppLanguage::En => {
+                            format!("Queued {active_pending_count} command(s) for this worktree...")
+                        }
+                        crate::i18n::AppLanguage::Ko => {
+                            format!("이 작업 트리에 명령 {active_pending_count}개 실행 대기 중...")
+                        }
+                    });
+                }
+                let w = (!msg.is_empty()).then_some(0);
+                (Arc::new(msg), w)
+            } else {
+                (Arc::new(Vec::new()), None)
             }
-            Arc::new(msg)
-        } else {
-            Arc::new(Vec::new())
-        }
-    });
+        });
     let line_count = lines.len();
     let scroll_handle = repo.terminal_scroll_handle.clone();
     let mono_font = cx.global::<Theme>().mono_font_family.clone();
@@ -114,6 +118,7 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 title
                             };
                             h_flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .rounded_md()
                                 .bg(if active {
@@ -146,18 +151,26 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                 )
                         }))
                         .child(
-                            Button::new("term-new")
-                                .ghost()
-                                .xsmall()
-                                .label(l.t("+ Shell", "+ 셸 추가"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let num = this.active_repo().map(|r| r.terminals.len() + 1).unwrap_or(1);
-                                    this.spawn_terminal_session(format!("shell-{num}"), repo_cwd.clone(), cx);
-                                })),
+                            div().flex_shrink_0().child(
+                                Button::new("term-new")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(l.t("+ Shell", "+ 셸 추가"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let num =
+                                            this.active_repo().map(|r| r.terminals.len() + 1).unwrap_or(1);
+                                        this.spawn_terminal_session(
+                                            format!("shell-{num}"),
+                                            repo_cwd.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            ),
                         ),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_1()
                         .child(quick_cmd_btn("qc-st", "git status", cx))
                         .child(quick_cmd_btn("qc-br", "git branch -vv", cx))
@@ -269,8 +282,8 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                                     .cloned()
                                     .unwrap_or_else(|| " ".to_string());
                                 div()
-                                    .w_full()
                                     .h(px(17.))
+                                    .pr_4()
                                     .font_family(font.clone())
                                     .text_xs()
                                     .text_color(rgb(0xD6E2F5))
@@ -281,6 +294,7 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                     })
                     .track_scroll(&scroll_handle)
                     .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .with_width_from_item(widest_line)
                     .size_full(),
                 ),
         )

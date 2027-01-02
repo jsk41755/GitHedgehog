@@ -361,8 +361,16 @@ impl EditorDraft {
         {
             return dirty;
         }
-        let text = self.input.read(cx).value();
-        let dirty = !edited_matches_original(&self.original, self.preserve_crlf, self.crlf_count, &text);
+        // Zero-copy streaming comparison against the textarea's Rope chunks (avoids copying the
+        // entire file into a fresh String on every single keystroke).
+        let rope = self.input.read(cx).text();
+        let dirty = !edited_matches_original_chunks(
+            &self.original,
+            self.preserve_crlf,
+            self.crlf_count,
+            rope.len(),
+            rope.chunks(),
+        );
         self.cached_dirty.set(Some((self.edit_version, dirty)));
         dirty
     }
@@ -383,41 +391,85 @@ fn analyze_crlf(s: &str) -> (bool, usize) {
     (crlf_count > 0, crlf_count)
 }
 
-/// Zero-allocation check comparing `edited` against `original` under pure-CRLF normalization.
-fn edited_matches_original(original: &str, preserve_crlf: bool, crlf_count: usize, edited: &str) -> bool {
-    if !preserve_crlf {
-        return edited == original;
-    }
+/// Zero-allocation streaming check comparing chunked edited text (e.g. `ropey::Rope::chunks()`)
+/// against `original` under pure-CRLF normalization, handling `\r\n` split across chunk boundaries.
+fn edited_matches_original_chunks<'a>(
+    original: &str,
+    preserve_crlf: bool,
+    crlf_count: usize,
+    edited_len: usize,
+    chunks: impl Iterator<Item = &'a str>,
+) -> bool {
     let orig_bytes = original.as_bytes();
-    let edit_bytes = edited.as_bytes();
-    if edit_bytes.len() > orig_bytes.len() || edit_bytes.len().saturating_add(crlf_count) < orig_bytes.len() {
+    if !preserve_crlf {
+        if edited_len != orig_bytes.len() {
+            return false;
+        }
+        let mut oi = 0usize;
+        for chunk in chunks {
+            let cb = chunk.as_bytes();
+            if oi + cb.len() > orig_bytes.len() || &orig_bytes[oi..oi + cb.len()] != cb {
+                return false;
+            }
+            oi += cb.len();
+        }
+        return oi == orig_bytes.len();
+    }
+    if edited_len > orig_bytes.len() || edited_len.saturating_add(crlf_count) < orig_bytes.len() {
         return false;
     }
     let mut oi = 0usize;
-    let mut ei = 0usize;
-    while ei < edit_bytes.len() {
-        let eb = edit_bytes[ei];
-        if eb == b'\n' {
-            if oi + 1 >= orig_bytes.len() || orig_bytes[oi] != b'\r' || orig_bytes[oi + 1] != b'\n' {
-                return false;
+    let mut pending_cr = false;
+    for chunk in chunks {
+        for &eb in chunk.as_bytes() {
+            if pending_cr {
+                pending_cr = false;
+                if eb == b'\n' {
+                    if oi + 1 >= orig_bytes.len() || orig_bytes[oi] != b'\r' || orig_bytes[oi + 1] != b'\n' {
+                        return false;
+                    }
+                    oi += 2;
+                    continue;
+                }
+                if oi >= orig_bytes.len() || orig_bytes[oi] != b'\r' {
+                    return false;
+                }
+                oi += 1;
             }
-            oi += 2;
-            ei += 1;
-        } else if eb == b'\r' && ei + 1 < edit_bytes.len() && edit_bytes[ei + 1] == b'\n' {
-            if oi + 1 >= orig_bytes.len() || orig_bytes[oi] != b'\r' || orig_bytes[oi + 1] != b'\n' {
-                return false;
+            if eb == b'\r' {
+                pending_cr = true;
+            } else if eb == b'\n' {
+                if oi + 1 >= orig_bytes.len() || orig_bytes[oi] != b'\r' || orig_bytes[oi + 1] != b'\n' {
+                    return false;
+                }
+                oi += 2;
+            } else {
+                if oi >= orig_bytes.len() || orig_bytes[oi] != eb {
+                    return false;
+                }
+                oi += 1;
             }
-            oi += 2;
-            ei += 2;
-        } else {
-            if oi >= orig_bytes.len() || orig_bytes[oi] != eb {
-                return false;
-            }
-            oi += 1;
-            ei += 1;
         }
     }
+    if pending_cr {
+        if oi >= orig_bytes.len() || orig_bytes[oi] != b'\r' {
+            return false;
+        }
+        oi += 1;
+    }
     oi == orig_bytes.len()
+}
+
+/// Zero-allocation check comparing `edited` against `original` under pure-CRLF normalization.
+#[cfg(test)]
+fn edited_matches_original(original: &str, preserve_crlf: bool, crlf_count: usize, edited: &str) -> bool {
+    edited_matches_original_chunks(
+        original,
+        preserve_crlf,
+        crlf_count,
+        edited.len(),
+        std::iter::once(edited),
+    )
 }
 
 fn normalize_to_crlf(edited: &str) -> String {
@@ -506,8 +558,11 @@ pub struct OpenRepoTab {
 
     pub active_conflict: Option<ConflictFile>,
     conflict_drafts: std::collections::HashMap<String, ConflictFile>,
+    saving_conflict_paths: std::collections::HashSet<String>,
     conflict_request: uuid::Uuid,
     pub conflict_output_lines: Arc<Vec<String>>,
+    pub conflict_output_widest: Option<usize>,
+    pub conflict_output_scroll_handle: UniformListScrollHandle,
     pub rebase_onto: String,
     pub rebase_branch: Option<String>,
     pub rebase_head_oid: String,
@@ -895,8 +950,11 @@ impl OpenRepoTab {
             diff_request: uuid::Uuid::nil(),
             active_conflict: None,
             conflict_drafts: std::collections::HashMap::new(),
+            saving_conflict_paths: std::collections::HashSet::new(),
             conflict_request: uuid::Uuid::nil(),
             conflict_output_lines: Arc::new(Vec::new()),
+            conflict_output_widest: None,
+            conflict_output_scroll_handle: UniformListScrollHandle::new(),
             rebase_onto: String::new(),
             rebase_branch: None,
             rebase_head_oid: String::new(),
@@ -1032,13 +1090,20 @@ impl OpenRepoTab {
     }
 
     pub fn unsaved_editor_count(&self, cx: &App) -> usize {
-        let dirty_drafts = self.drafts.values().filter(|draft| draft.is_dirty(cx)).count();
+        let dirty_drafts = self
+            .drafts
+            .iter()
+            .filter(|(path, draft)| draft.is_dirty(cx) || self.saving_editor_paths.contains(*path))
+            .count();
         let mut dirty_conflicts: std::collections::HashSet<&str> = self
             .conflict_drafts
             .iter()
-            .filter(|(_, cf)| conflict_has_unsaved_edits(cf))
+            .filter(|(p, cf)| conflict_has_unsaved_edits(cf) || self.saving_conflict_paths.contains(*p))
             .map(|(p, _)| p.as_str())
             .collect();
+        for p in &self.saving_conflict_paths {
+            dirty_conflicts.insert(p.as_str());
+        }
         if let Some(cf) = self
             .active_conflict
             .as_ref()
@@ -1047,6 +1112,34 @@ impl OpenRepoTab {
             dirty_conflicts.insert(cf.path.as_str());
         }
         dirty_drafts + dirty_conflicts.len()
+    }
+
+    pub fn is_saving_active_conflict(&self) -> bool {
+        self.active_conflict
+            .as_ref()
+            .is_some_and(|cf| self.saving_conflict_paths.contains(&cf.path))
+    }
+
+    pub fn is_path_dirty_draft(&self, path: &str, cx: &App) -> bool {
+        self.saving_editor_paths.contains(path) || self.drafts.get(path).is_some_and(|d| d.is_dirty(cx))
+    }
+
+    /// Returns dirty/saving editor draft paths that are no longer listed in `git status`
+    /// (e.g. externally committed/reverted while the user had another file selected), ensuring
+    /// unsaved drafts are always reachable from File Status and never become "ghost" blockers.
+    pub fn orphaned_dirty_draft_paths(&self, cx: &App) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .drafts
+            .iter()
+            .filter(|(path, draft)| draft.is_dirty(cx) || self.saving_editor_paths.contains(*path))
+            .filter(|(path, _)| {
+                !self.status.unstaged.iter().any(|f| &f.path == *path)
+                    && !self.status.staged.iter().any(|f| &f.path == *path)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        out.sort();
+        out
     }
 
     pub fn set_active_file_diff(&mut self, diff: Option<FileDiff>) {
@@ -1189,12 +1282,24 @@ impl OpenRepoTab {
     }
 
     pub fn rebuild_conflict_preview(&mut self) {
-        self.conflict_output_lines = Arc::new(
-            self.active_conflict
-                .as_ref()
-                .map(|cf| cf.render_output().lines().map(str::to_string).collect())
-                .unwrap_or_default(),
-        );
+        let lines: Vec<String> = self
+            .active_conflict
+            .as_ref()
+            .map(|cf| cf.render_output().lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        self.conflict_output_widest = lines
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, line)| crate::views::diff_viewer::display_width_cols(line))
+            .map(|(i, _)| i);
+        self.conflict_output_lines = Arc::new(lines);
+    }
+
+    pub fn clear_conflict_preview(&mut self) {
+        self.conflict_output_lines = Arc::new(Vec::new());
+        self.conflict_output_widest = None;
+        self.conflict_output_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
     }
 
     /// Prunes clean/unmodified conflict editor state after a background refresh reports no active
@@ -1207,7 +1312,7 @@ impl OpenRepoTab {
             &mut self.active_conflict,
             &mut self.conflict_drafts,
         ) {
-            self.conflict_output_lines = Arc::new(Vec::new());
+            self.clear_conflict_preview();
             if self.workspace_view == WorkspaceView::MergeConflict {
                 self.workspace_view = WorkspaceView::FileStatus;
             }
@@ -1351,7 +1456,9 @@ impl OpenRepoTab {
     }
 
     fn retain_unsaved_drafts(&mut self, cx: &App) {
-        self.drafts.retain(|_, draft| draft.is_dirty(cx));
+        let saving = &self.saving_editor_paths;
+        self.drafts
+            .retain(|path, draft| draft.is_dirty(cx) || saving.contains(path));
     }
 
     pub fn selected_commit(&self) -> Option<&Arc<CommitNode>> {
@@ -3050,7 +3157,7 @@ impl GitHedgehogApp {
             return;
         }
 
-        if !mods.secondary(cx) || mods.alt {
+        if !mods.secondary(cx) || mods.alt || self.commit_context_menu.is_some() {
             return;
         }
 
@@ -3064,15 +3171,24 @@ impl GitHedgehogApp {
             }
             "s" if !mods.shift
                 && self.modal == ModalKind::None
-                && self.active_main_tab == MainTab::Repository
-                && self.active_repo().is_some_and(|r| {
+                && self.active_main_tab == MainTab::Repository =>
+            {
+                if self.active_repo().is_some_and(|r| {
                     r.workspace_view == WorkspaceView::FileStatus
                         && r.diff_mode == DiffViewMode::Editor
                         && r.active_editor_status(cx)
                             .is_some_and(|(_, is_dirty, is_saving)| is_dirty && !is_saving)
-                }) =>
-            {
-                self.save_editor_file(cx);
+                }) {
+                    self.save_editor_file(cx);
+                } else if self.active_repo().is_some_and(|r| {
+                    r.workspace_view == WorkspaceView::MergeConflict
+                        && !r.is_saving_active_conflict()
+                        && r.active_conflict
+                            .as_ref()
+                            .is_some_and(|cf| cf.unresolved_count() == 0)
+                }) {
+                    self.save_and_mark_resolved(cx);
+                }
             }
             "`" if !mods.shift
                 && self.modal == ModalKind::None
@@ -4480,6 +4596,34 @@ impl GitHedgehogApp {
         cx.notify();
     }
 
+    /// Reopens an existing in-memory dirty draft (including one whose file left `git status`)
+    /// directly in the built-in Code Editor so the user can inspect, save, or discard it.
+    pub fn open_editor_draft_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo_mut() else {
+            return;
+        };
+        if !repo.drafts.contains_key(&path) {
+            return;
+        }
+        repo.workspace_view = WorkspaceView::FileStatus;
+        repo.diff_mode = DiffViewMode::Editor;
+        repo.file_request = uuid::Uuid::new_v4();
+        repo.loading_file = false;
+        repo.active_diff_staged = false;
+        repo.active_diff_untracked = false;
+        repo.invalidate_blame();
+        repo.set_active_file_diff(Some(FileDiff {
+            path,
+            old_path: None,
+            header_lines: Vec::new(),
+            is_binary: false,
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+        }));
+        cx.notify();
+    }
+
     pub fn save_editor_file(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo_mut() else {
             return;
@@ -4547,9 +4691,8 @@ impl GitHedgehogApp {
                                 repo.loading_file = false;
                                 repo.invalidate_blame();
                                 if let Some(diff) = updated_diff
-                                    && (!repo.active_diff_staged || !diff.hunks.is_empty())
+                                    && !repo.active_diff_staged
                                 {
-                                    repo.active_diff_staged = false;
                                     repo.set_active_file_diff(Some(diff));
                                 }
                             }
@@ -7074,17 +7217,22 @@ impl GitHedgehogApp {
     }
 
     pub fn save_and_mark_resolved(&mut self, cx: &mut Context<Self>) {
-        let Some((unresolved, path, repo_root, engine, cf)) = self.active_repo().and_then(|repo| {
-            repo.active_conflict.as_ref().map(|cf| {
-                (
+        let Some((unresolved, path, repo_root, engine, cf, saved_output)) =
+            self.active_repo_mut().and_then(|repo| {
+                let cf = repo.active_conflict.as_ref()?;
+                if repo.saving_conflict_paths.contains(&cf.path) {
+                    return None;
+                }
+                Some((
                     cf.unresolved_count(),
                     cf.path.clone(),
                     repo.engine.repo_path.clone(),
                     repo.engine.clone(),
                     cf.clone(),
-                )
+                    cf.render_output(),
+                ))
             })
-        }) else {
+        else {
             return;
         };
         if unresolved > 0 {
@@ -7094,6 +7242,9 @@ impl GitHedgehogApp {
                 cx,
             );
             return;
+        }
+        if let Some(repo) = self.active_repo_mut() {
+            repo.saving_conflict_paths.insert(path.clone());
         }
         self.begin_busy(
             self.language
@@ -7113,6 +7264,13 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
+                if let Some(repo) = app
+                    .open_repos
+                    .iter_mut()
+                    .find(|r| r.engine.repo_path == repo_root)
+                {
+                    repo.saving_conflict_paths.remove(&path);
+                }
                 match res {
                     Ok(Ok(())) => {
                         if let Some(repo) = app
@@ -7120,12 +7278,19 @@ impl GitHedgehogApp {
                             .iter_mut()
                             .find(|r| r.engine.repo_path == repo_root)
                         {
-                            repo.conflict_drafts.remove(&path);
-                            repo.drafts.remove(&path);
-                            if repo.active_conflict.as_ref().is_some_and(|c| c.path == path) {
-                                repo.active_conflict = None;
-                                repo.conflict_output_lines = Arc::new(Vec::new());
-                                repo.workspace_view = WorkspaceView::FileStatus;
+                            let unchanged = repo
+                                .active_conflict
+                                .as_ref()
+                                .filter(|c| c.path == path)
+                                .is_none_or(|c| c.render_output() == saved_output);
+                            if unchanged {
+                                repo.conflict_drafts.remove(&path);
+                                repo.drafts.remove(&path);
+                                if repo.active_conflict.as_ref().is_some_and(|c| c.path == path) {
+                                    repo.active_conflict = None;
+                                    repo.clear_conflict_preview();
+                                    repo.workspace_view = WorkspaceView::FileStatus;
+                                }
                             }
                         }
                         app.refresh_working_tree_by_path(&repo_root, cx);
@@ -9112,14 +9277,14 @@ fn default_folder_hint() -> String {
 }
 
 fn is_unsafe_init_directory(path: &std::path::Path) -> bool {
-    if path.parent().is_none() {
+    let norm = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let p_norm = norm(path);
+    if path.parent().is_none() || p_norm.parent().is_none() {
         return true;
     }
     let Some(home) = user_home_dir() else {
         return false;
     };
-    let norm = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let p_norm = norm(path);
     let h_norm = norm(&home);
     #[cfg(target_os = "windows")]
     {

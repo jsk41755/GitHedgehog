@@ -20,7 +20,7 @@ pub struct DiffRowIndex {
     pub max_right_cols: usize,
 }
 
-fn display_width_cols(text: &str) -> usize {
+pub(crate) fn display_width_cols(text: &str) -> usize {
     let text = text.strip_suffix('\r').unwrap_or(text);
     let bounded = if text.len() > MAX_PREVIEW_BYTES {
         &text[..text.floor_char_boundary(MAX_PREVIEW_BYTES)]
@@ -319,7 +319,18 @@ pub fn render_diff_rows(
     }
     let starts = Arc::clone(&index.starts);
     let count = index.count;
-    let measure_item = (count > 0).then_some(if split {
+    if count == 0 {
+        return div()
+            .p_4()
+            .text_xs()
+            .text_color(p.text_muted)
+            .child(l.t(
+                "No textual diff lines (e.g. file mode change, pure rename, or empty file).",
+                "텍스트 변경 줄이 없습니다 (권한 변경, 순수 이름 변경 또는 빈 파일).",
+            ))
+            .into_any_element();
+    }
+    let measure_item = Some(if split {
         index.widest_line.unwrap_or(index.widest)
     } else {
         index.widest

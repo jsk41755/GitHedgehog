@@ -222,7 +222,9 @@ jobs:
               }
             }
             python scripts\prepare-release-readme.py --verify-dir $dest
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) {
+              throw "Packaged README verification failed (exit=$LASTEXITCODE)"
+            }
             $exe = Join-Path $dest "git-hedgehog.exe"
             if ($env:WIN_IS_SIGNED -eq "true") {
               foreach ($binToVerify in @($exe, (Join-Path $dest "unins000.exe"))) {
@@ -343,6 +345,7 @@ jobs:
       - name: Package Linux Tarball & Debian (.deb) package
         shell: bash
         run: |
+          set -euo pipefail
           VER="${{ needs.prepare.outputs.version }}"
           CLEAN_VER="${{ needs.prepare.outputs.clean_version }}"
           OS_SLUG="ubuntu-${{ matrix.ubuntu }}"
@@ -384,9 +387,9 @@ jobs:
           install -m 0644 dist/README.md "${DEB_ROOT}/usr/share/doc/git-hedgehog/README.md"
           python3 scripts/prepare-release-readme.py --verify-dir "${DEB_ROOT}/usr/share/doc/git-hedgehog"
           INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | cut -f1)"
-          GLIBC_VER="$(ldd --version | head -n1 | grep -oE '[0-9]+\.[0-9]+$' | head -n1)"
-          if [[ -z "${GLIBC_VER}" ]]; then
-            echo "::error::Could not detect build host glibc version for DEBIAN/control"
+          GLIBC_VER="$(getconf GNU_LIBC_VERSION | awk '{print $2}')"
+          if [[ -z "${GLIBC_VER}" || ! "${GLIBC_VER}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Could not detect build host glibc version for DEBIAN/control (got '${GLIBC_VER}')"
             exit 1
           fi
           cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
@@ -563,9 +566,9 @@ jobs:
           if [[ -n "$MACOS_CERT_P12_BASE64" && -n "$MACOS_SIGNING_IDENTITY" ]]; then
             KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
             CERT_P12="$RUNNER_TEMP/cert.p12"
-            # Ephemeral keychain password works even when the `.p12` bundle itself has an empty password.
+            # Use an ephemeral keychain password independent of the certificate bundle password.
             KEYCHAIN_PASS="$(openssl rand -hex 24)"
-            echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_P12"
+            printf '%s' "$MACOS_CERT_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$CERT_P12"
             security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
             security set-keychain-settings -lut 21600 "$KEYCHAIN"
             security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
@@ -615,7 +618,11 @@ jobs:
                   --team-id "$APPLE_TEAM_ID" \
                   --password "$APPLE_APP_SPECIFIC_PASSWORD" \
                   --wait \
-                  --output-format json > "$NOTARY_JSON"
+                  --output-format json > "$NOTARY_JSON" || {
+                    echo "::error::xcrun notarytool submit failed for ${ARCH}"
+                    cat "$NOTARY_JSON" >&2 || true
+                    exit 1
+                  }
                 NOTARY_STATUS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status",""))' "$NOTARY_JSON")"
                 NOTARY_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("id",""))' "$NOTARY_JSON")"
                 if [[ "$NOTARY_STATUS" != "Accepted" ]]; then
@@ -628,7 +635,20 @@ jobs:
                   fi
                   exit 1
                 fi
-                xcrun stapler staple "$APP"
+                # Retry stapling briefly to absorb Apple CloudKit ticket propagation lag (Error 65).
+                STAPLED="false"
+                for attempt in 1 2 3 4 5 6; do
+                  if xcrun stapler staple "$APP"; then
+                    STAPLED="true"
+                    break
+                  fi
+                  echo "::warning::xcrun stapler staple attempt ${attempt}/6 failed for ${ARCH}; retrying in 15s..."
+                  sleep 15
+                done
+                if [[ "$STAPLED" != "true" ]]; then
+                  echo "::error::xcrun stapler staple failed after 6 attempts for ${ARCH}"
+                  exit 1
+                fi
                 IS_NOTARIZED="true"
                 rm -f "$ZIP_OUT"
                 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
@@ -756,20 +776,37 @@ jobs:
             exit 1
           fi
           pushd release-assets >/dev/null
-          sha256sum * > SHA256SUMS.txt
+          EXPECTED_ASSETS=(
+            "GitHedgehog-${VER}-windows-x86_64-setup.exe"
+            "git-hedgehog_${CLEAN_VER}_ubuntu-24.04_amd64.deb"
+            "GitHedgehog-${VER}-ubuntu-24.04-x86_64.tar.gz"
+            "git-hedgehog_${CLEAN_VER}_ubuntu-22.04_amd64.deb"
+            "GitHedgehog-${VER}-ubuntu-22.04-x86_64.tar.gz"
+            "GitHedgehog-${VER}-macos-arm64.zip"
+            "GitHedgehog-${VER}-macos-x86_64.zip"
+          )
+          for asset in "${EXPECTED_ASSETS[@]}"; do
+            if [[ ! -s "$asset" ]]; then
+              echo "::error::Missing or empty expected release artifact: ${asset}"
+              ls -la >&2
+              exit 1
+            fi
+          done
+          sha256sum "${EXPECTED_ASSETS[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
           HAS_GPG_SIGS="false"
           if [[ -n "$GPG_KEY" ]]; then
-            # Isolate imported GPG private key and gpg-agent inside an ephemeral GNUPGHOME wiped
+            # Isolate imported GPG private key and daemons inside an ephemeral GNUPGHOME wiped
             # completely before the third-party GitHub Release action runs.
-            export GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/gnupg.XXXXXX")"
+            GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/gnupg.XXXXXX")"
+            export GNUPGHOME
             chmod 700 "$GNUPGHOME"
             echo "allow-loopback-pinentry" > "$GNUPGHOME/gpg-agent.conf"
             KEY_FILE="$(mktemp "$RUNNER_TEMP/gpg-key.XXXXXX")"
             PASS_FILE="$(mktemp "$RUNNER_TEMP/gpg-pass.XXXXXX")"
             chmod 600 "$KEY_FILE" "$PASS_FILE"
-            trap 'gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME" "$KEY_FILE" "$PASS_FILE"' EXIT
+            trap 'gpgconf --kill all >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME" "$KEY_FILE" "$PASS_FILE"' EXIT
             printf '%s\n' "$GPG_KEY" > "$KEY_FILE"
             if [[ -n "$GPG_PASS" ]]; then
               printf '%s' "$GPG_PASS" > "$PASS_FILE"

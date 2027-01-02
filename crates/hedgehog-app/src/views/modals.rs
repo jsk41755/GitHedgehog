@@ -1873,7 +1873,7 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
     let p = app.palette;
     let l = app.language;
     let mono_font = cx.global::<Theme>().mono_font_family.clone();
-    let Some(preview) = app.stash_preview.clone() else {
+    let Some(preview) = app.stash_preview.as_ref() else {
         return div().into_any_element();
     };
     let stash_idx = preview.index;
@@ -1961,13 +1961,13 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                         .child(l.t("Loading stash diff...", "스태시 Diff를 불러오는 중...")),
                 )
                 .into_any_element()
-        } else if let Some(err) = preview.error {
+        } else if let Some(ref err) = preview.error {
             div()
                 .flex_1()
                 .p_4()
                 .text_xs()
                 .text_color(p.accent_red)
-                .child(err)
+                .child(err.clone())
                 .into_any_element()
         } else if preview.files.is_empty() {
             div()
@@ -2056,84 +2056,96 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                         .bg(p.bg_base)
                         .overflow_hidden()
                         .child(match active_diff {
-                            Some(diff) if diff.is_binary => div()
-                                .p_4()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child(l.t("Binary file changed.", "바이너리 파일이 변경되었습니다."))
-                                .into_any_element(),
-                            Some(diff) => {
-                                let starts = Arc::clone(&active_index.starts);
-                                let count = active_index.count;
-                                let widest = active_index.widest;
-                                let diff_arc = diff;
-                                uniform_list("sp-diff-rows", count, move |range, _, _| {
-                                    let diff = Arc::clone(&diff_arc);
-                                    let starts = Arc::clone(&starts);
-                                    let font = mono_font.clone();
-                                    range
-                                        .filter_map(|row| {
-                                            let hunk_idx =
-                                                starts.partition_point(|s| *s <= row).checked_sub(1)?;
-                                            let hunk = diff.hunks.get(hunk_idx)?;
-                                            let offset = row - starts[hunk_idx];
-                                            if offset == 0 {
-                                                return Some(
-                                                    div()
-                                                        .h(px(22.))
-                                                        .px_2()
-                                                        .bg(p.bg_surface)
-                                                        .font_family(font.clone())
-                                                        .text_xs()
-                                                        .text_color(p.accent_blue)
-                                                        .whitespace_nowrap()
-                                                        .child(hunk.header.clone())
-                                                        .into_any_element(),
-                                                );
-                                            }
-                                            let line = hunk.lines.get(offset - 1)?;
-                                            let (bg, sign, sign_col) = match line.kind {
-                                                DiffLineKind::Added => (p.diff_add_bg, "+", p.accent_green),
-                                                DiffLineKind::Removed => (p.diff_del_bg, "-", p.accent_red),
-                                                DiffLineKind::Context => (p.bg_base, " ", p.text_muted),
-                                            };
-                                            Some(
-                                                h_flex()
-                                                    .h(px(21.))
+                        Some(diff) if diff.is_binary => div()
+                            .p_4()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(l.t("Binary file changed.", "바이너리 파일이 변경되었습니다."))
+                            .into_any_element(),
+                        Some(_diff) if active_index.count == 0 => div()
+                            .p_4()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(l.t(
+                                "No textual diff lines (e.g. file mode change, pure rename, or empty file).",
+                                "텍스트 변경 줄이 없습니다 (권한 변경, 순수 이름 변경 또는 빈 파일).",
+                            ))
+                            .into_any_element(),
+                        Some(diff) => {
+                            let starts = Arc::clone(&active_index.starts);
+                            let count = active_index.count;
+                            let widest = active_index.widest;
+                            let diff_arc = diff;
+                            uniform_list("sp-diff-rows", count, move |range, _, _| {
+                                let diff = Arc::clone(&diff_arc);
+                                let starts = Arc::clone(&starts);
+                                let font = mono_font.clone();
+                                range
+                                    .filter_map(|row| {
+                                        let hunk_idx =
+                                            starts.partition_point(|s| *s <= row).checked_sub(1)?;
+                                        let hunk = diff.hunks.get(hunk_idx)?;
+                                        let offset = row - starts[hunk_idx];
+                                        if offset == 0 {
+                                            return Some(
+                                                div()
+                                                    .h(px(22.))
                                                     .px_2()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .bg(bg)
+                                                    .bg(p.bg_surface)
                                                     .font_family(font.clone())
                                                     .text_xs()
-                                                    .child(
-                                                        div()
-                                                            .w(px(12.))
-                                                            .flex_shrink_0()
-                                                            .text_color(sign_col)
-                                                            .child(sign),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .whitespace_nowrap()
-                                                            .text_color(p.text_primary)
-                                                            .child(crate::views::diff_viewer::preview_text(
-                                                                &line.content,
-                                                            )),
-                                                    )
+                                                    .text_color(p.accent_blue)
+                                                    .whitespace_nowrap()
+                                                    .child(crate::views::diff_viewer::preview_text(
+                                                        &hunk.header,
+                                                    ))
                                                     .into_any_element(),
-                                            )
-                                        })
-                                        .collect()
-                                })
-                                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                                .with_width_from_item((count > 0).then_some(widest))
-                                .track_scroll(&scroll_handle)
-                                .size_full()
-                                .into_any_element()
-                            }
-                            None => div().into_any_element(),
-                        }),
+                                            );
+                                        }
+                                        let line = hunk.lines.get(offset - 1)?;
+                                        let (bg, sign, sign_col) = match line.kind {
+                                            DiffLineKind::Added => (p.diff_add_bg, "+", p.accent_green),
+                                            DiffLineKind::Removed => (p.diff_del_bg, "-", p.accent_red),
+                                            DiffLineKind::Context => (p.bg_base, " ", p.text_muted),
+                                        };
+                                        Some(
+                                            h_flex()
+                                                .h(px(22.))
+                                                .px_2()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .bg(bg)
+                                                .font_family(font.clone())
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .w(px(12.))
+                                                        .flex_shrink_0()
+                                                        .text_color(sign_col)
+                                                        .child(sign),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .whitespace_nowrap()
+                                                        .pr_4()
+                                                        .text_color(p.text_primary)
+                                                        .child(crate::views::diff_viewer::preview_text(
+                                                            &line.content,
+                                                        )),
+                                                )
+                                                .into_any_element(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                            .with_width_from_item(Some(widest))
+                            .track_scroll(&scroll_handle)
+                            .size_full()
+                            .into_any_element()
+                        }
+                        None => div().into_any_element(),
+                    }),
                 )
                 .into_any_element()
         })

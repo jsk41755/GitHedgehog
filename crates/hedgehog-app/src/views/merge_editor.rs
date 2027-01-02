@@ -44,7 +44,10 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
 
     let unresolved = cf.unresolved_count();
     let total = cf.total_conflicts();
+    let saving_conflict = repo.is_saving_active_conflict();
     let output_lines: Arc<Vec<String>> = Arc::clone(&repo.conflict_output_lines);
+    let output_widest = repo.conflict_output_widest;
+    let output_scroll = repo.conflict_output_scroll_handle.clone();
     let output_count = output_lines.len();
     let mono_font = cx.global::<Theme>().mono_font_family.clone();
     let mono_preview = mono_font.clone();
@@ -152,8 +155,12 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                             Button::new("merge-save-resolved")
                                 .primary()
                                 .xsmall()
-                                .disabled(unresolved > 0)
-                                .label(l.t("Save & Mark Resolved", "저장 및 해결 완료"))
+                                .disabled(unresolved > 0 || saving_conflict)
+                                .label(if saving_conflict {
+                                    l.t("Saving...", "저장 중...")
+                                } else {
+                                    l.t("Save & Mark Resolved", "저장 및 해결 완료")
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_and_mark_resolved(cx);
                                 })),
@@ -444,12 +451,13 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                         let text = lines
                                             .get(i)
                                             .filter(|s| !s.is_empty())
-                                            .cloned()
+                                            .map(|s| crate::views::diff_viewer::preview_text(s))
                                             .unwrap_or_else(|| " ".to_string());
                                         h_flex()
-                                            .w_full()
+                                            .flex_shrink_0()
                                             .h(px(18.))
                                             .gap_2()
+                                            .pr_4()
                                             .text_xs()
                                             .child(
                                                 div()
@@ -461,8 +469,6 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                             )
                                             .child(
                                                 div()
-                                                    .flex_1()
-                                                    .min_w_0()
                                                     .font_family(font.clone())
                                                     .whitespace_nowrap()
                                                     .text_color(p.text_primary)
@@ -472,6 +478,8 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     .collect()
                             })
                             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                            .with_width_from_item(output_widest)
+                            .track_scroll(&output_scroll)
                             .size_full(),
                         ),
                 ),

@@ -266,7 +266,20 @@ fn save_prefs_to(path: &Path, prefs: &UserPreferences) {
         file.write_all(json.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)?;
+        for attempt in 0..8 {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if cfg!(target_os = "windows")
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)))
+                        && attempt + 1 < 8 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         Ok(())
     })();
     if let Err(e) = res {

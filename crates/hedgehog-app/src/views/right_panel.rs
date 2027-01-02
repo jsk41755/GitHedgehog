@@ -21,6 +21,7 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
     let repo_state = repo.summary.state;
     let staged = repo.status.staged.len();
     let unstaged = repo.status.unstaged.len();
+    let orphaned_drafts = repo.orphaned_dirty_draft_paths(cx);
     let amend = repo.amend_commit;
     let sign = repo.sign_commit;
     let can_commit = staged > 0 || amend;
@@ -249,7 +250,70 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                         }),
                                 )
                                 .child(file_list(unstaged, false, &view)),
-                        ),
+                        )
+                        // ORPHANED UNSAVED DRAFTS (keeps dirty drafts reachable after external status clear)
+                        .when(!orphaned_drafts.is_empty(), |col| {
+                            let view_drafts = view.clone();
+                            col.child(
+                                v_flex()
+                                    .flex_shrink_0()
+                                    .border_t_1()
+                                    .border_color(p.border)
+                                    .bg(p.bg_surface)
+                                    .child(
+                                        h_flex()
+                                            .h(px(26.))
+                                            .px_2p5()
+                                            .items_center()
+                                            .border_b_1()
+                                            .border_color(p.border_subtle)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(p.accent_amber)
+                                                    .child(format!(
+                                                        "{} ({})",
+                                                        l.t("Unsaved drafts", "미저장 초안"),
+                                                        orphaned_drafts.len()
+                                                    )),
+                                            ),
+                                    )
+                                    .children(orphaned_drafts.into_iter().enumerate().map(|(i, path)| {
+                                        let v = view_drafts.clone();
+                                        let p_open = path.clone();
+                                        h_flex()
+                                            .id(("fs-draft", i))
+                                            .w_full()
+                                            .h(px(25.))
+                                            .px_2()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .hover(|s| s.bg(p.bg_hover))
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                v.update(cx, |this, cx| {
+                                                    this.open_editor_draft_path(p_open.clone(), cx);
+                                                });
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.accent_amber)
+                                                    .child("●"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(p.text_primary)
+                                                    .child(path),
+                                            )
+                                    })),
+                            )
+                        }),
                 )
                 // RIGHT COLUMN: LIVE DIFF / CODE EDITOR / BLAME
                 .child(
@@ -372,6 +436,7 @@ fn file_list(count: usize, staged: bool, view: &Entity<GitHedgehogApp>) -> impl 
                     file,
                     staged,
                     active,
+                    repo.is_path_dirty_draft(&file.path, cx),
                     app.palette,
                     app.language,
                     &view,
@@ -391,6 +456,7 @@ fn render_file_row(
     file: &FileChange,
     staged: bool,
     active: bool,
+    has_unsaved_draft: bool,
     p: crate::theme::HedgehogPalette,
     l: crate::i18n::AppLanguage,
     view: &Entity<GitHedgehogApp>,
@@ -451,7 +517,16 @@ fn render_file_row(
                         .text_xs()
                         .text_color(p.text_primary)
                         .child(file.path.clone()),
-                ),
+                )
+                .when(has_unsaved_draft, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(p.accent_amber)
+                            .child("●"),
+                    )
+                }),
         )
         .child(
             h_flex()
