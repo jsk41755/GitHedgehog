@@ -405,13 +405,12 @@ fn main() {
 
             // Route macOS Cmd+Q and Menu Bar Quit through `request_window_close` so unsaved
             // code-editor and 3-way merge-conflict drafts are protected instead of silently lost.
-            #[cfg(target_os = "macos")]
-            {
+            // Use `if cfg!` so this block is always type-checked on Windows/Linux builds too.
+            if cfg!(target_os = "macos") {
                 cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
-                cx.set_menus(vec![Menu {
-                    name: "GitHedgehog".into(),
-                    items: vec![MenuItem::action("Quit GitHedgehog", QuitApp)],
-                }]);
+                cx.set_menus(vec![
+                    Menu::new("GitHedgehog").items(vec![MenuItem::action("Quit GitHedgehog", QuitApp)]),
+                ]);
             }
             let main_window_for_quit = std::rc::Rc::clone(&main_window);
             cx.on_action(move |_: &QuitApp, cx| {
@@ -461,10 +460,11 @@ fn main() {
                     i18n::flush_prefs();
                     // Quit explicitly because `QuitMode::LastWindowClosed` only fires when an
                     // opened window closes; without `quit()`, a failed startup hangs headlessly.
-                    #[cfg(target_os = "macos")]
-                    std::process::exit(1);
-                    #[cfg(not(target_os = "macos"))]
-                    cx.update(|cx| cx.quit());
+                    if cfg!(target_os = "macos") {
+                        std::process::exit(1);
+                    } else {
+                        cx.update(|cx| cx.quit());
+                    }
                 }
             })
             .detach();
