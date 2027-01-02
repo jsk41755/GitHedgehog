@@ -1142,6 +1142,27 @@ impl OpenRepoTab {
         out
     }
 
+    /// Returns dirty/saving 3-way merge-conflict draft paths that are no longer listed in
+    /// `status.conflicted` (e.g. after rebase/merge completion, abort, or external resolution),
+    /// keeping preserved conflict resolutions reachable from File Status.
+    pub fn orphaned_dirty_conflict_paths(&self) -> Vec<String> {
+        let mut paths = std::collections::BTreeSet::new();
+        for (path, cf) in &self.conflict_drafts {
+            if conflict_has_unsaved_edits(cf) || self.saving_conflict_paths.contains(path) {
+                paths.insert(path.clone());
+            }
+        }
+        if let Some(cf) = self.active_conflict.as_ref()
+            && (conflict_has_unsaved_edits(cf) || self.saving_conflict_paths.contains(&cf.path))
+        {
+            paths.insert(cf.path.clone());
+        }
+        paths
+            .into_iter()
+            .filter(|path| !self.status.conflicted.iter().any(|f| &f.path == path))
+            .collect()
+    }
+
     pub fn set_active_file_diff(&mut self, diff: Option<FileDiff>) {
         self.active_diff_index = diff
             .as_ref()
@@ -1317,6 +1338,19 @@ impl OpenRepoTab {
                 self.workspace_view = WorkspaceView::FileStatus;
             }
         }
+    }
+
+    /// Prunes clean/unmodified conflict state after an operation finishes cleanly (rebase
+    /// completion/abort, merge/cherry-pick/revert abort, hard reset) while preserving any
+    /// unsaved 3-way conflict drafts. Returns `true` if any unsaved conflict draft remains.
+    fn finish_conflict_operation_preserving_unsaved(&mut self) -> bool {
+        if prune_clean_conflict_state(true, false, &mut self.active_conflict, &mut self.conflict_drafts) {
+            self.clear_conflict_preview();
+        }
+        self.active_conflict
+            .as_ref()
+            .is_some_and(conflict_has_unsaved_edits)
+            || self.conflict_drafts.values().any(conflict_has_unsaved_edits)
     }
 
     fn apply_refresh_snapshot(
@@ -1519,6 +1553,8 @@ pub struct GitHedgehogApp {
     refresh_in_flight: usize,
     pub show_startup_splash: bool,
     pub startup_status: String,
+    pending_restore_before: Vec<PathBuf>,
+    pending_restore_after: Vec<PathBuf>,
     pub status_spinner: Entity<crate::app_shell::ArcSpinnerView>,
     pub overlay_spinner: Entity<crate::app_shell::ArcSpinnerView>,
     pub diff_spinner: Entity<crate::app_shell::ArcSpinnerView>,
@@ -1686,18 +1722,23 @@ impl GitHedgehogApp {
             .t("Loading workspace...", "작업 공간을 불러오는 중...")
             .to_string();
 
-        // Background initial repository restoration + optional CLI repo open in ONE coordinated
-        // sequence so restoring previous tabs and opening a CLI path never race, steal focus,
-        // duplicate tabs, or clobber persisted open-tab state.
+        // Two-phase startup restoration:
+        // Phase 1 loads ONLY the active tab (CLI argument if provided, else the saved active tab,
+        // else CWD) and dismisses the startup splash immediately so inactive tabs never delay
+        // first paint or interaction.
+        // Phase 2 loads remaining inactive tabs in the background, inserting them in their saved
+        // order without stealing focus or dropping them if the user exits early.
         let rt_cwd = Arc::clone(&runtime);
         cx.spawn_in(window, async move |this, cx| {
             let had_saved_state = saved_repo_paths.is_some();
-            let active_root = saved_repo_paths.as_ref().and_then(|paths| paths.get(saved_active_idx)).cloned();
-            let restored = rt_cwd
-                .spawn_blocking(move || restore_tabs(saved_repo_paths, initial_repo_path))
+            let rt_phase1 = Arc::clone(&rt_cwd);
+            let restored = rt_phase1
+                .spawn_blocking(move || {
+                    restore_primary_tab(saved_repo_paths, saved_active_idx, initial_repo_path)
+                })
                 .await;
 
-            let _ = this.update_in(cx, |app, window, cx| {
+            let deferred_plan = this.update_in(cx, |app, window, cx| {
                 app.show_startup_splash = false;
                 let result = match restored {
                     Ok(Ok(data)) => data,
@@ -1706,14 +1747,22 @@ impl GitHedgehogApp {
                             "Git is unavailable. Install Git, add it to PATH, and restart GitHedgehog.",
                             "Git을 실행할 수 없습니다. Git 설치와 PATH 설정을 확인한 뒤 앱을 다시 시작하세요.",
                         ), cx);
-                        return;
+                        return None;
                     }
-                    Ok(Err(e)) => { app.notify_toast(ToastKind::Error, e.to_string(), cx); return; }
-                    Err(e) => { app.notify_toast(ToastKind::Error, e.to_string(), cx); return; }
+                    Ok(Err(e)) => {
+                        app.notify_toast(ToastKind::Error, e.to_string(), cx);
+                        return None;
+                    }
+                    Err(e) => {
+                        app.notify_toast(ToastKind::Error, e.to_string(), cx);
+                        return None;
+                    }
                 };
                 let user_already_opened_tab = !app.open_repos.is_empty();
-                for data in result.loaded {
+                let mut primary_root = None;
+                if let Some(data) = result.primary {
                     let root = data.engine.repo_path.clone();
+                    primary_root = Some(root.clone());
                     if !app.open_repos.iter().any(|r| r.engine.repo_path == root) {
                         app.add_loaded_tab(data);
                     }
@@ -1729,8 +1778,8 @@ impl GitHedgehogApp {
                     app.active_repo_idx = app
                         .open_repos
                         .iter()
-                        .position(|r| Some(&r.engine.repo_path) == active_root.as_ref())
-                        .unwrap_or_else(|| saved_active_idx.min(app.open_repos.len() - 1));
+                        .position(|r| Some(&r.engine.repo_path) == primary_root.as_ref())
+                        .unwrap_or(0);
                     app.restore_active_tab_inputs(window, cx);
                 } else if app.open_repos.is_empty() {
                     app.active_repo_idx = 0;
@@ -1749,14 +1798,121 @@ impl GitHedgehogApp {
                         app.modal = ModalKind::DropNonGitFolder(non_git);
                     }
                 }
-                // A missing Git installation or temporary drive failure must not erase saved tabs.
+                let had_primary_failure = result.failure.is_some();
                 if let Some(err) = result.failure {
                     app.notify_toast(ToastKind::Error, format!("Repository restore failed: {err}"), cx);
-                } else if !had_saved_state || result.cli_focus_root.is_some() {
-                    app.save_open_repos();
                 }
                 if let Some(cli_err) = result.cli_error {
                     app.notify_toast(ToastKind::Error, cli_err, cx);
+                }
+
+                let has_deferred =
+                    !result.deferred_before.is_empty() || !result.deferred_after.is_empty();
+                if has_deferred {
+                    app.pending_restore_before = result.deferred_before.clone();
+                    app.pending_restore_after = result.deferred_after.clone();
+                    cx.notify();
+                    Some((
+                        result.deferred_before,
+                        result.deferred_after,
+                        primary_root,
+                        had_primary_failure,
+                        result.cli_focus_root.is_some(),
+                    ))
+                } else {
+                    // A missing Git installation or temporary drive failure must not erase saved tabs.
+                    if !had_primary_failure && (!had_saved_state || result.cli_focus_root.is_some()) {
+                        app.save_open_repos();
+                    }
+                    cx.notify();
+                    None
+                }
+            });
+
+            let Ok(Some((
+                deferred_before,
+                deferred_after,
+                primary_root,
+                had_primary_failure,
+                cli_focused,
+            ))) = deferred_plan
+            else {
+                return;
+            };
+
+            let mut before_insert_pos = 0usize;
+            let mut deferred_failure: Option<String> = None;
+            let work: Vec<(bool, Vec<PathBuf>)> = deferred_before
+                .chunks(2)
+                .map(|c| (true, c.to_vec()))
+                .chain(deferred_after.chunks(2).map(|c| (false, c.to_vec())))
+                .collect();
+
+            for (is_before, batch) in work {
+                let skip_root = primary_root.clone();
+                let batch_for_run = batch.clone();
+                let batch_res = rt_cwd
+                    .spawn_blocking(move || {
+                        load_deferred_tab_batch(&batch_for_run, skip_root.as_deref(), had_saved_state)
+                    })
+                    .await;
+                let Ok((loaded_batch, batch_err)) = batch_res else {
+                    continue;
+                };
+                if let Some(err) = batch_err {
+                    deferred_failure.get_or_insert(err);
+                }
+                let updated = this.update_in(cx, |app, window, cx| {
+                    let pending = if is_before {
+                        &mut app.pending_restore_before
+                    } else {
+                        &mut app.pending_restore_after
+                    };
+                    pending.retain(|p| !batch.contains(p));
+
+                    let was_empty = app.open_repos.is_empty();
+                    for data in loaded_batch {
+                        let root = data.engine.repo_path.clone();
+                        if app.open_repos.iter().any(|r| r.engine.repo_path == root) {
+                            continue;
+                        }
+                        let mut tab = OpenRepoTab::from_loaded(data);
+                        tab.rebuild_sidebar_rows(&app.sidebar_sections);
+                        if is_before {
+                            let pos = before_insert_pos.min(app.open_repos.len());
+                            app.open_repos.insert(pos, tab);
+                            before_insert_pos = pos + 1;
+                            if !was_empty && pos <= app.active_repo_idx {
+                                app.active_repo_idx += 1;
+                            }
+                        } else {
+                            app.open_repos.push(tab);
+                        }
+                    }
+                    if was_empty && !app.open_repos.is_empty() && !app.show_new_tab {
+                        app.active_repo_idx = 0;
+                        app.restore_active_tab_inputs(window, cx);
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+
+            let _ = this.update_in(cx, |app, _window, cx| {
+                app.pending_restore_before.clear();
+                app.pending_restore_after.clear();
+                if let Some(err) = deferred_failure {
+                    if !had_primary_failure {
+                        app.notify_toast(
+                            ToastKind::Error,
+                            format!("Repository restore failed: {err}"),
+                            cx,
+                        );
+                    }
+                } else if !had_primary_failure && (!had_saved_state || cli_focused) {
+                    app.save_open_repos();
                 }
                 cx.notify();
             });
@@ -1968,6 +2124,8 @@ impl GitHedgehogApp {
             refresh_in_flight: 0,
             show_startup_splash: true,
             startup_status: initial_startup_status,
+            pending_restore_before: Vec::new(),
+            pending_restore_after: Vec::new(),
             status_spinner,
             overlay_spinner,
             diff_spinner,
@@ -2391,12 +2549,13 @@ impl GitHedgehogApp {
         (total_files, affected_repos)
     }
 
-    /// Invoked by OS window-close hooks (`on_window_should_close` and Linux TitleBar close button).
+    /// Invoked by app-quit (`QuitApp` / macOS Cmd+Q) and OS window-close hooks
+    /// (`on_window_should_close` and Linux TitleBar close button).
     /// Returns `true` to allow closing immediately, or `false` after opening a confirmation modal
     /// when any open repository tab has unsaved editor or merge-conflict edits.
     /// Preserves any currently open modal (such as `EditConflictHunk`) in `suspended_modal` so
     /// cancelling the close dialog restores the user's in-progress conflict draft intact.
-    pub fn request_window_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
         let (unsaved_files, affected_repos) = self.total_unsaved_editor_count(cx);
         if !should_block_window_close(self.allow_window_close, unsaved_files) {
             return true;
@@ -2424,6 +2583,10 @@ impl GitHedgehogApp {
         );
         cx.notify();
         false
+    }
+
+    pub fn request_window_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.request_close(cx)
     }
 
     pub fn close_repo_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -3246,12 +3409,32 @@ impl GitHedgehogApp {
     }
 
     pub fn save_open_repos(&self) {
-        let paths: Vec<PathBuf> = self
-            .open_repos
-            .iter()
-            .map(|r| r.engine.repo_path.clone())
-            .collect();
-        crate::i18n::AppLanguage::save_open_repos(&paths, self.active_repo_idx);
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(
+            self.pending_restore_before.len() + self.open_repos.len() + self.pending_restore_after.len(),
+        );
+        let mut before_count = 0usize;
+        for p in &self.pending_restore_before {
+            if !paths.contains(p) && !self.open_repos.iter().any(|r| &r.engine.repo_path == p) {
+                paths.push(p.clone());
+                before_count += 1;
+            }
+        }
+        for r in &self.open_repos {
+            if !paths.contains(&r.engine.repo_path) {
+                paths.push(r.engine.repo_path.clone());
+            }
+        }
+        for p in &self.pending_restore_after {
+            if !paths.contains(p) {
+                paths.push(p.clone());
+            }
+        }
+        let active_idx = if self.open_repos.is_empty() {
+            0
+        } else {
+            before_count + self.active_repo_idx
+        };
+        crate::i18n::AppLanguage::save_open_repos(&paths, active_idx);
     }
 
     fn add_loaded_tab(&mut self, data: LoadedRepoData) {
@@ -4956,7 +5139,32 @@ impl GitHedgehogApp {
         .detach();
     }
 
+    fn block_discard_if_dirty_draft(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        let is_dirty = self
+            .active_repo()
+            .is_some_and(|repo| repo.is_path_dirty_draft(path, cx));
+        if !is_dirty {
+            return false;
+        }
+        self.notify_toast(
+            ToastKind::Error,
+            match self.language {
+                crate::i18n::AppLanguage::En => format!(
+                    "'{path}' has unsaved editor changes. Save or reload the file in the editor before discarding."
+                ),
+                crate::i18n::AppLanguage::Ko => format!(
+                    "'{path}' 파일에 저장하지 않은 편집 내용이 있습니다. 변경을 버리기 전에 편집기에서 저장하거나 다시 불러오세요."
+                ),
+            },
+            cx,
+        );
+        true
+    }
+
     pub fn discard_file(&mut self, path: &str, is_untracked: bool, cx: &mut Context<Self>) {
+        if self.block_discard_if_dirty_draft(path, cx) {
+            return;
+        }
         self.ask_confirmation(
             DestructiveAction::Discard {
                 path: path.into(),
@@ -5063,6 +5271,9 @@ impl GitHedgehogApp {
     }
 
     fn run_discard(&mut self, path: &str, is_untracked: bool, cx: &mut Context<Self>) {
+        if self.block_discard_if_dirty_draft(path, cx) {
+            return;
+        }
         let Some(repo) = self.active_repo() else {
             return;
         };
@@ -5116,7 +5327,9 @@ impl GitHedgehogApp {
                                     },
                                 );
                             }
-                            repo.drafts.remove(&path_owned);
+                            if !repo.is_path_dirty_draft(&path_owned, cx) {
+                                repo.drafts.remove(&path_owned);
+                            }
                             if repo
                                 .active_file_diff
                                 .as_ref()
@@ -5190,11 +5403,15 @@ impl GitHedgehogApp {
         let Some(diff) = repo.active_file_diff.clone() else {
             return;
         };
+        let req = repo.file_request;
+        if self.block_discard_if_dirty_draft(&diff.path, cx) {
+            return;
+        }
         self.ask_confirmation(
             DestructiveAction::Hunk {
                 path: diff.path.clone(),
                 index: hunk_idx,
-                request: repo.file_request,
+                request: req,
                 diff: Box::new(diff),
             },
             cx,
@@ -5202,6 +5419,9 @@ impl GitHedgehogApp {
     }
 
     fn run_discard_hunk(&mut self, diff: FileDiff, hunk_idx: usize, req: uuid::Uuid, cx: &mut Context<Self>) {
+        if self.block_discard_if_dirty_draft(&diff.path, cx) {
+            return;
+        }
         let Some(repo) = self.active_repo() else {
             return;
         };
@@ -5220,7 +5440,9 @@ impl GitHedgehogApp {
             let _ = this.update(cx, |app, cx| match res {
                 Ok(Ok((file_path, patch, updated))) => {
                     if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
-                        repo.drafts.remove(&file_path);
+                        if !repo.is_path_dirty_draft(&file_path, cx) {
+                            repo.drafts.remove(&file_path);
+                        }
                         if let Some(p) = patch {
                             let branch = repo.summary.head_branch.clone();
                             let head_oid = repo.summary.head_oid.clone();
@@ -6215,12 +6437,11 @@ impl GitHedgehogApp {
                     Ok(Ok(_)) => {
                         if let Some(r) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
                             r.conflict_request = uuid::Uuid::new_v4();
-                            r.active_conflict = None;
-                            r.conflict_drafts.clear();
-                            r.conflict_output_lines = Arc::new(Vec::new());
+                            r.finish_conflict_operation_preserving_unsaved();
                             r.retain_unsaved_drafts(cx);
                             r.clear_file_selection();
-                            if r.workspace_view == WorkspaceView::MergeConflict {
+                            if r.workspace_view == WorkspaceView::MergeConflict && r.active_conflict.is_none()
+                            {
                                 r.workspace_view = WorkspaceView::FileStatus;
                             }
                         }
@@ -6320,11 +6541,11 @@ impl GitHedgehogApp {
                                 .find(|r| r.engine.repo_path == repo_path)
                             {
                                 repo.undo = UndoManager::new();
-                                repo.drafts.clear();
-                                repo.active_conflict = None;
-                                repo.conflict_drafts.clear();
-                                repo.conflict_output_lines = Arc::new(Vec::new());
-                                if repo.workspace_view == WorkspaceView::MergeConflict {
+                                repo.retain_unsaved_drafts(cx);
+                                repo.finish_conflict_operation_preserving_unsaved();
+                                if repo.workspace_view == WorkspaceView::MergeConflict
+                                    && repo.active_conflict.is_none()
+                                {
                                     repo.workspace_view = WorkspaceView::FileStatus;
                                 }
                                 repo.clear_file_selection();
@@ -7285,7 +7506,9 @@ impl GitHedgehogApp {
                                 .is_none_or(|c| c.render_output() == saved_output);
                             if unchanged {
                                 repo.conflict_drafts.remove(&path);
-                                repo.drafts.remove(&path);
+                                if !repo.is_path_dirty_draft(&path, cx) {
+                                    repo.drafts.remove(&path);
+                                }
                                 if repo.active_conflict.as_ref().is_some_and(|c| c.path == path) {
                                     repo.active_conflict = None;
                                     repo.clear_conflict_preview();
@@ -7475,14 +7698,19 @@ impl GitHedgehogApp {
                     if *state == hedgehog_core::RepoState::Rebasing {
                         repo.workspace_view = WorkspaceView::InteractiveRebase;
                     } else if res.is_ok() {
-                        repo.workspace_view = WorkspaceView::History;
                         repo.rebase_items.clear();
                         repo.rebase_onto.clear();
                         repo.rebase_branch = None;
                         repo.rebase_head_oid.clear();
-                        repo.active_conflict = None;
-                        repo.conflict_drafts.clear();
-                        repo.conflict_output_lines = Arc::new(Vec::new());
+                        repo.retain_unsaved_drafts(cx);
+                        repo.finish_conflict_operation_preserving_unsaved();
+                        if repo.workspace_view == WorkspaceView::MergeConflict
+                            && repo.active_conflict.is_some()
+                        {
+                            // Keep the active 3-way conflict editor visible when it holds unsaved edits.
+                        } else {
+                            repo.workspace_view = WorkspaceView::History;
+                        }
                     }
                 }
                 app.refresh_repo_by_path(&path, cx);
@@ -9158,68 +9386,116 @@ impl GitHedgehogApp {
     }
 }
 
-struct StartupRestoreOutcome {
-    loaded: Vec<LoadedRepoData>,
+struct StartupPrimaryOutcome {
+    primary: Option<LoadedRepoData>,
+    deferred_before: Vec<PathBuf>,
+    deferred_after: Vec<PathBuf>,
     failure: Option<String>,
     cli_focus_root: Option<PathBuf>,
     cli_non_git_dir: Option<PathBuf>,
     cli_error: Option<String>,
 }
 
-fn restore_tabs(
+fn load_deferred_tab_batch(
+    paths: &[PathBuf],
+    skip_root: Option<&std::path::Path>,
+    had_saved_state: bool,
+) -> (Vec<LoadedRepoData>, Option<String>) {
+    let mut loaded = Vec::new();
+    let mut failure = None;
+    let filtered: Vec<&PathBuf> = paths.iter().filter(|p| skip_root != Some(p.as_path())).collect();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = filtered
+            .into_iter()
+            .map(|path| {
+                s.spawn(move || -> anyhow::Result<Option<LoadedRepoData>> {
+                    let engine = GitEngine::open(path)?;
+                    if skip_root == Some(engine.repo_path.as_path()) {
+                        return Ok(None);
+                    }
+                    Ok(Some(OpenRepoTab::load_data_blocking(engine)?))
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join().expect("repo restore worker") {
+                Ok(Some(data)) => loaded.push(data),
+                Ok(None) => {}
+                Err(e) => {
+                    let plain = matches!(
+                        e.downcast_ref::<HedgehogError>(),
+                        Some(HedgehogError::NotARepository(_))
+                    );
+                    if had_saved_state || !plain {
+                        failure.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            }
+        }
+    });
+    (loaded, failure)
+}
+
+/// Phase 1 of startup restoration: opens ONLY the active repository tab (CLI target if given,
+/// otherwise the persisted active tab or CWD) so the startup splash dismisses immediately while
+/// inactive tabs are deferred to Phase 2 in the background.
+fn restore_primary_tab(
     saved_repo_paths: Option<Vec<PathBuf>>,
+    saved_active_idx: usize,
     initial_repo_path: Option<PathBuf>,
-) -> hedgehog_core::Result<StartupRestoreOutcome> {
+) -> hedgehog_core::Result<StartupPrimaryOutcome> {
     hedgehog_core::git_exec::detect_git_binary()?;
     let had_saved_state = saved_repo_paths.is_some();
     // If the user explicitly launched with a CLI repo path and has no saved session yet,
     // do not also auto-open the process's current working directory.
-    let paths = match saved_repo_paths {
+    let saved_list = match saved_repo_paths {
         Some(saved) => saved,
         None if initial_repo_path.is_some() => Vec::new(),
         None => std::env::current_dir().into_iter().collect(),
     };
-    let mut out: Vec<LoadedRepoData> = Vec::new();
-    let mut failure = None;
-    // Each tab already fans out into concurrent Git queries.
-    for group in paths.chunks(2) {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = group
-                .iter()
-                .map(|path| s.spawn(move || OpenRepoTab::load_data_blocking(GitEngine::open(path)?)))
-                .collect();
-            for handle in handles {
-                match handle.join().expect("repo restore worker") {
-                    Ok(data) => out.push(data),
-                    Err(e) => {
-                        let plain = matches!(
-                            e.downcast_ref::<HedgehogError>(),
-                            Some(HedgehogError::NotARepository(_))
-                        );
-                        if had_saved_state || !plain {
-                            failure.get_or_insert_with(|| e.to_string());
-                        }
-                    }
-                }
-            }
-        });
-    }
 
+    let mut primary = None;
+    let mut deferred_before = Vec::new();
+    let mut deferred_after = Vec::new();
+    let mut failure = None;
     let mut cli_focus_root = None;
     let mut cli_non_git_dir = None;
     let mut cli_error = None;
+
     if let Some(cli_path) = initial_repo_path {
         match resolve_repository(&cli_path) {
             Ok(Some(engine)) => {
                 let root = engine.repo_path.clone();
-                if !out.iter().any(|d| d.engine.repo_path == root) {
-                    match OpenRepoTab::load_data_blocking(engine) {
-                        Ok(data) => out.push(data),
-                        Err(e) => cli_error = Some(format!("Cannot open repo: {e}")),
+                match OpenRepoTab::load_data_blocking(engine) {
+                    Ok(data) => {
+                        primary = Some(data);
+                        cli_focus_root = Some(root.clone());
+                        if let Some(pos) = saved_list.iter().position(|p| p == &root) {
+                            deferred_before = saved_list[..pos]
+                                .iter()
+                                .filter(|p| *p != &root)
+                                .cloned()
+                                .collect();
+                            deferred_after = saved_list[pos + 1..]
+                                .iter()
+                                .filter(|p| *p != &root)
+                                .cloned()
+                                .collect();
+                        } else {
+                            // Keep saved tabs ahead of a newly opened CLI tab, matching previous order.
+                            deferred_before = saved_list.iter().filter(|p| *p != &root).cloned().collect();
+                        }
+                        return Ok(StartupPrimaryOutcome {
+                            primary,
+                            deferred_before,
+                            deferred_after,
+                            failure,
+                            cli_focus_root,
+                            cli_non_git_dir,
+                            cli_error,
+                        });
                     }
-                }
-                if cli_error.is_none() {
-                    cli_focus_root = Some(root);
+                    Err(e) => cli_error = Some(format!("Cannot open repo: {e}")),
                 }
             }
             Ok(None) => {
@@ -9236,12 +9512,97 @@ fn restore_tabs(
         }
     }
 
-    Ok(StartupRestoreOutcome {
-        loaded: out,
+    if !saved_list.is_empty() {
+        let active_idx = saved_active_idx.min(saved_list.len() - 1);
+        let active_path = &saved_list[active_idx];
+        deferred_before = saved_list[..active_idx].to_vec();
+        deferred_after = saved_list[active_idx + 1..].to_vec();
+        match GitEngine::open(active_path) {
+            Ok(engine) => match OpenRepoTab::load_data_blocking(engine) {
+                Ok(data) => primary = Some(data),
+                Err(e) => {
+                    let plain = matches!(
+                        e.downcast_ref::<HedgehogError>(),
+                        Some(HedgehogError::NotARepository(_))
+                    );
+                    if had_saved_state || !plain {
+                        failure = Some(e.to_string());
+                    }
+                }
+            },
+            Err(e) => {
+                let plain = matches!(e, HedgehogError::NotARepository(_));
+                if had_saved_state || !plain {
+                    failure = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(StartupPrimaryOutcome {
+        primary,
+        deferred_before,
+        deferred_after,
         failure,
         cli_focus_root,
         cli_non_git_dir,
         cli_error,
+    })
+}
+
+#[cfg(test)]
+struct StartupRestoreOutcome {
+    loaded: Vec<LoadedRepoData>,
+    failure: Option<String>,
+    cli_focus_root: Option<PathBuf>,
+    cli_error: Option<String>,
+}
+
+#[cfg(test)]
+fn restore_tabs(
+    saved_repo_paths: Option<Vec<PathBuf>>,
+    initial_repo_path: Option<PathBuf>,
+) -> hedgehog_core::Result<StartupRestoreOutcome> {
+    let had_saved_state = saved_repo_paths.is_some();
+    let phase1 = restore_primary_tab(saved_repo_paths, 0, initial_repo_path)?;
+    let primary_root = phase1.primary.as_ref().map(|d| d.engine.repo_path.clone());
+    let mut failure = phase1.failure;
+    let mut out = Vec::new();
+    for group in phase1.deferred_before.chunks(2) {
+        let (batch, err) = load_deferred_tab_batch(group, primary_root.as_deref(), had_saved_state);
+        if let Some(e) = err {
+            failure.get_or_insert(e);
+        }
+        for data in batch {
+            if !out
+                .iter()
+                .any(|d: &LoadedRepoData| d.engine.repo_path == data.engine.repo_path)
+            {
+                out.push(data);
+            }
+        }
+    }
+    if let Some(primary) = phase1.primary
+        && !out.iter().any(|d| d.engine.repo_path == primary.engine.repo_path)
+    {
+        out.push(primary);
+    }
+    for group in phase1.deferred_after.chunks(2) {
+        let (batch, err) = load_deferred_tab_batch(group, primary_root.as_deref(), had_saved_state);
+        if let Some(e) = err {
+            failure.get_or_insert(e);
+        }
+        for data in batch {
+            if !out.iter().any(|d| d.engine.repo_path == data.engine.repo_path) {
+                out.push(data);
+            }
+        }
+    }
+    Ok(StartupRestoreOutcome {
+        loaded: out,
+        failure,
+        cli_focus_root: phase1.cli_focus_root,
+        cli_error: phase1.cli_error,
     })
 }
 
@@ -10008,5 +10369,78 @@ mod tests {
                 .unwrap();
         assert!(disk_changed_err);
         assert_eq!(chosen_err.render_output(), "head\nmy manual resolution\ntail\n");
+    }
+
+    #[test]
+    fn restore_primary_tab_loads_only_active_tab_first_and_defers_inactive_tabs() {
+        use super::{load_deferred_tab_batch, restore_primary_tab};
+        use hedgehog_core::GitEngine;
+
+        let base = std::env::temp_dir().join(format!("hedgehog_startup_{}", uuid::Uuid::new_v4()));
+        let e0 = GitEngine::init_repo(base.join("r0"), "main").unwrap();
+        let e1 = GitEngine::init_repo(base.join("r1"), "main").unwrap();
+        let e2 = GitEngine::init_repo(base.join("r2"), "main").unwrap();
+        let e_cli = GitEngine::init_repo(base.join("cli"), "main").unwrap();
+        let sub = e0.repo_path.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // 1. Saved session with active tab in the middle: Phase 1 loads ONLY `e1`, deferring `e0`
+        //    before and `e2` after so the splash screen dismisses immediately without waiting for
+        //    inactive tabs.
+        let phase1 = restore_primary_tab(
+            Some(vec![
+                e0.repo_path.clone(),
+                e1.repo_path.clone(),
+                e2.repo_path.clone(),
+            ]),
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            phase1.primary.as_ref().map(|d| &d.engine.repo_path),
+            Some(&e1.repo_path)
+        );
+        assert_eq!(phase1.deferred_before, vec![e0.repo_path.clone()]);
+        assert_eq!(phase1.deferred_after, vec![e2.repo_path.clone()]);
+        assert!(phase1.failure.is_none());
+
+        // 2. CLI repo not in saved tabs: Phase 1 loads ONLY `e_cli`, deferring `[e0, e1]` before it.
+        let cli_phase1 = restore_primary_tab(
+            Some(vec![e0.repo_path.clone(), e1.repo_path.clone()]),
+            0,
+            Some(e_cli.repo_path.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            cli_phase1.primary.as_ref().map(|d| &d.engine.repo_path),
+            Some(&e_cli.repo_path)
+        );
+        assert_eq!(cli_phase1.cli_focus_root.as_ref(), Some(&e_cli.repo_path));
+        assert_eq!(
+            cli_phase1.deferred_before,
+            vec![e0.repo_path.clone(), e1.repo_path.clone()]
+        );
+        assert!(cli_phase1.deferred_after.is_empty());
+
+        // 3. CLI pointing to a subdirectory of saved repo `e0`: Phase 1 resolves & loads `e0`, and
+        //    Phase 2 deduplicates `e0` cleanly while loading `e1`.
+        let sub_phase1 = restore_primary_tab(
+            Some(vec![e0.repo_path.clone(), e1.repo_path.clone()]),
+            1,
+            Some(sub),
+        )
+        .unwrap();
+        let primary_root = sub_phase1.primary.as_ref().unwrap().engine.repo_path.clone();
+        assert_eq!(primary_root, e0.repo_path);
+        assert!(sub_phase1.deferred_before.is_empty());
+        assert_eq!(sub_phase1.deferred_after, vec![e1.repo_path.clone()]);
+        let (batch, err) =
+            load_deferred_tab_batch(&sub_phase1.deferred_after, Some(primary_root.as_path()), true);
+        assert!(err.is_none());
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].engine.repo_path, e1.repo_path);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

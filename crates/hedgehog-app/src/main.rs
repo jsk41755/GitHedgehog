@@ -112,7 +112,20 @@ fn install_panic_hook(log_file: Option<Arc<Mutex<std::fs::File>>>) {
     }));
 }
 
-fn report_startup_error(err: &str, log_path: Option<&Path>) {
+#[cfg(any(target_os = "linux", test))]
+fn linux_has_display_env_vars(wayland: Option<&std::ffi::OsStr>, x11: Option<&std::ffi::OsStr>) -> bool {
+    wayland.is_some_and(|v| !v.is_empty()) || x11.is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_display_env() -> bool {
+    linux_has_display_env_vars(
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        std::env::var_os("DISPLAY").as_deref(),
+    )
+}
+
+fn report_startup_error(err: &str, log_path: Option<&Path>, allow_gui_dialog: bool) {
     let log_hint = log_path
         .map(|p| format!("\n\nDiagnostic log:\n{}", p.display()))
         .unwrap_or_default();
@@ -120,6 +133,9 @@ fn report_startup_error(err: &str, log_path: Option<&Path>) {
         "GitHedgehog could not open its application window (check GPU/graphics drivers).\n\nError: {err}{log_hint}"
     );
     tracing::error!("{msg}");
+    if !allow_gui_dialog {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -167,6 +183,9 @@ fn report_startup_error(err: &str, log_path: Option<&Path>) {
     }
     #[cfg(target_os = "linux")]
     {
+        if !linux_has_display_env() {
+            return;
+        }
         // `zenity --error` exits 0 on OK, 1 on Esc/window-close, 5 on timeout; only fall back to
         // `kdialog` when `zenity` could not run or failed to display (not when user dismissed it).
         let shown = std::process::Command::new("zenity")
@@ -380,6 +399,17 @@ fn main() {
         )
         .init();
 
+    #[cfg(target_os = "linux")]
+    if !linux_has_display_env() {
+        report_startup_error(
+            "No graphical display server detected (neither WAYLAND_DISPLAY nor DISPLAY is set).",
+            log_path.as_deref(),
+            false,
+        );
+        i18n::flush_prefs();
+        std::process::exit(1);
+    }
+
     let log_path_for_err = log_path.clone();
     let exit_code = Arc::new(AtomicI32::new(0));
     let exit_code_run = Arc::clone(&exit_code);
@@ -387,6 +417,19 @@ fn main() {
         .with_assets(HedgehogAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            // `gpui_platform_linux` silently falls back to `HeadlessConnection` when DISPLAY or
+            // WAYLAND_DISPLAY is unreachable, where `open_window()` succeeds and the event loop
+            // runs forever with no visible window. Fail fast with exit code 1 instead.
+            if cfg!(target_os = "linux") && cx.compositor_name().eq_ignore_ascii_case("headless") {
+                report_startup_error(
+                    "Could not connect to a Wayland or X11 display server (no graphical display available).",
+                    log_path_for_err.as_deref(),
+                    false,
+                );
+                i18n::flush_prefs();
+                std::process::exit(1);
+            }
+
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Light, None, cx);
             crate::theme::apply_tooltip_theme_colors(false, cx);
@@ -399,11 +442,10 @@ fn main() {
             })
             .detach();
 
-            type MainWindowSlot =
-                std::rc::Rc<std::cell::RefCell<Option<(AnyWindowHandle, WeakEntity<GitHedgehogApp>)>>>;
-            let main_window: MainWindowSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+            type MainAppSlot = std::rc::Rc<std::cell::RefCell<Option<WeakEntity<GitHedgehogApp>>>>;
+            let main_app: MainAppSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
 
-            // Route macOS Cmd+Q and Menu Bar Quit through `request_window_close` so unsaved
+            // Route macOS Cmd+Q and Menu Bar Quit through `request_close` so unsaved
             // code-editor and 3-way merge-conflict drafts are protected instead of silently lost.
             // Use `if cfg!` so this block is always type-checked on Windows/Linux builds too.
             if cfg!(target_os = "macos") {
@@ -412,22 +454,24 @@ fn main() {
                     Menu::new("GitHedgehog").items(vec![MenuItem::action("Quit GitHedgehog", QuitApp)]),
                 ]);
             }
-            let main_window_for_quit = std::rc::Rc::clone(&main_window);
+            let main_app_for_quit = std::rc::Rc::clone(&main_app);
             cx.on_action(move |_: &QuitApp, cx| {
-                let target = main_window_for_quit.borrow().clone();
-                if let Some((win_handle, weak_app)) = target
-                    && let Some(app_entity) = weak_app.upgrade()
-                {
-                    let can_quit = win_handle
-                        .update(cx, |_, window, cx| {
-                            app_entity.update(cx, |app, cx| app.request_window_close(window, cx))
-                        })
-                        .unwrap_or(true);
-                    if !can_quit {
-                        return;
+                // Defer outside GPUI's `App::dispatch_action` active-window borrow so checking
+                // unsaved drafts can never collide with an already-borrowed window handle and
+                // fall back to quitting without confirmation.
+                let slot = std::rc::Rc::clone(&main_app_for_quit);
+                cx.defer(move |cx| {
+                    let target = slot.borrow().clone();
+                    if let Some(weak_app) = target
+                        && let Some(app_entity) = weak_app.upgrade()
+                    {
+                        let can_quit = app_entity.update(cx, |app, cx| app.request_close(cx));
+                        if !can_quit {
+                            return;
+                        }
                     }
-                }
-                cx.quit();
+                    cx.quit();
+                });
             });
 
             let bounds = Bounds::centered(None, size(px(1420.0), px(880.0)), cx);
@@ -441,11 +485,11 @@ fn main() {
 
             let repo_arg = initial_repo_arg.clone();
             let err_log_path = log_path_for_err.clone();
-            let main_window_for_open = std::rc::Rc::clone(&main_window);
+            let main_app_for_open = std::rc::Rc::clone(&main_app);
             let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("GitHedgehog");
                 let app_entity = cx.new(|cx| GitHedgehogApp::new(repo_arg, window, cx));
-                *main_window_for_open.borrow_mut() = Some((window.window_handle(), app_entity.downgrade()));
+                *main_app_for_open.borrow_mut() = Some(app_entity.downgrade());
                 let app_for_close = app_entity.clone();
                 window.on_window_should_close(cx, move |window, cx| {
                     app_for_close.update(cx, |app, cx| app.request_window_close(window, cx))
@@ -455,7 +499,7 @@ fn main() {
             let exit_code_err = Arc::clone(&exit_code_run);
             cx.spawn(async move |cx| {
                 if let Err(err) = open_task.await {
-                    report_startup_error(&err.to_string(), err_log_path.as_deref());
+                    report_startup_error(&err.to_string(), err_log_path.as_deref(), true);
                     exit_code_err.store(1, Ordering::SeqCst);
                     i18n::flush_prefs();
                     // Quit explicitly because `QuitMode::LastWindowClosed` only fires when an
@@ -481,10 +525,26 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::run_self_check;
+    use super::{linux_has_display_env_vars, run_self_check};
+    use std::ffi::OsStr;
 
     #[::core::prelude::v1::test]
     fn self_check_verifies_assets_clients_runtime_and_git() {
         run_self_check().expect("headless self-check must pass");
+    }
+
+    #[::core::prelude::v1::test]
+    fn linux_display_env_detection_requires_non_empty_wayland_or_x11() {
+        assert!(!linux_has_display_env_vars(None, None));
+        assert!(!linux_has_display_env_vars(
+            Some(OsStr::new("")),
+            Some(OsStr::new(""))
+        ));
+        assert!(linux_has_display_env_vars(Some(OsStr::new("wayland-0")), None));
+        assert!(linux_has_display_env_vars(None, Some(OsStr::new(":0"))));
+        assert!(linux_has_display_env_vars(
+            Some(OsStr::new("")),
+            Some(OsStr::new(":1"))
+        ));
     }
 }

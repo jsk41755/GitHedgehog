@@ -22,6 +22,7 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
     let staged = repo.status.staged.len();
     let unstaged = repo.status.unstaged.len();
     let orphaned_drafts = repo.orphaned_dirty_draft_paths(cx);
+    let orphaned_conflict_drafts = repo.orphaned_dirty_conflict_paths();
     let amend = repo.amend_commit;
     let sign = repo.sign_commit;
     let can_commit = staged > 0 || amend;
@@ -251,9 +252,12 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                 )
                                 .child(file_list(unstaged, false, &view)),
                         )
-                        // ORPHANED UNSAVED DRAFTS (keeps dirty drafts reachable after external status clear)
-                        .when(!orphaned_drafts.is_empty(), |col| {
+                        // ORPHANED UNSAVED DRAFTS (keeps dirty code/conflict drafts reachable after status clear)
+                        .when(!orphaned_drafts.is_empty() || !orphaned_conflict_drafts.is_empty(), |col| {
                             let view_drafts = view.clone();
+                            let view_conflicts = view.clone();
+                            let total_orphaned =
+                                orphaned_drafts.len() + orphaned_conflict_drafts.len();
                             col.child(
                                 v_flex()
                                     .flex_shrink_0()
@@ -275,7 +279,7 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                                     .child(format!(
                                                         "{} ({})",
                                                         l.t("Unsaved drafts", "미저장 초안"),
-                                                        orphaned_drafts.len()
+                                                        total_orphaned
                                                     )),
                                             ),
                                     )
@@ -311,7 +315,49 @@ pub fn render_file_status_view(app: &GitHedgehogApp, cx: &mut Context<GitHedgeho
                                                     .text_color(p.text_primary)
                                                     .child(path),
                                             )
-                                    })),
+                                    }))
+                                    .children(orphaned_conflict_drafts.into_iter().enumerate().map(
+                                        |(i, path)| {
+                                            let v = view_conflicts.clone();
+                                            let p_open = path.clone();
+                                            h_flex()
+                                                .id(("fs-conflict-draft", i))
+                                                .w_full()
+                                                .h(px(25.))
+                                                .px_2()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .hover(|s| s.bg(p.bg_hover))
+                                                .cursor_pointer()
+                                                .on_click(move |_, _, cx| {
+                                                    v.update(cx, |this, cx| {
+                                                        this.open_merge_conflict(&p_open, cx);
+                                                    });
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.accent_red)
+                                                        .child("●"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(p.text_primary)
+                                                        .child(path),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(p.text_muted)
+                                                        .child("3-Way"),
+                                                )
+                                        },
+                                    )),
                             )
                         }),
                 )
