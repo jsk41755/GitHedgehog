@@ -58,6 +58,12 @@ pub enum DestructiveAction {
         path: String,
         untracked: bool,
     },
+    ReloadEditorFile {
+        path: String,
+    },
+    ReloadConflictFile {
+        path: String,
+    },
     Hunk {
         path: String,
         index: usize,
@@ -487,6 +493,7 @@ pub struct OpenRepoTab {
     pub active_diff_staged: bool,
     pub active_diff_untracked: bool,
     drafts: std::collections::HashMap<String, EditorDraft>,
+    saving_editor_path: Option<String>,
     pub active_blame: Vec<BlameLine>,
     pub active_blame_widest: Option<usize>,
     pub loading_blame: bool,
@@ -876,6 +883,7 @@ impl OpenRepoTab {
             active_diff_staged: false,
             active_diff_untracked: false,
             drafts: Default::default(),
+            saving_editor_path: None,
             active_blame: Vec::new(),
             active_blame_widest: None,
             loading_blame: false,
@@ -1212,6 +1220,12 @@ impl OpenRepoTab {
         apply_status: bool,
     ) -> ApplyRefreshOutcome {
         if let Some(s) = snap.summary {
+            // Sync the commit-signing checkbox whenever repository config actually changes
+            // (e.g. via Settings -> Configure Commit Signing or external `git config`),
+            // while preserving manual per-commit overrides during normal refreshes.
+            if s.signing_enabled != self.summary.signing_enabled {
+                self.sign_commit = s.signing_enabled;
+            }
             self.summary = s;
         }
         if let Some(r) = snap.refs {
@@ -1315,6 +1329,7 @@ impl OpenRepoTab {
 
     fn clear_file_selection(&mut self) {
         self.file_request = uuid::Uuid::new_v4();
+        self.editor_load_request = uuid::Uuid::new_v4();
         self.loading_file = false;
         self.invalidate_blame();
         self.set_active_file_diff(None);
@@ -1352,6 +1367,7 @@ pub struct GitHedgehogApp {
     pub cloud_patches_cursor: Option<PatchPageCursor>,
     pub cloud_patches_has_more: bool,
     pub loading_more_patches: bool,
+    local_store_mutated: bool,
     pub expanded_patch_id: Option<String>,
     pub expanded_patch_preview: Option<CloudPatchPreviewState>,
     patch_preview_request: uuid::Uuid,
@@ -1705,20 +1721,47 @@ impl GitHedgehogApp {
         cx.spawn(async move |this, cx| {
             let loaded = rt_boot
                 .spawn_blocking(move || {
-                    let ws = store_boot.load_workspaces().unwrap_or_default();
-                    let (patches, has_more) = store_boot.list_patches_after(None, 50).unwrap_or_default();
-                    (ws, patches, has_more)
+                    let ws_res = store_boot.load_workspaces();
+                    let patches_res = store_boot.list_patches_after(None, 50);
+                    (ws_res, patches_res)
                 })
-                .await
-                .ok();
+                .await;
 
-            if let Some((ws, patches, has_more_patches)) = loaded {
+            if let Ok((ws_res, patches_res)) = loaded {
                 let _ = this.update(cx, |app, cx| {
-                    app.workspaces = ws;
-                    app.cloud_patches_cursor = patches.last().map(PatchPageCursor::from_record);
-                    app.cloud_patches = patches;
-                    app.cloud_patches_has_more = has_more_patches;
-                    app.loading_more_patches = false;
+                    let mut load_err: Option<String> = None;
+                    if !app.local_store_mutated {
+                        match ws_res {
+                            Ok(ws) => app.workspaces = ws,
+                            Err(e) => load_err = Some(e.to_string()),
+                        }
+                        match patches_res {
+                            Ok((patches, has_more_patches)) => {
+                                app.cloud_patches_cursor = patches.last().map(PatchPageCursor::from_record);
+                                app.cloud_patches = patches;
+                                app.cloud_patches_has_more = has_more_patches;
+                                app.loading_more_patches = false;
+                            }
+                            Err(e) => {
+                                if load_err.is_none() {
+                                    load_err = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = load_err {
+                        app.notify_toast(
+                            ToastKind::Error,
+                            format!(
+                                "{}: {err}",
+                                app.language.t(
+                                    "Failed to load local workspaces/patches",
+                                    "로컬 워크스페이스/패치 불러오기 실패"
+                                )
+                            ),
+                            cx,
+                        );
+                    }
                     cx.notify();
                 });
             }
@@ -1744,6 +1787,7 @@ impl GitHedgehogApp {
             cloud_patches_cursor: None,
             cloud_patches_has_more: false,
             loading_more_patches: false,
+            local_store_mutated: false,
             expanded_patch_id: None,
             expanded_patch_preview: None,
             patch_preview_request: uuid::Uuid::nil(),
@@ -2925,7 +2969,7 @@ impl GitHedgehogApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.show_startup_splash {
+        if self.show_startup_splash || self.current_overlay_loading().is_some() {
             return;
         }
         let key = ev.keystroke.key.as_str();
@@ -2973,7 +3017,11 @@ impl GitHedgehogApp {
 
         match key {
             "k" if !mods.shift => {
-                self.open_command_palette(window, cx);
+                if self.modal == ModalKind::CommandPalette {
+                    self.close_active_modal(cx);
+                } else if self.modal == ModalKind::None {
+                    self.open_command_palette(window, cx);
+                }
             }
             "`" if !mods.shift
                 && self.modal == ModalKind::None
@@ -2988,7 +3036,10 @@ impl GitHedgehogApp {
                     && self.active_main_tab == MainTab::Repository
                     && !self.terminal_input.focus_handle(cx).is_focused(window)
                     && self.active_repo().is_some_and(|r| {
-                        r.workspace_view == WorkspaceView::FileStatus && r.diff_mode != DiffViewMode::Editor
+                        r.workspace_view == WorkspaceView::FileStatus
+                            && r.diff_mode != DiffViewMode::Editor
+                            && (!r.status.staged.is_empty() || r.amend_commit)
+                            && !r.status.has_conflicts()
                     }) =>
             {
                 self.commit_changes(window, cx);
@@ -3432,6 +3483,11 @@ impl GitHedgehogApp {
                 }
 
                 if opened_count > 0 {
+                    app.commit_context_menu = None;
+                    if !matches!(app.modal, ModalKind::Confirm { .. }) {
+                        app.modal = ModalKind::None;
+                        app.suspended_modal = None;
+                    }
                     app.active_repo_idx = target_idx;
                     app.show_new_tab = false;
                     app.active_main_tab = MainTab::Repository;
@@ -4170,6 +4226,7 @@ impl GitHedgehogApp {
         repo.loading_file = true;
         let request = uuid::Uuid::new_v4();
         repo.file_request = request;
+        repo.editor_load_request = uuid::Uuid::new_v4();
         let old_path = if staged {
             repo.status
                 .staged
@@ -4355,6 +4412,7 @@ impl GitHedgehogApp {
             .detach();
             return;
         }
+        repo.editor_load_request = uuid::Uuid::new_v4();
         repo.diff_mode = target;
         if target == DiffViewMode::Blame {
             self.load_blame(cx);
@@ -4370,14 +4428,18 @@ impl GitHedgehogApp {
             return;
         };
         let path = diff.path.clone();
+        if repo.saving_editor_path.as_deref() == Some(path.as_str()) {
+            return;
+        }
         let Some(draft) = repo.drafts.get(&path) else {
             return;
         };
         let original = draft.original.clone();
         let save_version = draft.edit_version;
         let edited = draft.input.read(cx).value().to_string();
-        // Cancel any in-flight disk reload so it cannot overwrite the file being saved.
+        // Cancel any in-flight disk reload and guard against concurrent double-saves.
         repo.editor_load_request = uuid::Uuid::new_v4();
+        repo.saving_editor_path = Some(path.clone());
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
         let untracked = repo.active_diff_untracked;
@@ -4405,6 +4467,11 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
+                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root)
+                    && repo.saving_editor_path.as_deref() == Some(path.as_str())
+                {
+                    repo.saving_editor_path = None;
+                }
                 let l = app.language;
                 match res {
                     Ok(Ok((content, updated_diff))) => {
@@ -4422,6 +4489,7 @@ impl GitHedgehogApp {
                             repo.invalidate_blame();
                             if let Some(diff) = updated_diff
                                 && repo.active_file_diff.as_ref().is_some_and(|d| d.path == path)
+                                && (!repo.active_diff_staged || !diff.hunks.is_empty())
                             {
                                 repo.active_diff_staged = false;
                                 repo.set_active_file_diff(Some(diff));
@@ -4455,6 +4523,21 @@ impl GitHedgehogApp {
     }
 
     pub fn reload_editor_file_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, is_dirty)) = self.active_repo().and_then(|repo| {
+            let diff = repo.active_file_diff.as_ref().filter(|d| !d.is_binary)?;
+            let is_dirty = repo.drafts.get(&diff.path).is_some_and(|d| d.is_dirty(cx));
+            Some((diff.path.clone(), is_dirty))
+        }) else {
+            return;
+        };
+        if is_dirty {
+            self.ask_confirmation(DestructiveAction::ReloadEditorFile { path }, cx);
+            return;
+        }
+        self.execute_reload_editor_file_from_disk(window, cx);
+    }
+
+    fn execute_reload_editor_file_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo_mut() else {
             return;
         };
@@ -4750,6 +4833,16 @@ impl GitHedgehogApp {
                 );
             }
             DestructiveAction::Discard { path, untracked } => self.run_discard(&path, untracked, cx),
+            DestructiveAction::ReloadEditorFile { path } => {
+                if repo.active_file_diff.as_ref().is_some_and(|d| d.path == path) {
+                    self.execute_reload_editor_file_from_disk(window, cx);
+                }
+            }
+            DestructiveAction::ReloadConflictFile { path } => {
+                if repo.active_conflict.as_ref().is_some_and(|c| c.path == path) {
+                    self.execute_reload_active_conflict_from_disk(cx);
+                }
+            }
             DestructiveAction::Hunk {
                 path,
                 index,
@@ -4922,6 +5015,7 @@ impl GitHedgehogApp {
             let _ = this.update(cx, |app, cx| match res {
                 Ok(Ok((file_path, patch, updated))) => {
                     if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                        repo.drafts.remove(&file_path);
                         if let Some(p) = patch {
                             let branch = repo.summary.head_branch.clone();
                             let head_oid = repo.summary.head_oid.clone();
@@ -6022,6 +6116,12 @@ impl GitHedgehogApp {
                             {
                                 repo.undo = UndoManager::new();
                                 repo.drafts.clear();
+                                repo.active_conflict = None;
+                                repo.conflict_drafts.clear();
+                                repo.conflict_output_lines = Arc::new(Vec::new());
+                                if repo.workspace_view == WorkspaceView::MergeConflict {
+                                    repo.workspace_view = WorkspaceView::FileStatus;
+                                }
                                 repo.clear_file_selection();
                             }
                         } else if let Some(repo) = app
@@ -6758,6 +6858,20 @@ impl GitHedgehogApp {
     /// Explicitly discards any unsaved conflict resolution draft for the currently open conflict
     /// file and reloads it fresh from disk (or returns to File Status if conflict markers are gone).
     pub fn reload_active_conflict_from_disk(&mut self, cx: &mut Context<Self>) {
+        let Some((path, has_edits)) = self.active_repo().and_then(|repo| {
+            let cf = repo.active_conflict.as_ref()?;
+            Some((cf.path.clone(), conflict_has_unsaved_edits(cf)))
+        }) else {
+            return;
+        };
+        if has_edits {
+            self.ask_confirmation(DestructiveAction::ReloadConflictFile { path }, cx);
+            return;
+        }
+        self.execute_reload_active_conflict_from_disk(cx);
+    }
+
+    fn execute_reload_active_conflict_from_disk(&mut self, cx: &mut Context<Self>) {
         let Some((repo_root, path, req_id)) = self.active_repo_mut().and_then(|repo| {
             let path = repo.active_conflict.as_ref()?.path.clone();
             let req_id = uuid::Uuid::new_v4();
@@ -6920,10 +7034,13 @@ impl GitHedgehogApp {
                             .iter_mut()
                             .find(|r| r.engine.repo_path == repo_root)
                         {
-                            repo.active_conflict = None;
                             repo.conflict_drafts.remove(&path);
-                            repo.conflict_output_lines = Arc::new(Vec::new());
-                            repo.workspace_view = WorkspaceView::FileStatus;
+                            repo.drafts.remove(&path);
+                            if repo.active_conflict.as_ref().is_some_and(|c| c.path == path) {
+                                repo.active_conflict = None;
+                                repo.conflict_output_lines = Arc::new(Vec::new());
+                                repo.workspace_view = WorkspaceView::FileStatus;
+                            }
                         }
                         app.refresh_working_tree_by_path(&repo_root, cx);
                         app.notify_toast(
@@ -7112,6 +7229,9 @@ impl GitHedgehogApp {
                         repo.rebase_onto.clear();
                         repo.rebase_branch = None;
                         repo.rebase_head_oid.clear();
+                        repo.active_conflict = None;
+                        repo.conflict_drafts.clear();
+                        repo.conflict_output_lines = Arc::new(Vec::new());
                     }
                 }
                 app.refresh_repo_by_path(&path, cx);
@@ -8259,6 +8379,7 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| match res {
                 Ok(Ok(saved)) => {
+                    app.local_store_mutated = true;
                     app.workspaces.insert(0, saved);
                     app.notify_toast(
                         ToastKind::Success,
@@ -8468,6 +8589,7 @@ impl GitHedgehogApp {
                 app.end_busy();
                 match res {
                     Ok(Ok(saved)) => {
+                        app.local_store_mutated = true;
                         app.cloud_patches.insert(0, saved);
                         app.notify_toast(
                             ToastKind::Success,
@@ -8745,6 +8867,7 @@ impl GitHedgehogApp {
                 app.end_busy();
                 match res {
                     Ok(Ok(())) => {
+                        app.local_store_mutated = true;
                         if is_workspace {
                             app.workspaces.retain(|w| w.id != id);
                             app.notify_toast(

@@ -40,6 +40,8 @@ impl Drop for TerminalSession {
         let job_object = self.job_object.take();
         #[cfg(unix)]
         let child_pid = self.child_pid;
+        #[cfg(unix)]
+        let already_exited = self.exited.load(Ordering::Acquire);
 
         // Offload OS process termination, handle closing, and reaping onto a background reaper
         // thread so dropping a terminal session or closing a repo tab NEVER deadlocks or blocks
@@ -47,8 +49,12 @@ impl Drop for TerminalSession {
         let reap = move || {
             #[cfg(target_os = "windows")]
             drop(job_object);
+            // Only signal `-pgid` while we STILL own the unreaped `child` handle (otherwise
+            // `pty-reader` already waited on the process and the OS may have recycled its PID!).
             #[cfg(unix)]
-            if let Some(pid) = child_pid
+            if child.is_some()
+                && !already_exited
+                && let Some(pid) = child_pid
                 && let Ok(pgid) = i32::try_from(pid)
                 && pgid > 1
             {

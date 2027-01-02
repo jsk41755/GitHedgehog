@@ -4133,4 +4133,87 @@ mod integration_tests {
 
         let _ = std::fs::remove_dir_all(&repo.repo_path);
     }
+
+    #[test]
+    fn hard_reset_merge_abort_untracked_hunk_stage_force_refspec_and_clean_apply_guards() {
+        let repo = file_test_repo();
+
+        // 1. Hard Reset must block overwriting an ignored local file tracked in the target commit.
+        std::fs::write(repo.repo_path.join("secret.env"), "TRACKED_IN_C1\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("c1 with secret", false, false).unwrap();
+        let c1 = repo.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        std::fs::remove_file(repo.repo_path.join("secret.env")).unwrap();
+        std::fs::write(repo.repo_path.join(".gitignore"), "secret.env\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("c2 remove and ignore secret", false, false).unwrap();
+        std::fs::write(repo.repo_path.join("secret.env"), "LOCAL_KEYS\n").unwrap();
+
+        let err = repo
+            .reset(&c1, ResetMode::Hard)
+            .expect_err("Hard reset must block overwriting ignored local secret.env");
+        assert!(err.to_string().contains("secret.env"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(repo.repo_path.join("secret.env")).unwrap(),
+            "LOCAL_KEYS\n"
+        );
+        std::fs::remove_file(repo.repo_path.join("secret.env")).unwrap();
+
+        // 2. Partial hunk/line staging must work on untracked files (and still reject stale edits).
+        std::fs::write(repo.repo_path.join("brand_new.txt"), "line1\nline2\nline3\n").unwrap();
+        let untracked_diff = repo.file_diff("brand_new.txt", false, true).unwrap();
+        repo.stage_lines(&untracked_diff, 0, &[0]).unwrap();
+        let staged_new = repo.run_git(&["show", ":brand_new.txt"]).unwrap();
+        assert_eq!(staged_new, "line1\n");
+        repo.unstage_file("brand_new.txt").unwrap();
+        std::fs::remove_file(repo.repo_path.join("brand_new.txt")).unwrap();
+
+        // 3. Normal push must reject `+ref:ref` force-push refspecs.
+        let err = repo
+            .push(false, false, "origin", Some("+main:main"))
+            .expect_err("normal push must reject +ref:ref force refspec");
+        assert!(err.to_string().contains("Force-push refspecs"), "got: {err}");
+
+        // 4. `apply_patch` must refuse during active merge, and `merge_abort` must guard ignored
+        //    files created during the conflict pause at paths deleted by the incoming merge.
+        std::fs::write(repo.repo_path.join("conflict.txt"), "base\n").unwrap();
+        std::fs::write(repo.repo_path.join("gone.env"), "tracked-on-main\n").unwrap();
+        repo.run_git(&["add", "-f", "conflict.txt", "gone.env"]).unwrap();
+        repo.commit("base merge", false, false).unwrap();
+
+        repo.create_branch("incoming", None, true).unwrap();
+        std::fs::write(repo.repo_path.join("conflict.txt"), "incoming\n").unwrap();
+        std::fs::remove_file(repo.repo_path.join("gone.env")).unwrap();
+        std::fs::write(repo.repo_path.join(".gitignore"), "secret.env\ngone.env\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("incoming deletes gone.env", false, false).unwrap();
+
+        repo.checkout("main").unwrap();
+        std::fs::write(repo.repo_path.join("conflict.txt"), "ours\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("ours edits conflict", false, false).unwrap();
+
+        let _ = repo.merge("incoming", false);
+        assert_eq!(repo.detect_repo_state(), RepoState::Merging);
+        let err = repo
+            .apply_patch("diff --git a/x b/x\n")
+            .expect_err("apply_patch must refuse while RepoState::Merging");
+        assert!(err.to_string().contains("active Git operation"), "got: {err}");
+
+        std::fs::write(repo.repo_path.join("gone.env"), "LOCAL_DURING_MERGE\n").unwrap();
+        let err = repo
+            .merge_abort()
+            .expect_err("merge_abort must block overwriting ignored local gone.env");
+        assert!(err.to_string().contains("gone.env"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(repo.repo_path.join("gone.env")).unwrap(),
+            "LOCAL_DURING_MERGE\n"
+        );
+        std::fs::remove_file(repo.repo_path.join("gone.env")).unwrap();
+        repo.merge_abort().unwrap();
+        assert_eq!(repo.detect_repo_state(), RepoState::Clean);
+
+        let _ = std::fs::remove_dir_all(&repo.repo_path);
+    }
 }

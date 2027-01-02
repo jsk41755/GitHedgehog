@@ -428,7 +428,16 @@ impl UndoActionKind {
                                         )
                                     })?;
                                 engine.reset(prev_oid, ResetMode::Soft)?;
-                                engine.run_git(&["read-tree", tree_oid])?;
+                                if let Err(e) = engine.run_git(&["read-tree", tree_oid]) {
+                                    // Roll HEAD back to `target_oid` so HEAD and index never stay
+                                    // permanently desynchronized if `read-tree` fails.
+                                    if let Err(rb_err) = engine.reset(target_oid, ResetMode::Soft) {
+                                        return Err(HedgehogError::InvalidOperation(format!(
+                                            "Failed to restore previous staged index ({e}) and could not roll back HEAD ({rb_err})"
+                                        )));
+                                    }
+                                    return Err(e);
+                                }
                             } else {
                                 engine.reset(prev_oid, ResetMode::Mixed)?;
                             }

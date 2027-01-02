@@ -433,6 +433,22 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                     l.t("Discard unstaged changes?", "스테이징하지 않은 변경을 버릴까요?"), path,
                     l.t("The file will be restored from the index. Some changes cannot be recovered.",
                         "파일이 인덱스 상태로 돌아갑니다. 일부 변경은 복구할 수 없습니다.")),
+                DestructiveAction::ReloadEditorFile { path } => (
+                    l.t("Reload file from disk?", "디스크에서 파일을 다시 불러올까요?"),
+                    path,
+                    l.t(
+                        "Your unsaved edits in the code editor will be discarded and replaced with the file on disk.",
+                        "코드 편집기의 저장하지 않은 수정 내용이 삭제되고 디스크의 파일 내용으로 교체됩니다.",
+                    ),
+                ),
+                DestructiveAction::ReloadConflictFile { path } => (
+                    l.t("Reload conflict file from disk?", "충돌 파일을 디스크에서 다시 불러올까요?"),
+                    path,
+                    l.t(
+                        "Your unsaved conflict resolutions for this file will be discarded and reloaded from disk.",
+                        "이 파일의 저장하지 않은 충돌 해결 선택 내용이 삭제되고 디스크에서 다시 불러옵니다.",
+                    ),
+                ),
                 DestructiveAction::Hunk {path, index, ..} => (
                     l.t("Discard this hunk?", "이 변경 구간을 버릴까요?"), format!("{path} #{}", index+1),
                     l.t("This will remove the selected changes from disk.", "선택한 변경 구간을 디스크에서 제거합니다.")),

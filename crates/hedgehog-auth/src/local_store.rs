@@ -1221,6 +1221,26 @@ impl LocalDb {
                     run_rollback(rollback_ops);
                     return Err(e);
                 }
+                // Also retire any legacy mixed-case sidecar for THIS patch ID (e.g. `MyPatch.patch`
+                // alongside new `h_<sha256>.patch`) so `read_patch_body` can never fall back to a
+                // stale legacy body after an upsert.
+                if let Some(legacy_name) = Self::legacy_sidecar_filename(&p.id)
+                    && legacy_name != canonical_name
+                    && Self::exact_filename_in_set(&exact_entries, &legacy_name)
+                {
+                    let legacy_path = patches_dir.join(&legacy_name);
+                    let staged = patches_dir.join(format!(".mig-{}.tmp", rand::random::<u64>()));
+                    if let Err(e) = fs::rename(&legacy_path, &staged) {
+                        run_rollback(rollback_ops);
+                        return Err(e.into());
+                    }
+                    exact_entries.remove(OsStr::new(&legacy_name));
+                    rollback_ops.push(RollbackOp::RestoreRename {
+                        orig: legacy_path,
+                        moved: staged.clone(),
+                    });
+                    post_commit_cleanup.push_back(staged);
+                }
                 let existed = Self::exact_filename_in_set(&exact_entries, &canonical_name);
                 if existed {
                     let target = patches_dir.join(&canonical_name);
@@ -2305,6 +2325,28 @@ mod tests {
         assert_eq!(del_store.read_patch_body("keep-p").unwrap(), full_diff);
 
         let _ = fs::remove_dir_all(&del_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_case_legacy_patch_upsert_retires_stale_legacy_sidecar() {
+        let dir = std::env::temp_dir().join(format!("hedgehog-upsert-mix-{}", rand::random::<u64>()));
+        let patches_dir = dir.join("offline_patches");
+        fs::create_dir_all(&patches_dir).unwrap();
+        let old_diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+v1\n";
+        fs::write(patches_dir.join("MyPatch.patch"), old_diff).unwrap();
+        let store = LocalStore::in_dir(&dir);
+
+        // Upsert `"MyPatch"` with a plain/custom body: must retire stale `MyPatch.patch` so
+        // `read_patch_body("MyPatch")` returns the newly saved body, never `old_diff`.
+        let new_body = "plain updated patch notes v2\n";
+        store.save_patch(sample_patch("MyPatch", new_body, 100)).unwrap();
+        assert!(
+            !patches_dir.join("MyPatch.patch").exists(),
+            "stale legacy MyPatch.patch must be retired on upsert"
+        );
+        assert_eq!(store.read_patch_body("MyPatch").unwrap(), new_body);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

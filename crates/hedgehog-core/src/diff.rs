@@ -350,6 +350,21 @@ fn parse_diff_git_header(line: &str) -> (String, String) {
         let b_clean = b.strip_prefix("b/").unwrap_or(&b).to_string();
         return (a.to_string(), b_clean);
     }
+    // Exact identical-path check (`a/<X> b/<X>`) handles unquoted filenames containing `" b/"`
+    // (e.g. `notes b/secret.env`) without splitting at the wrong `" b/"` occurrence.
+    if let Some(after_a) = rest.strip_prefix("a/")
+        && after_a.len() >= 3
+        && (after_a.len() - 3).is_multiple_of(2)
+    {
+        let half = (after_a.len() - 3) / 2;
+        if after_a.is_char_boundary(half)
+            && after_a.as_bytes()[half..half + 3] == *b" b/"
+            && after_a[..half] == after_a[half + 3..]
+        {
+            let p = after_a[..half].to_string();
+            return (p.clone(), p);
+        }
+    }
     if let Some(pos) = rest.rfind(" b/") {
         let a = rest[..pos].strip_prefix("a/").unwrap_or(&rest[..pos]);
         let b = &rest[pos + 3..];
@@ -708,5 +723,28 @@ diff --git \"a/\\355\\225\\234\\352\\270\\200.txt\" \"b/\\355\\225\\234\\352\\27
         // Stage only `+added` (index 2) while `-old` had no trailing newline.
         let patch = build_line_patch(&diffs[0], 0, &[2], false).unwrap();
         assert!(patch.contains("-old\n\\ No newline at end of file\n+old\n+added\n"));
+    }
+
+    #[test]
+    fn parses_unquoted_paths_containing_space_b_slash() {
+        let diff_with_b_slash = "\
+diff --git a/notes b/secret.env b/notes b/secret.env
+deleted file mode 100644
+--- a/notes b/secret.env
++++ /dev/null
+@@ -1 +0,0 @@
+-top-secret
+";
+        let diffs = parse_unified_diff(diff_with_b_slash);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "notes b/secret.env");
+        assert_eq!(diffs[0].old_path, None);
+
+        let empty_new = "\
+diff --git a/notes b/empty.env b/notes b/empty.env
+new file mode 100644
+";
+        let paths = extract_patch_target_paths(empty_new);
+        assert_eq!(paths, vec!["notes b/empty.env".to_string()]);
     }
 }

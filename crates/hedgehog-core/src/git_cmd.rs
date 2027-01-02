@@ -38,12 +38,17 @@ pub(crate) const SCRUBBED_GIT_ENV_VARS: &[&str] = &[
     "GIT_NAMESPACE",
     "GIT_PREFIX",
     "GIT_SUPER_PREFIX",
+    "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_ICASE_PATHSPECS",
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_LITERAL_PATHSPECS",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIFF_OPTS",
 ];
 
 /// Composable Git configuration isolation profiles applied before the subcommand.
@@ -218,13 +223,16 @@ impl<'a> GitCmd<'a> {
     }
 
     fn is_config_subcommand(&self) -> bool {
-        // Walk past leading `-c k=v` or `--flag` options in caller args to inspect the subcommand.
+        // Walk past leading global options (including two-token forms) to inspect the subcommand.
         let mut iter = self.args.iter();
         while let Some(tok) = iter.next() {
             let Some(s) = tok.to_str() else {
                 return false;
             };
-            if s == "-c" || s == "-C" {
+            if matches!(
+                s,
+                "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            ) {
                 let _ = iter.next();
                 continue;
             }
@@ -303,6 +311,8 @@ impl<'a> GitCmd<'a> {
                         "diff.relative=false",
                         "-c",
                         "diff.suppressBlankEmpty=false",
+                        "-c",
+                        "diff.submodule=short",
                     ]);
                 }
                 GitExecProfile::PatchApply => {

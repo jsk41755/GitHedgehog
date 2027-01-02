@@ -1271,6 +1271,10 @@ fn watch_linux_git_dir(watcher: &mut RecommendedWatcher, git_dir: &Path, watched
     if refs.is_dir() && watched.len() < MAX_LINUX_WATCHED_DIRS {
         watch_linux_subtree(watcher, &refs, git_dir, watched, None, false);
     }
+    let reftable = git_dir.join("reftable");
+    if reftable.is_dir() && watched.len() < MAX_LINUX_WATCHED_DIRS {
+        watch_linux_subtree(watcher, &reftable, git_dir, watched, None, false);
+    }
 }
 
 #[cfg(target_os = "linux")]

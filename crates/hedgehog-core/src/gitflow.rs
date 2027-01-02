@@ -17,16 +17,18 @@ pub struct GitFlowFinishOutcome {
     pub cleanup_warning: Option<String>,
 }
 
-fn branch_exists(engine: &GitEngine, name: &str) -> bool {
+fn branch_exists(engine: &GitEngine, name: &str) -> Result<bool> {
     engine
-        .run_git(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")])
-        .is_ok()
+        .git_cmd()
+        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")])
+        .run_bool_exit0_or_1()
 }
 
-fn tag_exists(engine: &GitEngine, name: &str) -> bool {
+fn tag_exists(engine: &GitEngine, name: &str) -> Result<bool> {
     engine
-        .run_git(&["show-ref", "--verify", "--quiet", &format!("refs/tags/{name}")])
-        .is_ok()
+        .git_cmd()
+        .args(["show-ref", "--verify", "--quiet", &format!("refs/tags/{name}")])
+        .run_bool_exit0_or_1()
 }
 
 fn ensure_clean_worktree(engine: &GitEngine) -> Result<()> {
@@ -63,11 +65,11 @@ impl GitFlow {
         }
 
         // Resolve production branch BEFORE persisting any gitflow.* config keys.
-        let effective_master = if branch_exists(engine, &cfg.master_branch) {
+        let effective_master = if branch_exists(engine, &cfg.master_branch)? {
             cfg.master_branch.clone()
-        } else if cfg.master_branch == "main" && branch_exists(engine, "master") {
+        } else if cfg.master_branch == "main" && branch_exists(engine, "master")? {
             "master".to_string()
-        } else if cfg.master_branch == "master" && branch_exists(engine, "main") {
+        } else if cfg.master_branch == "master" && branch_exists(engine, "main")? {
             "main".to_string()
         } else {
             return Err(HedgehogError::InvalidOperation(format!(
@@ -76,13 +78,9 @@ impl GitFlow {
             )));
         };
 
-        // Ensure develop branch exists from the production branch (`refs/heads/<master>` so a
-        // same-named tag can never hijack the start point) before writing any gitflow.* config.
-        if !branch_exists(engine, &cfg.develop_branch) {
-            let master_ref = format!("refs/heads/{effective_master}");
-            engine.create_branch(&cfg.develop_branch, Some(&master_ref), true)?;
-        }
-
+        // Write `gitflow.*` config inside an uncommitted `GitConfigTxn` FIRST so if any config key
+        // fails, `develop` is never created; and if creating/checking out `develop` fails, dropping
+        // `txn` automatically rolls back all 6 config keys!
         let mut txn = GitConfigTxn::begin(engine);
         txn.set_local("gitflow.branch.master", &effective_master)?;
         txn.set_local("gitflow.branch.develop", &cfg.develop_branch)?;
@@ -90,6 +88,12 @@ impl GitFlow {
         txn.set_local("gitflow.prefix.release", &cfg.release_prefix)?;
         txn.set_local("gitflow.prefix.hotfix", &cfg.hotfix_prefix)?;
         txn.set_local("gitflow.prefix.versiontag", &cfg.version_tag_prefix)?;
+
+        if !branch_exists(engine, &cfg.develop_branch)? {
+            let master_ref = format!("refs/heads/{effective_master}");
+            engine.create_branch(&cfg.develop_branch, Some(&master_ref), true)?;
+        }
+
         txn.commit();
         Ok(())
     }
@@ -121,6 +125,11 @@ impl GitFlow {
     }
 
     pub fn start_feature(engine: &GitEngine, name: &str) -> Result<String> {
+        if engine.detect_repo_state() != RepoState::Clean {
+            return Err(HedgehogError::InvalidOperation(
+                "Finish or abort the current Git operation first".into(),
+            ));
+        }
         let cfg = Self::read_config(engine);
         let clean = strip_prefix_trimmed(name, &cfg.feature_prefix);
         if clean.is_empty() {
@@ -128,7 +137,7 @@ impl GitFlow {
                 "Feature name cannot be empty".into(),
             ));
         }
-        if !branch_exists(engine, &cfg.develop_branch) {
+        if !branch_exists(engine, &cfg.develop_branch)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Develop branch '{}' does not exist",
                 cfg.develop_branch
@@ -154,12 +163,12 @@ impl GitFlow {
             ));
         }
         let branch = format!("{}{}", cfg.feature_prefix, clean);
-        if !branch_exists(engine, &branch) {
+        if !branch_exists(engine, &branch)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Feature branch '{branch}' does not exist"
             )));
         }
-        if !branch_exists(engine, &cfg.develop_branch) {
+        if !branch_exists(engine, &cfg.develop_branch)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Develop branch '{}' does not exist",
                 cfg.develop_branch
@@ -191,6 +200,11 @@ impl GitFlow {
     }
 
     pub fn start_release(engine: &GitEngine, version: &str) -> Result<String> {
+        if engine.detect_repo_state() != RepoState::Clean {
+            return Err(HedgehogError::InvalidOperation(
+                "Finish or abort the current Git operation first".into(),
+            ));
+        }
         let cfg = Self::read_config(engine);
         let clean = strip_prefix_trimmed(version, &cfg.release_prefix);
         if clean.is_empty() {
@@ -198,7 +212,7 @@ impl GitFlow {
                 "Release version cannot be empty".into(),
             ));
         }
-        if !branch_exists(engine, &cfg.develop_branch) {
+        if !branch_exists(engine, &cfg.develop_branch)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Develop branch '{}' does not exist",
                 cfg.develop_branch
@@ -221,18 +235,18 @@ impl GitFlow {
         }
         let branch = format!("{}{}", cfg.release_prefix, clean);
         let tag = format!("{}{}", cfg.version_tag_prefix, clean);
-        if !branch_exists(engine, &branch) {
+        if !branch_exists(engine, &branch)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Release branch '{branch}' does not exist"
             )));
         }
-        if !branch_exists(engine, &cfg.master_branch) || !branch_exists(engine, &cfg.develop_branch) {
+        if !branch_exists(engine, &cfg.master_branch)? || !branch_exists(engine, &cfg.develop_branch)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Branches '{}' and '{}' must both exist",
                 cfg.master_branch, cfg.develop_branch
             )));
         }
-        if tag_exists(engine, &tag) {
+        if tag_exists(engine, &tag)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Tag '{tag}' already exists"
             )));
@@ -268,6 +282,11 @@ impl GitFlow {
     }
 
     pub fn start_hotfix(engine: &GitEngine, version: &str) -> Result<String> {
+        if engine.detect_repo_state() != RepoState::Clean {
+            return Err(HedgehogError::InvalidOperation(
+                "Finish or abort the current Git operation first".into(),
+            ));
+        }
         let cfg = Self::read_config(engine);
         let clean = strip_prefix_trimmed(version, &cfg.hotfix_prefix);
         if clean.is_empty() {
@@ -275,7 +294,7 @@ impl GitFlow {
                 "Hotfix version cannot be empty".into(),
             ));
         }
-        if !branch_exists(engine, &cfg.master_branch) {
+        if !branch_exists(engine, &cfg.master_branch)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Production branch '{}' does not exist",
                 cfg.master_branch
@@ -298,18 +317,18 @@ impl GitFlow {
         }
         let branch = format!("{}{}", cfg.hotfix_prefix, clean);
         let tag = format!("{}{}", cfg.version_tag_prefix, clean);
-        if !branch_exists(engine, &branch) {
+        if !branch_exists(engine, &branch)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Hotfix branch '{branch}' does not exist"
             )));
         }
-        if !branch_exists(engine, &cfg.master_branch) || !branch_exists(engine, &cfg.develop_branch) {
+        if !branch_exists(engine, &cfg.master_branch)? || !branch_exists(engine, &cfg.develop_branch)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Branches '{}' and '{}' must both exist",
                 cfg.master_branch, cfg.develop_branch
             )));
         }
-        if tag_exists(engine, &tag) {
+        if tag_exists(engine, &tag)? {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Tag '{tag}' already exists"
             )));
@@ -355,14 +374,20 @@ fn verify_completed_gitflow_merge(
             "Merge of '{source_branch}' into '{target_branch}' did not finish cleanly; resolve or abort before retrying."
         )));
     }
+    if engine.current_branch_name()?.as_deref() != Some(target_branch) {
+        return Err(HedgehogError::InvalidOperation(format!(
+            "Expected checked-out branch '{target_branch}' after merging '{source_branch}'."
+        )));
+    }
     let head_oid = engine
         .run_git(&["rev-parse", "--verify", "HEAD"])?
         .trim()
         .to_string();
     let source_ref = format!("refs/heads/{source_branch}");
-    if engine
-        .run_git(&["merge-base", "--is-ancestor", &source_ref, &head_oid])
-        .is_err()
+    if !engine
+        .git_cmd()
+        .args(["merge-base", "--is-ancestor", &source_ref, &head_oid])
+        .run_bool_exit0_or_1()?
     {
         return Err(HedgehogError::InvalidOperation(format!(
             "Branch '{source_branch}' was not merged into '{target_branch}'."

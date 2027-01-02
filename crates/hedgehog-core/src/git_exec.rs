@@ -10,7 +10,8 @@ use crate::models::{
     WorkingTreeStatus, WorktreeInfo,
 };
 use crate::txn::{
-    FileLock, GitConfigTxn, HeadSnapshot, commit_two_phase_locked, rename_with_retry, write_text_file_cas,
+    AdvisoryLock, FileLock, GitConfigTxn, HeadSnapshot, commit_two_phase_locked, rename_with_retry,
+    write_text_file_cas,
 };
 use std::collections::HashMap;
 use std::io::Read;
@@ -210,16 +211,20 @@ impl GitEngine {
 
     /// Returns the canonical checked-out branch name (e.g. `v1`, never Git's disambiguated
     /// `heads/v1` when a tag shares the same name), or `Ok(None)` when `HEAD` is detached.
+    /// Fails closed on real Git/repo errors (exit > 1 or error stderr).
     pub fn current_branch_name(&self) -> Result<Option<String>> {
-        match self.run_git(&["symbolic-ref", "--quiet", "HEAD"]) {
-            Ok(raw) => Ok(raw
-                .trim()
-                .strip_prefix("refs/heads/")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)),
-            Err(HedgehogError::GitCommandFailed { .. }) => Ok(None),
-            Err(e) => Err(e),
-        }
+        let Some(raw) = self
+            .git_cmd()
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .run_optional_exit0_or_1()?
+        else {
+            return Ok(None);
+        };
+        Ok(raw
+            .trim()
+            .strip_prefix("refs/heads/")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned))
     }
 
     /// Lightweight live snapshot of `(current_branch_name, head_oid)` used to detect
@@ -235,40 +240,76 @@ impl GitEngine {
     }
 
     /// Reads repository config values (`user.*`, `gitflow.*`, `commit.gpgsign`, `gpg.format`)
-    /// in a single `git config --list` invocation so callers can run it in parallel with
-    /// [`Self::working_tree_status_with_head`] instead of spawning 4 sequential Git processes.
+    /// in a single `git config --list --null` invocation so multiline values cannot spoof keys and
+    /// valueless boolean entries (`[commit]\n\tgpgsign`) are accurately recognized as `true`.
     pub fn read_repo_config(&self) -> RepoConfigSnapshot {
         let mut cfg = RepoConfigSnapshot {
             signing_format: "openpgp".to_string(),
             ..RepoConfigSnapshot::default()
         };
-        if let Ok(cfg_out) = self.run_git(&["config", "--list"]) {
-            for line in cfg_out.lines() {
-                if let Some((key, val)) = line.split_once('=') {
-                    let v = val.trim();
-                    match key {
-                        "gitflow.branch.master" if !v.is_empty() => {
+        if let Ok(cfg_bytes) = self
+            .git_cmd()
+            .profile(GitExecProfile::RawConfig)
+            .args(["config", "--list", "--null"])
+            .run_bytes()
+        {
+            for rec in cfg_bytes.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+                let (key, val_opt) = match rec.iter().position(|&b| b == b'\n') {
+                    Some(pos) => (
+                        String::from_utf8_lossy(&rec[..pos]),
+                        Some(String::from_utf8_lossy(&rec[pos + 1..])),
+                    ),
+                    None => (String::from_utf8_lossy(rec), None),
+                };
+                match key.as_ref() {
+                    "gitflow.branch.master" => {
+                        if let Some(v) = val_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                             cfg.gitflow_initialized = true;
                             cfg.gitflow_config.master_branch = v.to_string();
                         }
-                        "gitflow.branch.develop" if !v.is_empty() => {
+                    }
+                    "gitflow.branch.develop" => {
+                        if let Some(v) = val_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                             cfg.gitflow_config.develop_branch = v.to_string();
                         }
-                        "gitflow.prefix.feature" => cfg.gitflow_config.feature_prefix = v.to_string(),
-                        "gitflow.prefix.release" => cfg.gitflow_config.release_prefix = v.to_string(),
-                        "gitflow.prefix.hotfix" => cfg.gitflow_config.hotfix_prefix = v.to_string(),
-                        "gitflow.prefix.versiontag" => cfg.gitflow_config.version_tag_prefix = v.to_string(),
-                        "user.name" => cfg.user_name = v.to_string(),
-                        "user.email" => cfg.user_email = v.to_string(),
-                        "commit.gpgsign" => {
-                            cfg.signing_enabled =
-                                matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
-                        }
-                        "gpg.format" if !v.is_empty() => {
+                    }
+                    "gitflow.prefix.feature" => {
+                        cfg.gitflow_config.feature_prefix =
+                            val_opt.as_deref().map(str::trim).unwrap_or("").to_string();
+                    }
+                    "gitflow.prefix.release" => {
+                        cfg.gitflow_config.release_prefix =
+                            val_opt.as_deref().map(str::trim).unwrap_or("").to_string();
+                    }
+                    "gitflow.prefix.hotfix" => {
+                        cfg.gitflow_config.hotfix_prefix =
+                            val_opt.as_deref().map(str::trim).unwrap_or("").to_string();
+                    }
+                    "gitflow.prefix.versiontag" => {
+                        cfg.gitflow_config.version_tag_prefix =
+                            val_opt.as_deref().map(str::trim).unwrap_or("").to_string();
+                    }
+                    "user.name" => {
+                        cfg.user_name = val_opt.as_deref().map(str::trim).unwrap_or("").to_string();
+                    }
+                    "user.email" => {
+                        cfg.user_email = val_opt.as_deref().map(str::trim).unwrap_or("").to_string();
+                    }
+                    "commit.gpgsign" => {
+                        cfg.signing_enabled = match val_opt.as_deref() {
+                            None => true,
+                            Some(v) => matches!(
+                                v.trim().to_ascii_lowercase().as_str(),
+                                "true" | "yes" | "on" | "1"
+                            ),
+                        };
+                    }
+                    "gpg.format" => {
+                        if let Some(v) = val_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                             cfg.signing_format = v.to_string();
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
         }
@@ -1224,19 +1265,20 @@ impl GitEngine {
 
     /// Returns the original path if `path` is currently the destination of a staged rename
     /// (`R`) in the index relative to `HEAD`, using a single index-only diff (never stats worktree).
-    fn staged_rename_source(&self, path: &str) -> Option<String> {
-        let raw = self
-            .file_command(&[
-                "-c",
-                "core.quotePath=false",
-                "diff",
-                "--cached",
-                "--name-status",
-                "-M",
-                "-z",
-                "HEAD",
-            ])
-            .ok()?;
+    fn staged_rename_source(&self, path: &str) -> Result<Option<String>> {
+        if self.resolve_head_oid_checked()?.is_none() {
+            return Ok(None);
+        }
+        let raw = self.file_command(&[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--cached",
+            "--name-status",
+            "-M",
+            "-z",
+            "HEAD",
+        ])?;
         let mut parts = raw.split(|&b| b == 0);
         while let Some(status_bytes) = parts.next() {
             if status_bytes.is_empty() {
@@ -1247,7 +1289,7 @@ impl GitEngine {
                 let old_p = parts.next().map(|b| String::from_utf8_lossy(b).into_owned());
                 let new_p = parts.next().map(|b| String::from_utf8_lossy(b).into_owned());
                 if new_p.as_deref() == Some(path) {
-                    return old_p;
+                    return Ok(old_p);
                 }
             } else if status.starts_with('C') {
                 let _ = parts.next();
@@ -1256,13 +1298,13 @@ impl GitEngine {
                 let _ = parts.next();
             }
         }
-        None
+        Ok(None)
     }
 
     pub fn unstage_file(&self, path: &str) -> Result<()> {
         // Reset both sides of a staged rename using an index-only diff (never stats the working tree).
         // Copies leave the source intact.
-        let source = self.staged_rename_source(path);
+        let source = self.staged_rename_source(path)?;
         let conflicted = self.conflicted_paths()?;
         if !conflicted.is_empty() {
             let case_insensitive = self.is_case_insensitive_fs();
@@ -1428,9 +1470,18 @@ impl GitEngine {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e.into());
         }
-        if let Err(e) = std::fs::rename(source, backup) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e.into());
+        if let Err(e) = std::fs::rename(&source, &backup) {
+            if e.kind() == std::io::ErrorKind::CrossesDevices {
+                if let Err(copy_err) =
+                    std::fs::copy(&source, &backup).and_then(|_| std::fs::remove_file(&source))
+                {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(copy_err.into());
+                }
+            } else {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e.into());
+            }
         }
         Ok(Some((id, blob)))
     }
@@ -1678,7 +1729,7 @@ impl GitEngine {
                 .header_lines
                 .iter()
                 .any(|h| h == "--- /dev/null" || h.starts_with("new file mode "))
-            && let Some(src) = self.staged_rename_source(path)
+            && let Some(src) = self.staged_rename_source(path)?
         {
             return run_diff(Some(&src));
         }
@@ -1699,8 +1750,30 @@ impl GitEngine {
             .hunks
             .get(hunk_index)
             .ok_or_else(|| HedgehogError::InvalidOperation(format!("Hunk {hunk_index} out of range")))?;
-        let live = self.file_diff_with_old_path(&file.path, file.old_path.as_deref(), staged, false)?;
-        if live.is_binary || live.hunks.get(hunk_index) != Some(expected_hunk) {
+        let mut live = self.file_diff_with_old_path(&file.path, file.old_path.as_deref(), staged, false)?;
+        // Support partial staging/discarding of untracked files whose synthetic diff uses
+        // `--- /dev/null`: only load as untracked if `git ls-files --others` confirms it.
+        if !staged
+            && live.hunks.is_empty()
+            && file.header_lines.iter().any(|l| l == "--- /dev/null")
+            && !self
+                .file_command(&[
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    &file.path,
+                ])?
+                .is_empty()
+        {
+            live = self.file_diff_with_old_path(&file.path, None, false, true)?;
+        }
+        if live.is_binary
+            || live.old_path != file.old_path
+            || live.header_lines != file.header_lines
+            || live.hunks.get(hunk_index) != Some(expected_hunk)
+        {
             return Err(HedgehogError::InvalidOperation(format!(
                 "Cannot {action} because '{}' changed on disk since this diff was loaded. Refresh and try again.",
                 file.path
@@ -1731,7 +1804,7 @@ impl GitEngine {
 
     pub fn unstage_hunk(&self, file: &FileDiff, hunk_index: usize) -> Result<()> {
         if file.header_lines.iter().any(|h| h == "--- /dev/null")
-            && self.staged_rename_source(&file.path).is_some()
+            && self.staged_rename_source(&file.path)?.is_some()
         {
             return Err(HedgehogError::InvalidOperation(
                 "Cannot unstage a stale new-file hunk for a renamed file; reload the diff or unstage the whole file."
@@ -1796,7 +1869,7 @@ impl GitEngine {
 
     pub fn unstage_lines(&self, file: &FileDiff, hunk_index: usize, line_indices: &[usize]) -> Result<()> {
         if file.header_lines.iter().any(|h| h == "--- /dev/null")
-            && self.staged_rename_source(&file.path).is_some()
+            && self.staged_rename_source(&file.path)?.is_some()
         {
             return Err(HedgehogError::InvalidOperation(
                 "Cannot unstage lines from a stale new-file diff for a renamed file; reload the diff or unstage the whole file."
@@ -1924,6 +1997,11 @@ impl GitEngine {
     }
 
     pub fn apply_patch(&self, patch_content: &str) -> Result<()> {
+        if self.detect_repo_state() != RepoState::Clean {
+            return Err(HedgehogError::InvalidOperation(
+                "Finish or abort the active Git operation before applying a patch.".into(),
+            ));
+        }
         let cmd = self.git_cmd().profile(GitExecProfile::PatchApply).args([
             "apply",
             "-p1",
@@ -2234,7 +2312,36 @@ impl GitEngine {
         self.run_git(&args)
     }
 
+    /// Guards `merge --abort`, `cherry-pick --abort`, and `revert --abort` against overwriting
+    /// ignored/untracked local files created during a conflict pause at paths deleted from the
+    /// index by the in-progress operation (comparing the live index against `HEAD`, not `HEAD..HEAD`).
+    fn check_abort_ignored_file_conflicts(&self) -> Result<()> {
+        if self.resolve_head_oid_checked()?.is_none() {
+            return Ok(());
+        }
+        // `-R` reverses the diff direction to `index -> HEAD` (the exact direction `--abort`
+        // restores), so paths deleted from the index by the paused operation appear as `A`.
+        let raw = self
+            .git_cmd()
+            .profile(GitExecProfile::PlumbingDiff)
+            .args([
+                "diff",
+                "--cached",
+                "-R",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=AMT",
+                "-z",
+                "HEAD",
+                "--",
+            ])
+            .run_utf8()?;
+        let paths: Vec<&str> = raw.split('\0').filter(|p| !p.is_empty()).collect();
+        self.check_untracked_conflicts_for_paths(paths.into_iter())
+    }
+
     pub fn merge_abort(&self) -> Result<()> {
+        self.check_abort_ignored_file_conflicts()?;
         self.run_git(&["merge", "--abort"])?;
         Ok(())
     }
@@ -2265,6 +2372,7 @@ impl GitEngine {
     }
 
     pub fn cherry_pick_abort(&self) -> Result<()> {
+        self.check_abort_ignored_file_conflicts()?;
         self.run_git(&["cherry-pick", "--abort"])?;
         Ok(())
     }
@@ -2284,6 +2392,7 @@ impl GitEngine {
     }
 
     pub fn revert_abort(&self) -> Result<()> {
+        self.check_abort_ignored_file_conflicts()?;
         self.run_git(&["revert", "--abort"])?;
         Ok(())
     }
@@ -2294,6 +2403,9 @@ impl GitEngine {
 
     pub fn reset(&self, oid: &str, mode: ResetMode) -> Result<()> {
         validate_non_flag(oid, "reset target")?;
+        if mode == ResetMode::Hard {
+            self.check_ignored_file_conflicts(oid)?;
+        }
         self.run_git(&["reset", mode.flag(), oid, "--"])?;
         Ok(())
     }
@@ -2409,7 +2521,7 @@ impl GitEngine {
                 //   2) every `merge-base --all target_oid HEAD` is an ancestor of `fork_oid`
                 // so `fork_oid..HEAD` can NEVER replay commits already in `target_oid` (such as a
                 // commit that was subsequently reverted on the remote).
-                let fork_point = upstream_ref_name
+                let raw_fork_point = upstream_ref_name
                     .as_deref()
                     .and_then(|u| {
                         self.run_git(&["merge-base", "--fork-point", u, "HEAD"])
@@ -2418,30 +2530,44 @@ impl GitEngine {
                             .filter(|s| !s.is_empty())
                     })
                     .or_else(|| {
-                        pre_fetch_upstream_oid.filter(|old| {
-                            self.run_git(&["merge-base", "--is-ancestor", old, "HEAD"])
-                                .is_ok()
+                        pre_fetch_upstream_oid.and_then(|old| {
+                            self.is_ancestor_checked(&old, "HEAD")
+                                .ok()
+                                .filter(|&is_anc| is_anc)
+                                .map(|_| old)
                         })
-                    })
-                    .filter(|fork_oid| {
-                        if self
-                            .run_git(&["merge-base", "--is-ancestor", fork_oid, &target_oid])
-                            .is_ok()
-                        {
-                            return false;
-                        }
-                        let merge_bases = self
-                            .run_git(&["merge-base", "--all", &target_oid, "HEAD"])
-                            .unwrap_or_default();
-                        merge_bases
+                    });
+                let fork_point = if let Some(fork_oid) = raw_fork_point {
+                    if self.is_ancestor_checked(&fork_oid, &target_oid)? {
+                        None
+                    } else if let Some(merge_bases) = self
+                        .git_cmd()
+                        .args(["merge-base", "--all", &target_oid, "HEAD"])
+                        .run_optional_exit0_or_1()?
+                    {
+                        let bases: Vec<&str> = merge_bases
                             .lines()
                             .map(str::trim)
                             .filter(|mb| !mb.is_empty())
-                            .all(|mb| {
-                                self.run_git(&["merge-base", "--is-ancestor", mb, fork_oid])
-                                    .is_ok()
-                            })
-                    });
+                            .collect();
+                        if bases.is_empty() {
+                            None
+                        } else {
+                            let mut all_anc = true;
+                            for mb in bases {
+                                if !self.is_ancestor_checked(mb, &fork_oid)? {
+                                    all_anc = false;
+                                    break;
+                                }
+                            }
+                            all_anc.then_some(fork_oid)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
                 if let Some(fork_oid) = fork_point {
                     self.check_rebase_onto_ignored_file_conflicts(&target_oid, Some(&fork_oid), false)?;
@@ -4023,6 +4149,35 @@ impl GitEngine {
                             &local_dir_renames,
                             &mut candidates,
                         );
+                        // If a later local commit re-populated a directory that an earlier local
+                        // commit emptied (e.g. C1: mv old -> new, C2: add old/other.txt), checking
+                        // only against HEAD hides C1's directory rename. Replay the exact local
+                        // commit chain onto `onto_oid` via our interactive-rebase guard.
+                        if !onto_parsed.added_paths.is_empty() {
+                            let local_oids: Vec<String> = self
+                                .run_git(&["rev-list", "--reverse", "--no-merges", &range])?
+                                .lines()
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| !l.is_empty())
+                                .collect();
+                            if local_oids.len() > 1 {
+                                let pick_items: Vec<crate::models::RebaseTodoItem> = local_oids
+                                    .iter()
+                                    .map(|oid| crate::models::RebaseTodoItem {
+                                        oid: oid.clone(),
+                                        short_oid: oid.chars().take(7).collect(),
+                                        subject: String::new(),
+                                        action: crate::models::RebaseAction::Pick,
+                                        new_message: None,
+                                    })
+                                    .collect();
+                                self.check_interactive_rebase_plan_ignored_file_conflicts(
+                                    onto_oid,
+                                    &local_oids,
+                                    &pick_items,
+                                )?;
+                            }
+                        }
                     }
                 }
             }
@@ -4774,9 +4929,15 @@ impl GitEngine {
         validate_non_flag(remote, "remote name")?;
         if let Some(b) = branch {
             validate_non_flag(b, "branch name")?;
-            if b.trim().trim_start_matches('+').starts_with(':') {
+            let trimmed = b.trim();
+            if trimmed.trim_start_matches('+').starts_with(':') {
                 return Err(HedgehogError::InvalidOperation(
                     "Deletion refspecs are not permitted here".into(),
+                ));
+            }
+            if !force_with_lease && trimmed.starts_with('+') {
+                return Err(HedgehogError::InvalidOperation(
+                    "Force-push refspecs ('+...') are not permitted on a normal push".into(),
                 ));
             }
         }
@@ -4885,12 +5046,11 @@ impl GitEngine {
     }
 
     /// Serializes stash mutations across GitHedgehog tabs/worktrees sharing the same
-    /// `git_common_dir` via an exclusive advisory lock file.
-    fn acquire_stash_lock(&self) -> Result<FileLock> {
-        FileLock::acquire_with_stale_timeout(
-            self.git_common_dir.join("hedgehog-stash.lock"),
+    /// `git_common_dir` via a kernel-managed exclusive advisory file lock.
+    fn acquire_stash_lock(&self) -> Result<AdvisoryLock> {
+        FileLock::acquire_advisory(
+            &self.git_common_dir.join("hedgehog-stash.lock"),
             Duration::from_secs(5),
-            Duration::from_secs(60),
             "Another stash operation is currently in progress. Please try again.",
         )
     }
@@ -4979,13 +5139,14 @@ impl GitEngine {
         };
         let effective_msg = known_msg.filter(|m| !m.is_empty()).or(fallback_msg.as_deref());
         for attempt in 0..10 {
-            let msg_arg;
-            let res = if let Some(msg) = effective_msg {
-                msg_arg = format!("--message={msg}");
-                self.run_git(&["stash", "store", &msg_arg, oid])
-            } else {
-                self.run_git(&["stash", "store", oid])
-            };
+            let mut cmd = self
+                .git_cmd()
+                .profile(GitExecProfile::Utf8Write)
+                .args(["stash", "store"]);
+            if let Some(msg) = effective_msg {
+                cmd = cmd.arg(format!("--message={msg}"));
+            }
+            let res = cmd.arg(oid).run_utf8();
             if res.is_ok() {
                 return Ok(());
             }
@@ -5064,8 +5225,8 @@ impl GitEngine {
             return Ok(None);
         }
 
-        // Verify loose `refs/stash` (when present) matches the top reflog entry before rewriting
-        // so we never mutate an already-desynchronized reflog/ref pair.
+        // Verify live `refs/stash` (whether loose OR packed in `packed-refs`) matches the top
+        // reflog entry before rewriting so we never resurrect a deleted ref or mutate a desynced pair.
         if ref_path.is_file() {
             let ref_bytes = std::fs::read(&ref_path)?;
             let trimmed: Vec<u8> = ref_bytes
@@ -5073,6 +5234,17 @@ impl GitEngine {
                 .filter(|b| !b.is_ascii_whitespace())
                 .collect();
             if trimmed.as_slice() != lines.last().unwrap().1 {
+                return Ok(None);
+            }
+        } else {
+            let Some(resolved) = self
+                .git_cmd()
+                .args(["rev-parse", "--verify", "--quiet", "refs/stash"])
+                .run_optional_exit0_or_1()?
+            else {
+                return Ok(None);
+            };
+            if resolved.trim().as_bytes() != lines.last().unwrap().1 {
                 return Ok(None);
             }
         }

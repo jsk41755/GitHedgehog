@@ -287,6 +287,8 @@ pub fn execute_interactive_rebase_for_head(
         .env("HEDGEHOG_EXPECTED_HEAD", expected_head_oid.trim())
         .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
         .config(format!("core.commentChar={safe_comment_char}"))
+        .config(format!("core.commentString={safe_comment_char}"))
+        .config("commit.cleanup=strip")
         .config("rebase.abbreviateCommands=false");
     #[cfg(target_os = "windows")]
     {
@@ -638,21 +640,29 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> Result<crate::git_exec::Pe
                     let resolved = if is_label {
                         target
                     } else {
-                        resolved_map.get(&target).cloned().unwrap_or(target)
+                        let Some(oid) = resolved_map.get(&target) else {
+                            return Err(HedgehogError::InvalidOperation(format!(
+                                "Cannot verify rebase safety: failed to resolve reset target '{target}' in git-rebase-todo."
+                            )));
+                        };
+                        oid.clone()
                     };
                     plan.steps.push(RebaseResumeStep::Reset(resolved));
                 }
                 RawStep::Merge(parents) => {
-                    let mapped: Vec<String> = parents
-                        .into_iter()
-                        .map(|p| {
-                            if plan.initial_labels.contains_key(&p) || defined_labels.contains(&p) {
-                                p
-                            } else {
-                                resolved_map.get(&p).cloned().unwrap_or(p)
-                            }
-                        })
-                        .collect();
+                    let mut mapped = Vec::with_capacity(parents.len());
+                    for p in parents {
+                        if plan.initial_labels.contains_key(&p) || defined_labels.contains(&p) {
+                            mapped.push(p);
+                        } else {
+                            let Some(oid) = resolved_map.get(&p) else {
+                                return Err(HedgehogError::InvalidOperation(format!(
+                                    "Cannot verify rebase safety: failed to resolve merge parent '{p}' in git-rebase-todo."
+                                )));
+                            };
+                            mapped.push(oid.clone());
+                        }
+                    }
                     plan.steps.push(RebaseResumeStep::Merge(mapped));
                 }
             }
@@ -668,8 +678,17 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> Result<crate::git_exec::Pe
     if let (Some(next_s), Some(last_s)) = (
         read_optional_rebase_file(&apply_next)?,
         read_optional_rebase_file(&apply_last)?,
-    ) && let (Ok(next), Ok(last)) = (next_s.trim().parse::<usize>(), last_s.trim().parse::<usize>())
-    {
+    ) {
+        let next = next_s.trim().parse::<usize>().map_err(|_| {
+            HedgehogError::InvalidOperation(
+                "Cannot verify rebase safety: corrupt rebase-apply/next metadata.".into(),
+            )
+        })?;
+        let last = last_s.trim().parse::<usize>().map_err(|_| {
+            HedgehogError::InvalidOperation(
+                "Cannot verify rebase safety: corrupt rebase-apply/last metadata.".into(),
+            )
+        })?;
         plan.autostash_oid = read_optional_rebase_file(&git_path_in_repo(engine, "rebase-apply/autostash"))?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -1050,7 +1069,10 @@ pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
         cmd = cmd.profile(GitExecProfile::Utf8Write);
     }
     if let Some(ch) = saved_comment_char(engine) {
-        cmd = cmd.config(format!("core.commentChar={ch}"));
+        cmd = cmd
+            .config(format!("core.commentChar={ch}"))
+            .config(format!("core.commentString={ch}"))
+            .config("commit.cleanup=strip");
     }
     #[cfg(target_os = "windows")]
     {
@@ -1084,7 +1106,10 @@ pub fn rebase_skip_discarding_edits(engine: &GitEngine) -> Result<String> {
         cmd = cmd.profile(GitExecProfile::Utf8Write);
     }
     if let Some(ch) = saved_comment_char(engine) {
-        cmd = cmd.config(format!("core.commentChar={ch}"));
+        cmd = cmd
+            .config(format!("core.commentChar={ch}"))
+            .config(format!("core.commentString={ch}"))
+            .config("commit.cleanup=strip");
     }
     #[cfg(target_os = "windows")]
     {

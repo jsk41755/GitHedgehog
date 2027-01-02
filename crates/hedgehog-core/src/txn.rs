@@ -14,7 +14,9 @@ use crate::error::{HedgehogError, Result};
 use crate::git_cmd::GitExecProfile;
 use crate::git_exec::{GitEngine, read_preview};
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
+#[cfg(target_os = "windows")]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -108,38 +110,27 @@ impl FileLock {
         Err(HedgehogError::InvalidOperation(busy_msg.to_string()))
     }
 
-    /// Acquires an exclusive advisory lock with a wall-clock deadline and optional stale-lock
-    /// reclamation (for long-lived advisory locks like `hedgehog-stash.lock`).
-    pub(crate) fn acquire_with_stale_timeout(
-        path: PathBuf,
-        timeout: Duration,
-        stale_after: Duration,
-        busy_msg: &str,
-    ) -> Result<Self> {
+    /// Acquires a kernel-managed exclusive advisory lock (`File::try_lock`) on `path` with a
+    /// wall-clock deadline. Unlike unlink-based stale lock reclamation, kernel file locks are
+    /// automatically released by the OS on crash and can never be stolen during long operations.
+    pub(crate) fn acquire_advisory(path: &Path, timeout: Duration, busy_msg: &str) -> Result<AdvisoryLock> {
         let deadline = Instant::now() + timeout;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => {
-                    return Ok(Self {
-                        path,
-                        file: Some(file),
-                        armed: true,
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = std::fs::metadata(&path)
-                        && let Ok(modified) = meta.modified()
-                        && modified.elapsed().unwrap_or_default() > stale_after
-                    {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(AdvisoryLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return Err(HedgehogError::InvalidOperation(busy_msg.to_string()));
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(e) => return Err(e.into()),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
             }
         }
     }
@@ -186,6 +177,11 @@ impl FileLock {
     }
 }
 
+/// RAII kernel-managed advisory lock guard released automatically when dropped or on process exit.
+pub(crate) struct AdvisoryLock {
+    _file: File,
+}
+
 impl Drop for FileLock {
     fn drop(&mut self) {
         drop(self.file.take());
@@ -224,8 +220,8 @@ where
     secondary_lock.commit_over(secondary_target)?;
     if let Err(e) = rename_primary(primary_lock.path(), primary_target) {
         // Phase 3 (rollback): restore secondary's original bytes while `primary_lock` still holds
-        // exclusive ownership over the pair.
-        let _ = FileLock::write_atomic(
+        // exclusive ownership over the pair; surface rollback errors instead of swallowing them.
+        let rb_res = FileLock::write_atomic(
             secondary_lock_path,
             secondary_target,
             secondary_original_bytes,
@@ -234,21 +230,28 @@ where
             "Could not acquire secondary lock during rollback",
         );
         drop(primary_lock);
+        if let Err(rb_err) = rb_res {
+            return Err(HedgehogError::InvalidOperation(format!(
+                "Primary commit failed ({e}) and secondary rollback also failed ({rb_err})"
+            )));
+        }
         return Err(e.into());
     }
     primary_lock.armed = false;
     Ok(())
 }
 
-/// OS-locked Compare-And-Swap text file writer with zero TOCTOU window between verifying
-/// `expected_original` and writing `new_content`:
-/// - On Windows: opens exclusively (`share_mode(0)`) so external editors/processes cannot modify
-///   the file while we verify and write.
-/// - On Unix: holds an exclusive `flock` AND verifies `(dev, ino)` + non-symlink identity before
-///   and after reading `expected_original`.
+/// OS-locked Compare-And-Swap text file writer:
+/// - On Windows: opens with `FILE_SHARE_READ` + `FILE_FLAG_OPEN_REPARSE_POINT` (blocking
+///   concurrent writers/deletes and symlink TOCTOU while still permitting read-only AV/IDE/Git
+///   readers), and restores `expected_original` if `write_all`/`set_len` fails mid-write.
+/// - On Unix: acquires a bounded `try_lock()` on the target fd, verifies `(dev, ino)` + non-symlink
+///   identity before and after reading `expected_original`, writes + `sync_all()`s a sibling temp
+///   file preserving file mode bits, re-verifies `(dev, ino)`, and atomically renames over `target`
+///   (eliminating both half-written corruption and silent writes into an unlinked old inode).
 /// - Returns `Ok(true)` if the file matched `expected_original` and was written + synced,
-///   `Ok(false)` if the file was modified externally, swapped, or became binary/non-UTF-8, and
-///   `Err(...)` on read-only or I/O errors.
+///   `Ok(false)` if the file was modified externally, locked by another writer, swapped, or became
+///   binary/non-UTF-8/oversized, and `Err(...)` on read-only, symlink, or real I/O errors.
 pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_content: &str) -> Result<bool> {
     if new_content.contains('\0') {
         return Err(HedgehogError::InvalidOperation(
@@ -258,7 +261,11 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
         let initial_meta = std::fs::symlink_metadata(target)?;
         if initial_meta.file_type().is_symlink() || !initial_meta.is_file() {
             return Err(HedgehogError::InvalidOperation(
@@ -271,24 +278,29 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
         let mut file = match OpenOptions::new()
             .read(true)
             .write(true)
-            .share_mode(0)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(target)
         {
             Ok(f) => f,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::PermissionDenied
-                    || matches!(e.raw_os_error(), Some(32) | Some(33)) =>
-            {
+            Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)) => {
                 return Ok(false);
             }
             Err(e) => return Err(e.into()),
         };
-        if file.metadata()?.permissions().readonly() {
+        let fd_meta = file.metadata()?;
+        if fd_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !fd_meta.is_file() {
+            return Err(HedgehogError::InvalidOperation(
+                "Only regular files can be edited".into(),
+            ));
+        }
+        if fd_meta.permissions().readonly() {
             return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
         }
         let bytes = match read_preview(&mut file) {
             Ok(b) => b,
-            Err(_) => return Ok(false),
+            Err(HedgehogError::InvalidOperation(_)) => return Ok(false),
+            Err(e) => return Err(e),
         };
         let Ok(existing) = String::from_utf8(bytes) else {
             return Ok(false);
@@ -296,10 +308,21 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
         if existing.contains('\0') || existing != expected_original {
             return Ok(false);
         }
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(new_content.as_bytes())?;
-        file.set_len(new_content.len() as u64)?;
-        file.sync_all()?;
+        let write_res: std::io::Result<()> = (|| {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(new_content.as_bytes())?;
+            file.set_len(new_content.len() as u64)?;
+            file.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = (|| -> std::io::Result<()> {
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(expected_original.as_bytes())?;
+                file.set_len(expected_original.len() as u64)?;
+                file.sync_all()
+            })();
+            return Err(e.into());
+        }
         Ok(true)
     }
 
@@ -316,7 +339,19 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
             return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
         }
         let mut file = OpenOptions::new().read(true).write(true).open(target)?;
-        file.lock()?;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
         let fd_meta = file.metadata()?;
         if fd_meta.permissions().readonly() {
             return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
@@ -330,7 +365,8 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
         }
         let bytes = match read_preview(&mut file) {
             Ok(b) => b,
-            Err(_) => return Ok(false),
+            Err(HedgehogError::InvalidOperation(_)) => return Ok(false),
+            Err(e) => return Err(e),
         };
         let Ok(existing) = String::from_utf8(bytes) else {
             return Ok(false);
@@ -338,6 +374,20 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
         if existing.contains('\0') || existing != expected_original {
             return Ok(false);
         }
+
+        let parent = target.parent().ok_or_else(|| {
+            HedgehogError::InvalidOperation("Cannot determine target parent directory".into())
+        })?;
+        let tmp_name = format!(".hedgehog-cas-{}.tmp", uuid::Uuid::new_v4().simple());
+        let mut tmp_lock = FileLock::acquire(
+            parent.join(tmp_name),
+            1,
+            Duration::from_millis(1),
+            "Could not create temporary save file",
+        )?;
+        tmp_lock.write_and_close(new_content.as_bytes())?;
+        std::fs::set_permissions(tmp_lock.path(), fd_meta.permissions())?;
+
         let path_meta2 = std::fs::symlink_metadata(target)?;
         if path_meta2.file_type().is_symlink()
             || path_meta2.dev() != fd_meta.dev()
@@ -345,12 +395,50 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
         {
             return Ok(false);
         }
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(new_content.as_bytes())?;
-        file.set_len(new_content.len() as u64)?;
-        file.sync_all()?;
+        tmp_lock.commit_over(target)?;
         Ok(true)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PriorLocalConfig {
+    Missing,
+    /// Valueless boolean key (e.g. `[commit]\n\tgpgsign`), semantically equivalent to `"true"`.
+    Valueless,
+    Value(String),
+}
+
+/// Reads the exact local value of `key` via `git config --local --list --null` so valueless
+/// boolean keys (`commit.gpgsign` with no `\n`) and multiline values with trailing newlines are
+/// preserved losslessly.
+fn read_prior_local_config(engine: &GitEngine, key: &str) -> Result<PriorLocalConfig> {
+    let output = engine
+        .git_cmd()
+        .profile(GitExecProfile::RawConfig)
+        .args(["config", "--local", "--list", "--null"])
+        .output()?;
+    if !output.status.success() {
+        return Err(HedgehogError::GitCommandFailed {
+            command: "git config --local --list --null".into(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    let key_lower = key.to_ascii_lowercase();
+    let mut found = PriorLocalConfig::Missing;
+    for rec in output.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        if let Some(nl_pos) = rec.iter().position(|&b| b == b'\n') {
+            let k = String::from_utf8_lossy(&rec[..nl_pos]);
+            if k.eq_ignore_ascii_case(&key_lower) {
+                found = PriorLocalConfig::Value(String::from_utf8_lossy(&rec[nl_pos + 1..]).into_owned());
+            }
+        } else {
+            let k = String::from_utf8_lossy(rec);
+            if k.eq_ignore_ascii_case(&key_lower) {
+                found = PriorLocalConfig::Valueless;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Transactional local Git configuration writer: records the prior local value of every key
@@ -359,7 +447,7 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
 pub(crate) struct GitConfigTxn<'a> {
     engine: &'a GitEngine,
     /// `(key, new_value_written, previous_local_value)`
-    applied: Vec<(String, String, Option<String>)>,
+    applied: Vec<(String, String, PriorLocalConfig)>,
     committed: bool,
 }
 
@@ -375,13 +463,17 @@ impl<'a> GitConfigTxn<'a> {
     /// Sets local Git config `key = value`, capturing its prior local value so it can be rolled
     /// back atomically if a subsequent write fails.
     pub(crate) fn set_local(&mut self, key: &str, value: &str) -> Result<()> {
-        let previous = self
-            .engine
-            .git_cmd()
-            .profile(GitExecProfile::RawConfig)
-            .args(["config", "--local", "--get", key])
-            .run_optional_exit0_or_1()?
-            .map(|s| s.trim_end_matches(['\r', '\n']).to_string());
+        let previous = match read_prior_local_config(self.engine, key) {
+            Ok(prev) => prev,
+            Err(e) => {
+                if let Err(re) = self.rollback_applied() {
+                    return Err(HedgehogError::InvalidOperation(format!(
+                        "Could not roll back earlier Git config changes after reading '{key}' failed ({e}): {re}"
+                    )));
+                }
+                return Err(e);
+            }
+        };
         if let Err(e) = self
             .engine
             .git_cmd()
@@ -408,18 +500,25 @@ impl<'a> GitConfigTxn<'a> {
     fn rollback_applied(&mut self) -> Result<()> {
         let mut first_err: Option<HedgehogError> = None;
         while let Some((key, written, previous)) = self.applied.pop() {
-            let res = if let Some(old) = previous {
-                self.engine
+            let res = match previous {
+                PriorLocalConfig::Value(old) => self
+                    .engine
                     .git_cmd()
                     .profile(GitExecProfile::RawConfig)
                     .args(["config", "--local", "--fixed-value", &key, &old, &written])
-                    .run_utf8()
-            } else {
-                self.engine
+                    .run_utf8(),
+                PriorLocalConfig::Valueless => self
+                    .engine
+                    .git_cmd()
+                    .profile(GitExecProfile::RawConfig)
+                    .args(["config", "--local", "--fixed-value", &key, "true", &written])
+                    .run_utf8(),
+                PriorLocalConfig::Missing => self
+                    .engine
                     .git_cmd()
                     .profile(GitExecProfile::RawConfig)
                     .args(["config", "--local", "--fixed-value", "--unset", &key, &written])
-                    .run_utf8()
+                    .run_utf8(),
             };
             if let Err(e) = res
                 && first_err.is_none()
@@ -691,6 +790,48 @@ mod tests {
                 .is_none(),
             "gitflow.branch.develop must be rolled back after later prefix write failure"
         );
+        assert!(
+            !engine
+                .git_cmd()
+                .args(["show-ref", "--verify", "--quiet", "refs/heads/develop"])
+                .run_bool_exit0_or_1()
+                .unwrap(),
+            "develop branch must not be created when GitFlow::init config transaction fails"
+        );
+
+        // 4. Valueless boolean `[commit]\n\tgpgsign` (= true) must NOT roll back to empty (`false`),
+        //    and `read_repo_config` must recognize it as `signing_enabled == true`.
+        let cfg_path = engine.git_dir().join("config");
+        let existing_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        let cleaned_cfg: String = existing_cfg
+            .lines()
+            .filter(|l| !l.to_ascii_lowercase().contains("gpgsign"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&cfg_path, format!("{cleaned_cfg}\n[commit]\n\tgpgsign\n")).unwrap();
+        assert!(
+            engine.read_repo_config().signing_enabled,
+            "valueless [commit]\\n\\tgpgsign must be recognized as signing_enabled=true"
+        );
+        assert!(
+            engine.configure_signing(false, "ssh", Some("KEY_NEW")).is_err(),
+            "multi-valued user.signingkey must fail configure_signing"
+        );
+        assert!(
+            engine.read_repo_config().signing_enabled,
+            "rolling back valueless commit.gpgsign must preserve true (never corrupt to false)"
+        );
+
+        // 5. Kernel advisory lock blocks concurrent acquisition until dropped.
+        let lock_path = engine.git_common_dir().join("test-advisory.lock");
+        let guard = FileLock::acquire_advisory(&lock_path, Duration::from_millis(50), "BUSY").unwrap();
+        assert!(
+            FileLock::acquire_advisory(&lock_path, Duration::from_millis(40), "BUSY")
+                .err()
+                .is_some_and(|e| e.to_string().contains("BUSY"))
+        );
+        drop(guard);
+        let _guard2 = FileLock::acquire_advisory(&lock_path, Duration::from_millis(50), "BUSY").unwrap();
 
         let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
