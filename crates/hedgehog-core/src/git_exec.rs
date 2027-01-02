@@ -1916,6 +1916,7 @@ impl GitEngine {
             .profile(GitExecProfile::CanonicalUnifiedDiff)
             .args(base_args)
             .arg(&target_rev)
+            .arg("--")
             .run_bytes_limited(MAX_CLOUD_PATCH_BYTES, LIMIT_MSG)?;
         if raw.iter().all(u8::is_ascii_whitespace) {
             return Ok(String::new());
@@ -2023,30 +2024,25 @@ impl GitEngine {
 
     pub fn checkout(&self, target: &str) -> Result<()> {
         validate_non_flag(target, "checkout target")?;
-        // When checking out a local branch by short name, use `git switch --no-guess` so a
-        // same-named tag (`refs/tags/<target>`) or working file can never hijack or detach HEAD.
-        if !target.starts_with("refs/") {
+        // When checking out a local branch by short name (including branches literally named
+        // `refs/foo` whose full ref is `refs/heads/refs/foo`), check `refs/heads/{target}` FIRST
+        // and use `git switch --no-guess` so a same-named tag (`refs/tags/...`) or working file
+        // can never hijack or bypass the ignored-file guard.
+        if !is_full_ref_namespace(target) {
             let local_ref = format!("refs/heads/{target}");
             if self
-                .run_git(&["show-ref", "--verify", "--quiet", &local_ref])
-                .is_ok()
+                .git_cmd()
+                .args(["show-ref", "--verify", "--quiet", &local_ref])
+                .run_bool_exit0_or_1()?
             {
                 self.check_ignored_file_conflicts(&local_ref)?;
                 self.run_git(&["switch", "--no-guess", "--", target])?;
                 return Ok(());
             }
         }
-        let target_resolves = self
-            .run_git(&[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &format!("{target}^{{commit}}"),
-            ])
-            .is_ok();
-        if target_resolves {
-            self.check_ignored_file_conflicts(target)?;
+        let target_oid = self.resolve_commit_oid_optional(target)?;
+        if let Some(oid) = target_oid {
+            self.check_ignored_file_conflicts(&oid)?;
             // Without `--no-guess` and `--`, Git may DWIM-create a remote branch or restore a file.
             self.run_git(&["checkout", "--no-guess", target, "--"])?;
             return Ok(());
@@ -2054,7 +2050,7 @@ impl GitEngine {
         // Short remote branch DWIM (e.g. `checkout("feature-env")` when only `origin/feature-env`
         // exists): resolve the exact remote-tracking ref that Git would guess and guard ignored
         // local files BEFORE letting `git checkout` run.
-        if !target.starts_with("refs/")
+        if !is_full_ref_namespace(target)
             && let Some(dwim_ref) = self.resolve_dwim_remote_branch(target)
         {
             self.check_ignored_file_conflicts(&dwim_ref)?;
@@ -2605,61 +2601,71 @@ impl GitEngine {
         })
     }
 
+    /// Resolves `rev^{commit}` fail-closed: returns `Ok(Some(oid))` on exit 0, `Ok(None)` strictly
+    /// when Git reports the revision does not exist / is not a commit, and `Err(...)` on any real
+    /// Git execution, configuration, or repository error so safety guards never fail open.
+    fn resolve_commit_oid_optional(&self, rev: &str) -> Result<Option<String>> {
+        let spec = format!("{rev}^{{commit}}");
+        let output = self
+            .git_cmd()
+            .args(["rev-parse", "--verify", "--end-of-options", &spec])
+            .output()?;
+        if output.status.success() {
+            let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return Ok((!oid.is_empty()).then_some(oid));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.contains("Needed a single revision")
+            || stderr.contains("not a valid object name")
+            || stderr.contains("unknown revision")
+        {
+            return Ok(None);
+        }
+        Err(HedgehogError::GitCommandFailed {
+            command: format!("git rev-parse --verify --end-of-options {spec}"),
+            stderr,
+        })
+    }
+
     /// Checks whether switching `HEAD` to `target_rev` would silently overwrite any untracked
     /// (ignored OR unignored) local file or an untracked file inside a colliding directory.
-    /// Compares colliding disk paths against a single `git ls-files --cached -z` index load
-    /// (case-insensitively when `core.ignorecase` is true), making it both ~25x faster on
-    /// large diffs and immune to case-mismatch bypasses (`SECRET.env` vs `secret.env`) or
-    /// branch-specific `.gitignore` changes.
+    /// Compares colliding disk paths against `git ls-files --stage -z` (with `:(icase,literal)` on
+    /// case-insensitive filesystems), failing closed on every Git query error and matching Git
+    /// checkout's branch-over-tag precedence (including branches literally named `refs/...`).
     pub(crate) fn check_ignored_file_conflicts(&self, target_rev: &str) -> Result<()> {
-        // Resolve `target_rev` to an unambiguous commit OID first, matching `git checkout`'s
-        // branch-over-tag precedence for unqualified names; if it is not a valid commit ref
-        // (e.g. a deleted branch), let Git itself return the standard ref-not-found error.
-        let resolved_oid = if !target_rev.starts_with("refs/") {
-            self.run_git(&[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &format!("refs/heads/{target_rev}^{{commit}}"),
-            ])
-            .ok()
+        // Resolve `target_rev` fail-closed, checking `refs/heads/{target_rev}` first for any name
+        // outside Git's canonical `refs/<namespace>/` prefixes (e.g. a branch named `refs/feat`
+        // colliding with tag `refs/tags/refs/feat`).
+        let resolved_oid = if !is_full_ref_namespace(target_rev) {
+            match self.resolve_commit_oid_optional(&format!("refs/heads/{target_rev}"))? {
+                Some(oid) => Some(oid),
+                None => self.resolve_commit_oid_optional(target_rev)?,
+            }
         } else {
-            None
-        }
-        .or_else(|| {
-            self.run_git(&[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &format!("{target_rev}^{{commit}}"),
-            ])
-            .ok()
-        });
-        let Some(target_oid_raw) = resolved_oid else {
+            self.resolve_commit_oid_optional(target_rev)?
+        };
+        let Some(target_oid) = resolved_oid else {
             return Ok(());
         };
-        let target_oid = target_oid_raw.trim();
-        let has_head = self
-            .run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
-            .is_ok();
-        let raw_paths = if has_head {
-            self.run_git(&[
-                "-c",
-                "diff.ignoreSubmodules=none",
-                "-c",
-                "diff.relative=false",
-                "diff",
-                "--name-only",
-                "--diff-filter=ACMRT",
-                "-z",
-                "HEAD",
-                target_oid,
-                "--",
-            ])?
+        let raw_paths = if self.resolve_head_oid_checked()?.is_some() {
+            self.git_cmd()
+                .profile(GitExecProfile::PlumbingDiff)
+                .args([
+                    "diff",
+                    "--no-renames",
+                    "--name-only",
+                    "--diff-filter=ACMRT",
+                    "-z",
+                    "HEAD",
+                    &target_oid,
+                    "--",
+                ])
+                .run_utf8()?
         } else {
-            self.run_git(&["ls-tree", "-r", "--name-only", "-z", target_oid, "--"])?
+            self.git_cmd()
+                .profile(GitExecProfile::PlumbingDiff)
+                .args(["ls-tree", "-r", "--name-only", "-z", &target_oid, "--"])
+                .run_utf8()?
         };
         self.check_untracked_conflicts_for_paths(raw_paths.split('\0').filter(|p| !p.is_empty()))
     }
@@ -5422,12 +5428,6 @@ impl GitEngine {
             }
         };
 
-        // Sole remaining stash: release `refs/stash.lock` (on drop) and let Git's atomic CAS
-        // `git update-ref -d refs/stash <oid>` clean loose ref, packed-refs, and reflog together.
-        if total == 1 {
-            return Ok(Some(FilesStashDropOutcome::SoleEntry(target_oid_str)));
-        }
-
         // Acquire `logs/refs/stash.lock` while still holding `refs/stash.lock`.
         let mut log_lock = FileLock::acquire(
             self.git_common_dir.join("logs").join("refs").join("stash.lock"),
@@ -5435,6 +5435,18 @@ impl GitEngine {
             Duration::from_millis(10),
             "Could not acquire logs/refs/stash.lock during stash drop.",
         )?;
+
+        // Sole remaining stash: delete `logs/refs/stash`, loose `refs/stash`, and any `packed-refs`
+        // entry ATOMICALLY WHILE STILL HOLDING `refs/stash.lock` + `logs/refs/stash.lock`.
+        // Never release `refs/stash.lock` to call `git update-ref -d refs/stash <oid>`, because a
+        // concurrent worktree pushing/storing another stash (even with the same OID) in that gap
+        // would have its entire stash reflog wiped.
+        if total == 1 {
+            self.delete_sole_stash_under_locks(ref_lock, &ref_path, log_lock, &log_path)?;
+            return Ok(Some(FilesStashDropOutcome::Dropped(format!(
+                "Dropped stash@{{0}} ({target_oid_str})"
+            ))));
+        }
 
         // Build rewritten reflog bytes omitting `remove_idx` and patching the next line's
         // `old_oid` to `lines[remove_idx].0` (matching `git reflog delete --rewrite`).
@@ -5491,12 +5503,48 @@ impl GitEngine {
         ))))
     }
 
+    /// Atomically removes the sole remaining stash entry while both `refs/stash.lock` and
+    /// `logs/refs/stash.lock` remain exclusively held, also pruning `refs/stash` from `packed-refs`
+    /// under Git's native `packed-refs.lock` if packed.
+    fn delete_sole_stash_under_locks(
+        &self,
+        ref_lock: FileLock,
+        ref_path: &Path,
+        log_lock: FileLock,
+        log_path: &Path,
+    ) -> Result<()> {
+        let packed_path = self.git_common_dir.join("packed-refs");
+        if packed_path.is_file()
+            && std::fs::read(&packed_path)
+                .map(|b| packed_refs_contains_stash(&b))
+                .unwrap_or(false)
+        {
+            let mut packed_lock = FileLock::acquire(
+                self.git_common_dir.join("packed-refs.lock"),
+                40,
+                Duration::from_millis(15),
+                "Could not acquire packed-refs.lock during sole stash drop.",
+            )?;
+            if let Ok(live_packed) = std::fs::read(&packed_path)
+                && packed_refs_contains_stash(&live_packed)
+            {
+                let filtered = strip_stash_from_packed_refs(&live_packed);
+                packed_lock.write_and_close(&filtered)?;
+                packed_lock.commit_over(&packed_path)?;
+            }
+        }
+        remove_file_with_retry(log_path)?;
+        remove_file_with_retry(ref_path)?;
+        drop(log_lock);
+        drop(ref_lock);
+        Ok(())
+    }
+
     /// Drops strictly the single stash entry matching `stash_oid` safely and atomically:
     /// - On standard `files` ref storage (default Git 2.42 & 2.56): acquires Git's native
-    ///   `.git/refs/stash.lock` across read + reflog rewrite so concurrent external worktree
-    ///   pushes can NEVER drop an unselected stash, lose stashes, or reorder the stash stack.
-    /// - When only 1 stash remains: uses atomic CAS `git update-ref -d refs/stash <stash_oid>`,
-    ///   retrying seamlessly if a concurrent push arrives first.
+    ///   `.git/refs/stash.lock` + `.git/logs/refs/stash.lock` across read + rewrite/delete (even
+    ///   for the sole remaining stash) so concurrent external worktree pushes can NEVER drop an
+    ///   unselected stash, lose stashes, or reorder the stash stack.
     /// - On non-`files` ref backends (e.g. `reftable`): falls back to `git stash drop` with
     ///   single-entry recovery.
     pub(crate) fn drop_stash_by_oid(&self, stash_oid: &str, min_index: usize) -> Result<String> {
@@ -5518,13 +5566,6 @@ impl GitEngine {
                 match outcome {
                     FilesStashDropOutcome::Dropped(msg) => return Ok(msg),
                     FilesStashDropOutcome::AlreadyGone => return Ok(String::new()),
-                    FilesStashDropOutcome::SoleEntry(oid) => {
-                        if self.run_git(&["update-ref", "-d", "refs/stash", &oid]).is_ok() {
-                            return Ok(format!("Dropped stash@{{0}} ({oid})"));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(15));
-                        continue;
-                    }
                 }
             }
 
@@ -5543,16 +5584,6 @@ impl GitEngine {
                 // Already dropped concurrently elsewhere; never drop a different stash.
                 return Ok(String::new());
             };
-            if entries.len() == 1 && live_idx == 0 {
-                if self
-                    .run_git(&["update-ref", "-d", "refs/stash", target_oid])
-                    .is_ok()
-                {
-                    return Ok(format!("Dropped stash@{{0}} ({target_oid})"));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                continue;
-            }
             let stash_ref = format!("stash@{{{live_idx}}}");
             let drop_out = match self.run_git(&["stash", "drop", &stash_ref]) {
                 Ok(out) => out,
@@ -5625,7 +5656,6 @@ impl GitEngine {
             return match outcome {
                 FilesStashDropOutcome::Dropped(msg) => Ok(msg),
                 FilesStashDropOutcome::AlreadyGone => Ok(String::new()),
-                FilesStashDropOutcome::SoleEntry(oid) => self.drop_stash_by_oid(&oid, index),
             };
         }
         let entries = self.list_stash_oid_msg_entries();
@@ -5645,7 +5675,6 @@ impl GitEngine {
             return match outcome {
                 FilesStashDropOutcome::Dropped(msg) => Ok(msg),
                 FilesStashDropOutcome::AlreadyGone => Ok(String::new()),
-                FilesStashDropOutcome::SoleEntry(oid) => self.drop_stash_by_oid(&oid, index),
             };
         }
         let entries = self.list_stash_oid_msg_entries();
@@ -6612,7 +6641,77 @@ enum FilesStashSelector<'a> {
 enum FilesStashDropOutcome {
     Dropped(String),
     AlreadyGone,
-    SoleEntry(String),
+}
+
+fn is_full_ref_namespace(rev: &str) -> bool {
+    rev == "refs/stash"
+        || rev.starts_with("refs/heads/")
+        || rev.starts_with("refs/tags/")
+        || rev.starts_with("refs/remotes/")
+        || rev.starts_with("refs/notes/")
+        || rev.starts_with("refs/bisect/")
+        || rev.starts_with("refs/replace/")
+}
+
+fn packed_refs_contains_stash(raw: &[u8]) -> bool {
+    raw.split(|&b| b == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        !line.starts_with(b"#")
+            && !line.starts_with(b"^")
+            && line
+                .iter()
+                .position(|&b| b == b' ')
+                .is_some_and(|sp| &line[sp + 1..] == b"refs/stash")
+    })
+}
+
+fn strip_stash_from_packed_refs(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut skip_peeled = false;
+    for raw_line in raw.split_inclusive(|&b| b == b'\n') {
+        let trimmed = raw_line
+            .strip_suffix(b"\n")
+            .unwrap_or(raw_line)
+            .strip_suffix(b"\r")
+            .unwrap_or(raw_line.strip_suffix(b"\n").unwrap_or(raw_line));
+        if skip_peeled {
+            skip_peeled = false;
+            if trimmed.starts_with(b"^") {
+                continue;
+            }
+        }
+        let is_stash = !trimmed.starts_with(b"#")
+            && !trimmed.starts_with(b"^")
+            && trimmed
+                .iter()
+                .position(|&b| b == b' ')
+                .is_some_and(|sp| &trimmed[sp + 1..] == b"refs/stash");
+        if is_stash {
+            skip_peeled = true;
+            continue;
+        }
+        out.extend_from_slice(raw_line);
+    }
+    out
+}
+
+fn remove_file_with_retry(path: &Path) -> Result<()> {
+    for attempt in 0..8 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if cfg!(target_os = "windows")
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)))
+                    && attempt + 1 < 8 =>
+            {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

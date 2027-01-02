@@ -15,6 +15,8 @@ use crate::git_cmd::GitExecProfile;
 use crate::git_exec::{GitEngine, read_preview};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(target_os = "windows")]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -240,11 +242,12 @@ where
 }
 
 /// OS-locked Compare-And-Swap text file writer:
-/// - On Windows: opens `target` with `FILE_SHARE_READ` (blocking concurrent writers/deletes while
-///   preserving OneDrive/Cloud Files placeholders), verifies `expected_original` and non-symlink
-///   status, writes + `sync_all()`s a sibling temp file, releases the read-share handle, and
-///   atomically renames the temp file over `target` with transient AV sharing-violation retries
-///   (preventing torn reads and crash-time mid-write corruption).
+/// - On Windows: acquires an exclusive handle (`share_mode(0)`) with bounded sharing-violation
+///   retries (preserving OneDrive/Cloud Files placeholders), verifies non-symlink status AND
+///   exact handle-to-path identity via `GetFinalPathNameByHandleW` against `canonicalize(target)`,
+///   checks `expected_original`, and writes + `set_len` + `sync_all` WITHOUT releasing the
+///   exclusive handle (eliminating external-edit overwrites, torn reads, and symlink-swap TOCTOU),
+///   restoring `expected_original` if the write fails mid-way.
 /// - On Unix: acquires a bounded `try_lock()` on the target fd, verifies `(dev, ino)` + non-symlink
 ///   identity before and after reading `expected_original`, writes + `sync_all()`s a sibling temp
 ///   file preserving file mode bits, re-verifies `(dev, ino)`, and atomically renames over `target`
@@ -262,7 +265,7 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        use std::os::windows::io::AsRawHandle;
 
         let initial_meta = std::fs::symlink_metadata(target)?;
         if initial_meta.file_type().is_symlink() || !initial_meta.is_file() {
@@ -273,15 +276,16 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
         if initial_meta.permissions().readonly() {
             return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
         }
-        // Retry briefly on transient sharing violations from AV / search indexers, while
-        // preserving OneDrive / Cloud Files / ProjFS reparse placeholders (which have
-        // `FILE_ATTRIBUTE_REPARSE_POINT` set but `file_type().is_symlink() == false`).
+        // Acquire an exclusive handle (`share_mode(0)`) held continuously from CAS read through
+        // `write_all` + `set_len` + `sync_all` so no concurrent writer can modify `target` mid-save
+        // and no concurrent reader can observe a torn half-written file. Retries briefly for
+        // transient AV/indexer read handles while preserving OneDrive / Cloud Files placeholders.
         let mut file = None;
-        for attempt in 0..5 {
+        for attempt in 0..10 {
             match OpenOptions::new()
                 .read(true)
                 .write(true)
-                .share_mode(FILE_SHARE_READ)
+                .share_mode(0)
                 .open(target)
             {
                 Ok(f) => {
@@ -289,8 +293,8 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
                     break;
                 }
                 Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)) => {
-                    if attempt + 1 < 5 {
-                        std::thread::sleep(Duration::from_millis(20));
+                    if attempt + 1 < 10 {
+                        std::thread::sleep(Duration::from_millis(15));
                     } else {
                         return Ok(false);
                     }
@@ -304,6 +308,20 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
             return Err(HedgehogError::InvalidOperation(
                 "Only regular files can be edited".into(),
             ));
+        }
+        // Verify the opened handle resolves to the exact canonical path of `target` (blocks
+        // symlink-swap TOCTOU even if swapped to a symlink before `open()` and swapped back).
+        let Some(handle_path) = windows_handle_final_path(file.as_raw_handle()) else {
+            return Ok(false);
+        };
+        let Ok(target_canon) = std::fs::canonicalize(target) else {
+            return Ok(false);
+        };
+        if !handle_path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&target_canon.to_string_lossy())
+        {
+            return Ok(false);
         }
         let fd_meta = file.metadata()?;
         if !fd_meta.is_file() {
@@ -326,45 +344,22 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
             return Ok(false);
         }
 
-        // Write and sync a sibling temporary file BEFORE releasing our `FILE_SHARE_READ` handle
-        // so readers never observe a torn half-written file and ENOSPC/crash leaves `target` intact.
-        let parent = target.parent().ok_or_else(|| {
-            HedgehogError::InvalidOperation("Cannot determine target parent directory".into())
-        })?;
-        let tmp_name = format!(".hedgehog-cas-{}.tmp", uuid::Uuid::new_v4().simple());
-        let mut tmp_lock = FileLock::acquire(
-            parent.join(tmp_name),
-            1,
-            Duration::from_millis(1),
-            "Could not create temporary save file",
-        )?;
-        tmp_lock.write_and_close(new_content.as_bytes())?;
-
-        // Re-verify target is still a regular non-symlink file while holding our non-delete handle.
-        let pre_drop_meta = std::fs::symlink_metadata(target)?;
-        if pre_drop_meta.file_type().is_symlink() || !pre_drop_meta.is_file() {
-            return Ok(false);
+        let write_res: std::io::Result<()> = (|| {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(new_content.as_bytes())?;
+            file.set_len(new_content.len() as u64)?;
+            file.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = (|| -> std::io::Result<()> {
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(expected_original.as_bytes())?;
+                file.set_len(expected_original.len() as u64)?;
+                file.sync_all()
+            })();
+            return Err(e.into());
         }
-        drop(file);
-
-        // Atomically replace `target` with bounded retry on transient AV/indexer sharing locks.
-        for attempt in 0..8 {
-            match std::fs::rename(tmp_lock.path(), target) {
-                Ok(()) => {
-                    tmp_lock.armed = false;
-                    return Ok(true);
-                }
-                Err(e)
-                    if (e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)))
-                        && attempt + 1 < 8 =>
-                {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        unreachable!("rename retry loop returns on final attempt")
+        Ok(true)
     }
 
     #[cfg(unix)]
@@ -446,8 +441,12 @@ enum PriorLocalConfig {
     Missing,
     /// Valueless boolean key (e.g. `[commit]\n\tgpgsign`), semantically equivalent to `"true"`.
     Valueless,
-    /// Prior local value contained non-UTF-8 bytes (e.g. CP949/Latin-1); never write `\u{FFFD}` back.
-    NonUtf8,
+    /// Prior local value contained non-UTF-8 bytes (e.g. CP949/Latin-1): stores exact raw bytes
+    /// (plus the captured raw config line on Windows) so rollback restores the exact bytes.
+    NonUtf8 {
+        raw_value: Vec<u8>,
+        raw_line: Option<Vec<u8>>,
+    },
     Value(String),
 }
 
@@ -488,7 +487,10 @@ fn read_all_local_config(engine: &GitEngine) -> Result<std::collections::HashMap
             let k = canonicalize_git_config_key(&String::from_utf8_lossy(&rec[..nl_pos]));
             let prior = match std::str::from_utf8(&rec[nl_pos + 1..]) {
                 Ok(s) => PriorLocalConfig::Value(s.to_owned()),
-                Err(_) => PriorLocalConfig::NonUtf8,
+                Err(_) => PriorLocalConfig::NonUtf8 {
+                    raw_value: rec[nl_pos + 1..].to_vec(),
+                    raw_line: None,
+                },
             };
             map.insert(k, prior);
         } else {
@@ -537,12 +539,18 @@ impl<'a> GitConfigTxn<'a> {
             }
         }
         let canon = canonicalize_git_config_key(key);
-        let previous = self
+        let mut previous = self
             .prior_snapshot
             .as_ref()
             .and_then(|m| m.get(&canon))
             .cloned()
             .unwrap_or(PriorLocalConfig::Missing);
+        if let PriorLocalConfig::NonUtf8 { ref mut raw_line, .. } = previous
+            && raw_line.is_none()
+            && let Ok(cfg_bytes) = std::fs::read(self.engine.git_common_dir().join("config"))
+        {
+            *raw_line = extract_last_raw_config_line(&cfg_bytes, &canon);
+        }
         if let Err(e) = self
             .engine
             .git_cmd()
@@ -572,9 +580,6 @@ impl<'a> GitConfigTxn<'a> {
     fn rollback_applied(&mut self) -> Result<()> {
         let mut first_err: Option<HedgehogError> = None;
         while let Some((key, written, previous)) = self.applied.pop() {
-            if matches!(previous, PriorLocalConfig::NonUtf8) {
-                continue;
-            }
             // Guard against Git's `config <key> <old> <pattern>` appending a duplicate multi-value
             // entry if a concurrent process already changed `<key>` away from `written`.
             let current_raw = self
@@ -618,7 +623,9 @@ impl<'a> GitConfigTxn<'a> {
                     .profile(GitExecProfile::RawConfig)
                     .args(["config", "--local", "--fixed-value", "--unset", &key, &written])
                     .run_utf8(),
-                PriorLocalConfig::NonUtf8 => unreachable!(),
+                PriorLocalConfig::NonUtf8 { raw_value, raw_line } => {
+                    self.restore_non_utf8_config(&key, &written, &raw_value, raw_line.as_deref())
+                }
             };
             if let Err(e) = res
                 && first_err.is_none()
@@ -631,6 +638,207 @@ impl<'a> GitConfigTxn<'a> {
             None => Ok(()),
         }
     }
+
+    fn restore_non_utf8_config(
+        &self,
+        key: &str,
+        written: &str,
+        raw_value: &[u8],
+        raw_line: Option<&[u8]>,
+    ) -> Result<String> {
+        #[cfg(unix)]
+        {
+            let _ = raw_line;
+            use std::os::unix::ffi::OsStrExt;
+            self.engine
+                .git_cmd()
+                .profile(GitExecProfile::RawConfig)
+                .args(["config", "--local", "--fixed-value", key])
+                .arg(std::ffi::OsStr::from_bytes(raw_value))
+                .arg(written)
+                .run_utf8()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = raw_value;
+            let Some(saved_line) = raw_line else {
+                return Err(HedgehogError::InvalidOperation(format!(
+                    "Could not locate original raw config line to roll back '{key}'"
+                )));
+            };
+            let config_path = self.engine.git_common_dir().join("config");
+            let mut lock = FileLock::acquire(
+                self.engine.git_common_dir().join("config.lock"),
+                20,
+                Duration::from_millis(15),
+                "Could not acquire .git/config.lock while rolling back non-UTF-8 config",
+            )?;
+            let live_bytes = std::fs::read(&config_path)?;
+            let canon = canonicalize_git_config_key(key);
+            let Some(updated) = replace_last_raw_config_line(&live_bytes, &canon, written, saved_line) else {
+                return Err(HedgehogError::InvalidOperation(format!(
+                    "Could not match written config line for '{key}' during non-UTF-8 rollback"
+                )));
+            };
+            lock.write_and_close(&updated)?;
+            lock.commit_over(&config_path)?;
+            Ok(String::new())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_handle_final_path(handle: std::os::windows::io::RawHandle) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut std::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    let mut buf = vec![0u16; 512];
+    loop {
+        let len = unsafe { GetFinalPathNameByHandleW(handle.cast(), buf.as_mut_ptr(), buf.len() as u32, 0) };
+        if len == 0 {
+            return None;
+        }
+        let len = len as usize;
+        if len < buf.len() {
+            return Some(PathBuf::from(OsString::from_wide(&buf[..len])));
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+fn parse_config_section_header(line: &[u8]) -> Option<String> {
+    let trimmed = trim_ascii_bytes(line);
+    let inner = trimmed.strip_prefix(b"[")?;
+    let end = inner.iter().position(|&b| b == b']')?;
+    let header = trim_ascii_bytes(&inner[..end]);
+    if let Some(q_start) = header.iter().position(|&b| b == b'"') {
+        let sec = std::str::from_utf8(trim_ascii_bytes(&header[..q_start]))
+            .ok()?
+            .to_ascii_lowercase();
+        let after_q = &header[q_start + 1..];
+        let mut sub = Vec::with_capacity(after_q.len());
+        let mut i = 0;
+        let mut closed = false;
+        while i < after_q.len() {
+            match after_q[i] {
+                b'\\' if i + 1 < after_q.len() => {
+                    sub.push(after_q[i + 1]);
+                    i += 2;
+                }
+                b'"' => {
+                    closed = true;
+                    break;
+                }
+                b => {
+                    sub.push(b);
+                    i += 1;
+                }
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let sub_str = String::from_utf8_lossy(&sub);
+        Some(format!("{sec}.{sub_str}"))
+    } else {
+        Some(std::str::from_utf8(header).ok()?.to_ascii_lowercase())
+    }
+}
+
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn find_last_raw_config_line_span(cfg_bytes: &[u8], canon_key: &str) -> Option<(usize, usize)> {
+    let mut cur_section: Option<String> = None;
+    let mut offset = 0usize;
+    let mut last_match: Option<(usize, usize)> = None;
+    for raw_line in cfg_bytes.split_inclusive(|&b| b == b'\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let trimmed = trim_ascii_bytes(raw_line);
+        if trimmed.is_empty() || trimmed.starts_with(b"#") || trimmed.starts_with(b";") {
+            continue;
+        }
+        if trimmed.starts_with(b"[") {
+            cur_section = parse_config_section_header(trimmed);
+            continue;
+        }
+        let Some(ref sec) = cur_section else {
+            continue;
+        };
+        let var_end = trimmed
+            .iter()
+            .position(|&b| b == b'=' || b.is_ascii_whitespace())
+            .unwrap_or(trimmed.len());
+        let Ok(var) = std::str::from_utf8(&trimmed[..var_end]) else {
+            continue;
+        };
+        if !var.is_empty() {
+            let full = format!("{sec}.{}", var.to_ascii_lowercase());
+            if full == canon_key {
+                last_match = Some((line_start, offset));
+            }
+        }
+    }
+    last_match
+}
+
+fn extract_last_raw_config_line(cfg_bytes: &[u8], canon_key: &str) -> Option<Vec<u8>> {
+    let (start, end) = find_last_raw_config_line_span(cfg_bytes, canon_key)?;
+    Some(cfg_bytes[start..end].to_vec())
+}
+
+#[cfg(target_os = "windows")]
+fn replace_last_raw_config_line(
+    cfg_bytes: &[u8],
+    canon_key: &str,
+    expected_written: &str,
+    replacement_line: &[u8],
+) -> Option<Vec<u8>> {
+    let (start, end) = find_last_raw_config_line_span(cfg_bytes, canon_key)?;
+    let existing_line = &cfg_bytes[start..end];
+    let eq_pos = existing_line.iter().position(|&b| b == b'=')?;
+    let rhs = trim_ascii_bytes(&existing_line[eq_pos + 1..]);
+    let rhs_unquoted = rhs
+        .strip_prefix(b"\"")
+        .and_then(|s| s.strip_suffix(b"\""))
+        .unwrap_or(rhs);
+    if rhs_unquoted != expected_written.as_bytes() && rhs != expected_written.as_bytes() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cfg_bytes.len() + replacement_line.len());
+    out.extend_from_slice(&cfg_bytes[..start]);
+    out.extend_from_slice(replacement_line);
+    if !replacement_line.ends_with(b"\n") && existing_line.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(&cfg_bytes[end..]);
+    Some(out)
 }
 
 impl Drop for GitConfigTxn<'_> {
@@ -950,7 +1158,48 @@ mod tests {
             "legacy"
         );
 
-        // 6. Kernel advisory lock blocks concurrent acquisition until dropped.
+        // 6. CP949 / non-UTF-8 `user.name` in `.git/config`: failed `configure_identity` rollback
+        //    must restore the exact original CP949 bytes bit-for-bit (never leave new name or U+FFFD).
+        let _ = engine.run_git(&["config", "--local", "--unset-all", "user.name"]);
+        let cp949_hong: &[u8] = b"\xc8\xab\xb1\xe6\xb5\xbf";
+        let cfg_path = engine.git_common_dir().join("config");
+        let mut raw_cfg = std::fs::read(&cfg_path).unwrap();
+        if !raw_cfg.ends_with(b"\n") {
+            raw_cfg.push(b'\n');
+        }
+        raw_cfg.extend_from_slice(b"[user]\n\tname = ");
+        raw_cfg.extend_from_slice(cp949_hong);
+        raw_cfg.extend_from_slice(b"\n");
+        std::fs::write(&cfg_path, &raw_cfg).unwrap();
+        {
+            let mut txn = GitConfigTxn::begin(&engine);
+            txn.set_local("user.name", "Temporary Name").unwrap();
+            // Simulate subsequent key failure by dropping uncommitted.
+        }
+        let restored_out = engine
+            .git_cmd()
+            .profile(GitExecProfile::RawConfig)
+            .args(["config", "--local", "--get", "user.name"])
+            .output()
+            .unwrap();
+        assert!(restored_out.status.success());
+        let restored_bytes = restored_out
+            .stdout
+            .strip_suffix(b"\n")
+            .unwrap_or(&restored_out.stdout)
+            .strip_suffix(b"\r")
+            .unwrap_or(
+                restored_out
+                    .stdout
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&restored_out.stdout),
+            );
+        assert_eq!(
+            restored_bytes, cp949_hong,
+            "CP949 user.name bytes must be restored bit-for-bit after rollback"
+        );
+
+        // 7. Kernel advisory lock blocks concurrent acquisition until dropped.
         let lock_path = engine.git_common_dir().join("test-advisory.lock");
         let guard = FileLock::acquire_advisory(&lock_path, Duration::from_millis(50), "BUSY").unwrap();
         assert!(
@@ -962,5 +1211,59 @@ mod tests {
         let _guard2 = FileLock::acquire_advisory(&lock_path, Duration::from_millis(50), "BUSY").unwrap();
 
         let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_write_text_file_cas_retry_never_overwrites_concurrent_external_edit() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("hedgehog_wincas_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("note.txt");
+
+        // Run 5 deterministic iterations: an external writer holds the file open with shared read
+        // access while our CAS write enters its retry loop, writes external changes, and closes
+        // the handle. Exclusive `share_mode(0)` prevents our writer from reading stale bytes before
+        // the external edit lands, so it MUST detect the conflict and NEVER clobber external work.
+        for iter in 0..5 {
+            std::fs::write(&target, "initial-v1\n").unwrap();
+            let mut ext_handle = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+                .open(&target)
+                .unwrap();
+
+            let target_bg = target.clone();
+            let cas_thread = std::thread::spawn(move || {
+                write_text_file_cas(&target_bg, "initial-v1\n", "app-stale-edit\n")
+            });
+
+            // Let `write_text_file_cas` hit the sharing violation and retry at least once.
+            std::thread::sleep(Duration::from_millis(30));
+            ext_handle.seek(SeekFrom::Start(0)).unwrap();
+            ext_handle.set_len(0).unwrap();
+            ext_handle.write_all(b"external-winner\n").unwrap();
+            ext_handle.sync_all().unwrap();
+            drop(ext_handle);
+
+            let res = cas_thread.join().unwrap();
+            assert!(
+                matches!(res, Ok(false)),
+                "iter {iter}: expected Ok(false) CAS conflict when external editor wrote during retry, got: {res:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                "external-winner\n",
+                "iter {iter}: external edit must never be overwritten"
+            );
+        }
+        // Uncontended matching CAS write succeeds cleanly with Ok(true).
+        assert!(write_text_file_cas(&target, "external-winner\n", "clean-v2\n").unwrap());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "clean-v2\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

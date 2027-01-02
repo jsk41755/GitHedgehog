@@ -4394,4 +4394,148 @@ mod integration_tests {
 
         let _ = std::fs::remove_dir_all(&repo.repo_path);
     }
+
+    #[test]
+    fn checkout_refs_prefix_branch_packed_sole_stash_and_wip_patch_edge_cases() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_edge12_{}", uuid::Uuid::new_v4()));
+        let repo = GitEngine::init_repo(&dir, "main").unwrap();
+        repo.configure_identity("Tester", "tester@example.com").unwrap();
+
+        std::fs::write(repo.repo_path.join(".gitignore"), "secret.env\n").unwrap();
+        std::fs::write(repo.repo_path.join("a.txt"), "v1\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("init", false, false).unwrap();
+        let base_oid = repo.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // 1. Branch literally named `refs/feat` (`refs/heads/refs/feat`) colliding with tag
+        //    `refs/tags/refs/feat`: checkout MUST resolve the local branch for ignored-file
+        //    protection instead of the tag at HEAD, refusing to overwrite local `secret.env`.
+        repo.create_branch("refs/feat", None, true).unwrap();
+        std::fs::write(repo.repo_path.join("secret.env"), "TRACKED_ON_REFS_FEAT\n").unwrap();
+        repo.run_git(&["add", "-f", "secret.env"]).unwrap();
+        repo.commit("add secret.env on refs/feat", false, false).unwrap();
+
+        repo.checkout("main").unwrap();
+        repo.run_git(&["tag", "refs/feat", &base_oid]).unwrap();
+        std::fs::write(
+            repo.repo_path.join("secret.env"),
+            "LOCAL_SECRET_DO_NOT_OVERWRITE\n",
+        )
+        .unwrap();
+        let err = repo
+            .checkout("refs/feat")
+            .expect_err("checkout refs/feat must protect local ignored secret.env despite colliding tag");
+        assert!(err.to_string().contains("secret.env"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(repo.repo_path.join("secret.env")).unwrap(),
+            "LOCAL_SECRET_DO_NOT_OVERWRITE\n"
+        );
+        std::fs::remove_file(repo.repo_path.join("secret.env")).unwrap();
+
+        // 2. Sole-stash drop when `refs/stash` is packed in `packed-refs` MUST cleanly remove
+        //    the stash without leaving a stale ref or dropping locks mid-operation.
+        std::fs::write(repo.repo_path.join("a.txt"), "stashed-v2\n").unwrap();
+        repo.stash_push(Some("sole-packed-stash"), false).unwrap();
+        let stashes = repo.list_stashes().unwrap();
+        assert_eq!(stashes.len(), 1);
+        let sole_oid = stashes[0].oid.clone();
+        repo.run_git(&["pack-refs", "--all"]).unwrap();
+        repo.stash_drop_checked(0, &sole_oid)
+            .expect("dropping packed sole stash must succeed cleanly");
+        assert!(repo.list_stashes().unwrap().is_empty());
+
+        // 3. Stash stack with duplicate OIDs (`[oid1, oid2, oid1]`): dropping one matching entry
+        //    must NEVER wipe out the other stashes, and dropping the sole remaining entry clears
+        //    `refs/stash` atomically under locks.
+        std::fs::write(repo.repo_path.join("a.txt"), "stashed-v3\n").unwrap();
+        repo.stash_push(Some("first-sole"), false).unwrap();
+        let first_oid = repo.list_stashes().unwrap()[0].oid.clone();
+        std::fs::write(repo.repo_path.join("a.txt"), "stashed-v4\n").unwrap();
+        repo.stash_push(Some("second-distinct"), false).unwrap();
+        let second_oid = repo.list_stashes().unwrap()[0].oid.clone();
+        assert_ne!(first_oid, second_oid);
+        repo.run_git(&["stash", "store", "-m", "concurrent-same-oid", &first_oid])
+            .unwrap();
+        assert_eq!(repo.list_stashes().unwrap().len(), 3);
+        repo.stash_drop_checked(0, &first_oid).unwrap();
+        let remaining = repo.list_stashes().unwrap();
+        assert_eq!(
+            remaining.len(),
+            2,
+            "dropping top same-OID stash must preserve remaining stashes"
+        );
+        repo.stash_drop_checked(0, &second_oid).unwrap();
+        let sole = repo.list_stashes().unwrap();
+        assert_eq!(sole.len(), 1);
+        assert_eq!(sole[0].oid, first_oid);
+        repo.stash_drop_checked(0, &sole[0].oid).unwrap();
+        assert!(repo.list_stashes().unwrap().is_empty());
+
+        // 4. `write_text_file_cas` under concurrent external edit MUST never overwrite new content.
+        let cas_path = repo.repo_path.join("cas.txt");
+        std::fs::write(&cas_path, "v1\n").unwrap();
+        assert!(crate::txn::write_text_file_cas(&cas_path, "v1\n", "v2\n").unwrap());
+        assert_eq!(std::fs::read_to_string(&cas_path).unwrap(), "v2\n");
+        std::fs::write(&cas_path, "external-v3\n").unwrap();
+        assert!(
+            !crate::txn::write_text_file_cas(&cas_path, "v2\n", "stale-v2b\n").unwrap(),
+            "stale CAS write must be rejected with Ok(false)"
+        );
+        assert_eq!(std::fs::read_to_string(&cas_path).unwrap(), "external-v3\n");
+        std::fs::remove_file(&cas_path).unwrap();
+
+        // 5. `export_wip_patch` with a file literally named `HEAD` in the repository root MUST
+        //    succeed without `ambiguous argument 'HEAD'`.
+        std::fs::write(repo.repo_path.join("HEAD"), "root-head-v1\n").unwrap();
+        repo.stage_file("HEAD").unwrap();
+        repo.commit("track file named HEAD", false, false).unwrap();
+        std::fs::write(repo.repo_path.join("HEAD"), "root-head-v2\n").unwrap();
+        let head_patch = repo
+            .export_wip_patch()
+            .expect("export_wip_patch must work when a root file is literally named HEAD");
+        assert!(head_patch.contains("root-head-v2"), "patch was:\n{head_patch}");
+        repo.run_git(&["checkout", "--", "HEAD"]).unwrap();
+
+        // 6. `export_wip_patch` with `diff.ignoreSubmodules=all` MUST still capture submodule
+        //    gitlink changes.
+        let sub_dir = std::env::temp_dir().join(format!("hedgehog_sub_{}", uuid::Uuid::new_v4()));
+        let sub = GitEngine::init_repo(&sub_dir, "main").unwrap();
+        sub.configure_identity("Tester", "tester@example.com").unwrap();
+        std::fs::write(sub.repo_path.join("lib.txt"), "sub-v1\n").unwrap();
+        sub.stage_all().unwrap();
+        sub.commit("sub v1", false, false).unwrap();
+
+        repo.run_git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub.repo_path.to_string_lossy(),
+            "libs/sub",
+        ])
+        .unwrap();
+        repo.commit("add submodule", false, false).unwrap();
+
+        std::fs::write(sub.repo_path.join("lib.txt"), "sub-v2\n").unwrap();
+        sub.stage_all().unwrap();
+        sub.commit("sub v2", false, false).unwrap();
+        let sub_v2 = sub.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let sub_checkout = GitEngine::open(repo.repo_path.join("libs/sub")).unwrap();
+        sub_checkout.run_git(&["fetch", "origin"]).unwrap();
+        sub_checkout.run_git(&["checkout", &sub_v2]).unwrap();
+
+        repo.run_git(&["config", "--local", "diff.ignoreSubmodules", "all"])
+            .unwrap();
+        let sub_patch = repo
+            .export_wip_patch()
+            .expect("export_wip_patch must include submodule changes under diff.ignoreSubmodules=all");
+        assert!(
+            sub_patch.contains(&format!("+Subproject commit {sub_v2}")),
+            "expected submodule gitlink diff, got:\n{sub_patch}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&sub_dir);
+    }
 }

@@ -366,6 +366,8 @@ impl<'a> GitCmd<'a> {
                         "-c",
                         "core.quotePath=false",
                         "-c",
+                        "diff.ignoreSubmodules=none",
+                        "-c",
                         "diff.noprefix=false",
                         "-c",
                         "diff.mnemonicPrefix=false",
