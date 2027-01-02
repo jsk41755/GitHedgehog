@@ -2066,7 +2066,7 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                 let starts = Arc::clone(&active_index.starts);
                                 let count = active_index.count;
                                 let widest = active_index.widest;
-                                let diff_arc = Arc::new(diff);
+                                let diff_arc = diff;
                                 uniform_list("sp-diff-rows", count, move |range, _, _| {
                                     let diff = Arc::clone(&diff_arc);
                                     let starts = Arc::clone(&starts);
@@ -2127,7 +2127,7 @@ fn render_stash_preview_modal(app: &GitHedgehogApp, cx: &mut Context<GitHedgehog
                                         .collect()
                                 })
                                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                                .with_width_from_item(Some(widest))
+                                .with_width_from_item((count > 0).then_some(widest))
                                 .track_scroll(&scroll_handle)
                                 .size_full()
                                 .into_any_element()

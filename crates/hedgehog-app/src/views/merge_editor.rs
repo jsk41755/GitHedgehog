@@ -16,7 +16,7 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
     let Some(repo) = app.active_repo() else {
         return div().into_any_element();
     };
-    let Some(cf) = repo.active_conflict.clone() else {
+    let Some(cf) = repo.active_conflict.as_ref() else {
         return v_flex()
             .size_full()
             .items_center()
@@ -471,6 +471,7 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                     })
                                     .collect()
                             })
+                            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                             .size_full(),
                         ),
                 ),

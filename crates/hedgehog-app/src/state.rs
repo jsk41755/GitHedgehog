@@ -155,9 +155,10 @@ pub enum ModalKind {
         remote: Option<String>,
         track: bool,
         force_with_lease: bool,
-        /// Snapshot of remote branch tips `(remote, branch) -> oid` captured when opening Push
-        /// so `--force-with-lease=refs/heads/<target>:<oid>` never accepts commits fetched later.
-        remote_oids: std::collections::BTreeMap<(String, String), String>,
+        /// Arc-shared snapshot of remote branch tips `(remote, branch) -> oid` captured when
+        /// opening Push so `--force-with-lease=refs/heads/<target>:<oid>` never accepts commits
+        /// fetched later and per-frame modal cloning stays O(1).
+        remote_oids: Arc<std::collections::BTreeMap<(String, String), String>>,
     },
     PushTag {
         root: PathBuf,
@@ -249,7 +250,7 @@ pub struct StashPreviewState {
     pub oid: String,
     pub message: String,
     pub loading: bool,
-    pub files: Arc<[FileDiff]>,
+    pub files: Arc<[Arc<FileDiff>]>,
     pub file_indices: Arc<[crate::views::diff_viewer::DiffRowIndex]>,
     pub selected_file_idx: usize,
     pub error: Option<String>,
@@ -1338,6 +1339,15 @@ impl OpenRepoTab {
     pub fn editor_input(&self) -> Option<&Entity<TextareaState>> {
         let diff = self.active_file_diff.as_ref().filter(|d| !d.is_binary)?;
         Some(&self.drafts.get(&diff.path)?.input)
+    }
+
+    /// Returns `(path, is_dirty, is_saving)` for the currently active code editor buffer.
+    pub fn active_editor_status(&self, cx: &App) -> Option<(String, bool, bool)> {
+        let diff = self.active_file_diff.as_ref().filter(|d| !d.is_binary)?;
+        let draft = self.drafts.get(&diff.path)?;
+        let is_dirty = draft.is_dirty(cx);
+        let is_saving = self.saving_editor_paths.contains(&diff.path);
+        Some((diff.path.clone(), is_dirty, is_saving))
     }
 
     fn retain_unsaved_drafts(&mut self, cx: &App) {
@@ -3051,6 +3061,18 @@ impl GitHedgehogApp {
                 } else if self.modal == ModalKind::None {
                     self.open_command_palette(window, cx);
                 }
+            }
+            "s" if !mods.shift
+                && self.modal == ModalKind::None
+                && self.active_main_tab == MainTab::Repository
+                && self.active_repo().is_some_and(|r| {
+                    r.workspace_view == WorkspaceView::FileStatus
+                        && r.diff_mode == DiffViewMode::Editor
+                        && r.active_editor_status(cx)
+                            .is_some_and(|(_, is_dirty, is_saving)| is_dirty && !is_saving)
+                }) =>
+            {
+                self.save_editor_file(cx);
             }
             "`" if !mods.shift
                 && self.modal == ModalKind::None
@@ -6508,7 +6530,7 @@ impl GitHedgehogApp {
             remote,
             track: head.upstream.is_none(),
             force_with_lease: false,
-            remote_oids,
+            remote_oids: Arc::new(remote_oids),
         };
         self.open_input_modal(modal, &target, "", window, cx);
     }
@@ -7401,7 +7423,7 @@ impl GitHedgehogApp {
                                 .iter()
                                 .map(|f| crate::views::diff_viewer::index_diff_hunks(&f.hunks))
                                 .collect();
-                            preview.files = files.into();
+                            preview.files = files.into_iter().map(Arc::new).collect();
                             preview.file_indices = indices.into();
                             preview.selected_file_idx = 0;
                             preview.error = None;

@@ -3,7 +3,7 @@ use crate::theme::format_relative_time_localized;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::theme::Theme;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hedgehog_core::{DiffHunk, DiffLine, DiffLineKind, FileDiff};
@@ -685,8 +685,19 @@ fn render_split_line(
 fn render_file_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) -> impl IntoElement {
     let p = app.palette;
     let l = app.language;
-    let Some(input) = app.active_repo().and_then(|r| r.editor_input()) else {
+    let Some(repo) = app.active_repo() else {
         return div().into_any_element();
+    };
+    let Some(input) = repo.editor_input() else {
+        return div().into_any_element();
+    };
+    let (file_path, is_dirty, is_saving) = repo
+        .active_editor_status(cx)
+        .unwrap_or_else(|| (String::new(), false, false));
+    let save_shortcut = if cfg!(target_os = "macos") {
+        "⌘S"
+    } else {
+        "Ctrl+S"
     };
     v_flex()
         .size_full()
@@ -699,16 +710,38 @@ fn render_file_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                 .items_center()
                 .gap_2()
                 .child(
-                    div()
+                    h_flex()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(l.t(
-                            "Built-in Code Editor — edit directly and save to disk",
-                            "내장 코드 편집기 — 직접 수정하고 디스크에 저장하세요",
-                        )),
+                        .items_center()
+                        .gap_2()
+                        .child(div().truncate().text_xs().text_color(p.text_muted).child(
+                            if file_path.is_empty() {
+                                l.t(
+                                    "Built-in Code Editor — edit directly and save to disk",
+                                    "내장 코드 편집기 — 직접 수정하고 디스크에 저장하세요",
+                                )
+                                .to_string()
+                            } else {
+                                format!("{file_path}  ({save_shortcut})")
+                            },
+                        ))
+                        .when(is_dirty, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .bg(p.bg_elevated)
+                                    .border_1()
+                                    .border_color(p.accent_amber)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent_amber)
+                                    .child(l.t("● Unsaved", "● 미저장")),
+                            )
+                        }),
                 )
                 .child(
                     h_flex()
@@ -718,6 +751,7 @@ fn render_file_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                             Button::new("reload-editor-btn")
                                 .secondary()
                                 .xsmall()
+                                .disabled(is_saving)
                                 .label(l.t("Reload from Disk", "디스크에서 다시 불러오기"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.reload_editor_file_from_disk(window, cx);
@@ -727,7 +761,12 @@ fn render_file_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp>) ->
                             Button::new("save-editor-btn")
                                 .primary()
                                 .xsmall()
-                                .label(l.t("Save File", "파일 저장"))
+                                .disabled(!is_dirty || is_saving)
+                                .label(if is_saving {
+                                    l.t("Saving...", "저장 중...")
+                                } else {
+                                    l.t("Save File", "파일 저장")
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| this.save_editor_file(cx))),
                         ),
                 ),

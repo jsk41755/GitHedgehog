@@ -90,10 +90,15 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                 .border_color(p.border_subtle)
                 .child(
                     h_flex()
+                        .id("terminal-tabs-scroll")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
                         .gap_1()
                         .items_center()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.accent_amber)
@@ -275,6 +280,7 @@ pub fn render_terminal_panel(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogA
                             .collect()
                     })
                     .track_scroll(&scroll_handle)
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                     .size_full(),
                 ),
         )

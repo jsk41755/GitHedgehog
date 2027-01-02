@@ -617,9 +617,9 @@ impl GitEngine {
                 &owned_refs
             }
         };
-        let mut refs_by_oid: HashMap<&str, Vec<GitRef>> = HashMap::new();
+        let mut refs_by_oid: HashMap<&str, Vec<&GitRef>> = HashMap::new();
         for r in all_refs {
-            refs_by_oid.entry(r.oid.as_str()).or_default().push(r.clone());
+            refs_by_oid.entry(r.oid.as_str()).or_default().push(r);
         }
 
         // Format fields separated by Unit Separator (\x1f) and records by Record Separator (\x1e).
@@ -691,7 +691,10 @@ impl GitEngine {
             let subject = fields[6].to_string();
             let body = fields[7].trim().to_string();
 
-            let refs = refs_by_oid.remove(oid.as_str()).unwrap_or_default();
+            let refs = refs_by_oid
+                .remove(oid.as_str())
+                .map(|v| v.into_iter().cloned().collect())
+                .unwrap_or_default();
 
             commits.push(CommitNode {
                 oid,
@@ -733,9 +736,9 @@ impl GitEngine {
                 &owned_refs
             }
         };
-        let mut refs_by_oid: HashMap<&str, Vec<GitRef>> = HashMap::new();
+        let mut refs_by_oid: HashMap<&str, Vec<&GitRef>> = HashMap::new();
         for r in all_refs {
-            refs_by_oid.entry(r.oid.as_str()).or_default().push(r.clone());
+            refs_by_oid.entry(r.oid.as_str()).or_default().push(r);
         }
         let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s%x1f%b%x1e";
         let limit_str = limit.to_string();
@@ -771,7 +774,10 @@ impl GitEngine {
             let timestamp = fields[5].trim().parse::<i64>().unwrap_or(0);
             let subject = fields[6].to_string();
             let body = fields[7].trim().to_string();
-            let refs = refs_by_oid.remove(oid.as_str()).unwrap_or_default();
+            let refs = refs_by_oid
+                .remove(oid.as_str())
+                .map(|v| v.into_iter().cloned().collect())
+                .unwrap_or_default();
             commits.push(CommitNode {
                 oid,
                 short_oid,

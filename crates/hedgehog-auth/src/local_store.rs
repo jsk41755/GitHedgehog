@@ -778,37 +778,41 @@ impl LocalDb {
         exact_entries: &HashSet<OsString>,
     ) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
         let patches_dir = dir.join("offline_patches");
-        let active_lower: HashSet<String> = remaining_patches
-            .iter()
-            .flat_map(|p| {
-                let mut names = Vec::with_capacity(2);
-                let canonical = Self::sidecar_filename(&p.id).ok();
-                if let Some(ref c) = canonical {
-                    names.push(c.to_ascii_lowercase());
-                }
-                if let Some(legacy) = Self::legacy_sidecar_filename(&p.id) {
-                    let has_valid_canonical = canonical.as_deref().is_some_and(|c| {
-                        Self::exact_filename_in_set(exact_entries, c)
-                            && Self::is_readable_nonempty_patch_file(&patches_dir.join(c))
-                    });
-                    if !has_valid_canonical {
-                        names.push(legacy.to_ascii_lowercase());
-                    }
-                }
-                names
-            })
-            .collect();
         let mut candidates = Vec::with_capacity(2);
         if let Ok(canonical_name) = Self::sidecar_filename(patch_id)
             && Self::exact_filename_in_set(exact_entries, &canonical_name)
         {
             candidates.push(patches_dir.join(canonical_name));
         }
+        // Only check remaining patches for case-collision when deleting a mixed-case ID that
+        // actually has a legacy sidecar on disk (O(1) on normal lowercase UUID deletes, and never
+        // reads unrelated patch files off disk).
         if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id)
-            && !active_lower.contains(&legacy_name.to_ascii_lowercase())
             && Self::exact_filename_in_set(exact_entries, &legacy_name)
         {
-            candidates.push(patches_dir.join(legacy_name));
+            let target_lower = legacy_name.to_ascii_lowercase();
+            let colliding_active = remaining_patches.iter().any(|p| {
+                let canonical = Self::sidecar_filename(&p.id).ok();
+                if canonical
+                    .as_deref()
+                    .is_some_and(|c| c.to_ascii_lowercase() == target_lower)
+                {
+                    return true;
+                }
+                if Self::legacy_sidecar_filename(&p.id)
+                    .is_some_and(|l| l.to_ascii_lowercase() == target_lower)
+                {
+                    let has_valid_canonical = canonical.as_deref().is_some_and(|c| {
+                        Self::exact_filename_in_set(exact_entries, c)
+                            && Self::is_readable_nonempty_patch_file(&patches_dir.join(c))
+                    });
+                    return !has_valid_canonical;
+                }
+                false
+            });
+            if !colliding_active {
+                candidates.push(patches_dir.join(legacy_name));
+            }
         }
         let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
         for orig in candidates {
@@ -1306,7 +1310,29 @@ impl LocalDb {
             file.flush()?;
             file.get_ref().sync_all()?;
             drop(file);
-            fs::rename(&tmp, dir.join("offline_db.json"))?;
+            let target = dir.join("offline_db.json");
+            let mut last_err = None;
+            for attempt in 0..8 {
+                match fs::rename(&tmp, &target) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e)
+                        if cfg!(target_os = "windows")
+                            && (e.kind() == std::io::ErrorKind::PermissionDenied
+                                || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)))
+                            && attempt + 1 < 8 =>
+                    {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if let Some(e) = last_err {
+                return Err(e.into());
+            }
             Ok(())
         })();
         if let Err(e) = result {
