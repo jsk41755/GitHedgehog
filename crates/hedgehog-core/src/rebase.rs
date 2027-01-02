@@ -776,6 +776,7 @@ pub fn unrelated_rebase_dirty_files(engine: &GitEngine) -> Result<Vec<String>> {
                     "diff-tree",
                     "--no-commit-id",
                     "-r",
+                    "-m",
                     "--root",
                     "--raw",
                     "-z",

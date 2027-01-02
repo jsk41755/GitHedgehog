@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashSet, VecDeque};
-use std::ffi::{OsStr, OsString};
+use std::collections::{BinaryHeap, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
@@ -512,11 +511,42 @@ impl LocalDb {
         Ok(())
     }
 
+    fn is_windows_reserved_stem(s: &str) -> bool {
+        matches!(
+            s,
+            "con"
+                | "prn"
+                | "aux"
+                | "nul"
+                | "com1"
+                | "com2"
+                | "com3"
+                | "com4"
+                | "com5"
+                | "com6"
+                | "com7"
+                | "com8"
+                | "com9"
+                | "lpt1"
+                | "lpt2"
+                | "lpt3"
+                | "lpt4"
+                | "lpt5"
+                | "lpt6"
+                | "lpt7"
+                | "lpt8"
+                | "lpt9"
+        )
+    }
+
     fn sidecar_filename(patch_id: &str) -> anyhow::Result<String> {
         Self::validate_patch_id(patch_id)?;
         // Keep canonical lowercase ASCII IDs (such as UUIDs) human-readable and collision-free
-        // even on case-insensitive filesystems; hash any uppercase or non-ASCII/special-char ID.
+        // even on case-insensitive filesystems; hash any uppercase, non-ASCII/special-char,
+        // `h_`-prefixed (reserved for SHA-256 hashes), or Windows reserved device name IDs.
         if patch_id.len() <= 128
+            && !patch_id.starts_with("h_")
+            && !Self::is_windows_reserved_stem(patch_id)
             && patch_id
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
@@ -548,18 +578,49 @@ impl LocalDb {
         }
     }
 
-    fn read_dir_exact_entries(dir: &Path) -> HashSet<OsString> {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return HashSet::new();
-        };
-        entries.flatten().map(|e| e.file_name()).collect()
+    /// O(1) exact-case on-disk filename lookup without `read_dir()`:
+    /// returns `Some(actual_on_disk_name)` if an entry resolves at `dir.join(candidate)` (using
+    /// OS canonicalization on Windows/macOS to recover the true on-disk casing), or `None` if absent.
+    fn exact_on_disk_filename(dir: &Path, candidate: &str) -> Option<String> {
+        let path = dir.join(candidate);
+        if !path.is_file() {
+            return None;
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let canon = fs::canonicalize(&path).ok()?;
+            Some(canon.file_name()?.to_string_lossy().into_owned())
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Some(candidate.to_string())
+        }
     }
 
-    fn exact_filename_in_set(entries: &HashSet<OsString>, expected_name: &str) -> bool {
-        entries.contains(OsStr::new(expected_name))
+    fn exact_file_exists_on_disk(dir: &Path, expected_name: &str) -> bool {
+        Self::exact_on_disk_filename(dir, expected_name).as_deref() == Some(expected_name)
     }
 
-    /// Before writing `canonical_name` (e.g. `abc.patch`), checks whether a differently-cased
+    /// Renames `from` -> `to` with bounded Windows retries for transient AV/indexer sharing locks.
+    fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+        for attempt in 0..8 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if cfg!(target_os = "windows")
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)))
+                        && attempt + 1 < 8 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("rename_with_retry returns on final attempt")
+    }
+
+    /// Before writing `canonical_name` (e.g. `abc.patch`), checks in O(1) whether a differently-cased
     /// legacy sidecar (e.g. `ABC.patch`) already occupies the same case-insensitive slot on disk.
     /// If so, atomically migrates `ABC.patch` to its collision-free hashed filename
     /// (`h_<sha256("ABC")>.patch`) first so writing `abc.patch` on Windows/macOS never destroys
@@ -571,17 +632,12 @@ impl LocalDb {
     fn migrate_colliding_legacy_sidecar(
         patches_dir: &Path,
         canonical_name: &str,
-        exact_entries: &mut HashSet<OsString>,
         rollback: &mut Vec<RollbackOp>,
         post_commit_cleanup: &mut VecDeque<PathBuf>,
     ) -> anyhow::Result<()> {
-        let target_lower = canonical_name.to_ascii_lowercase();
-        let colliding_name = exact_entries
-            .iter()
-            .filter_map(|name| name.to_str())
-            .find(|name| *name != canonical_name && name.to_ascii_lowercase() == target_lower)
-            .map(str::to_string);
-        let Some(old_name) = colliding_name else {
+        let Some(old_name) = Self::exact_on_disk_filename(patches_dir, canonical_name)
+            .filter(|actual| actual != canonical_name)
+        else {
             return Ok(());
         };
         let Some(legacy_id) = old_name.strip_suffix(".patch") else {
@@ -601,10 +657,8 @@ impl LocalDb {
             (None, _) => false,
         };
         let old_is_valid = old_content.as_deref().is_some_and(is_valid_patch_body);
-        if !Self::exact_filename_in_set(exact_entries, &migrated_name) {
-            fs::rename(&old_path, &new_path)?;
-            exact_entries.remove(OsStr::new(&old_name));
-            exact_entries.insert(OsString::from(&migrated_name));
+        if !Self::exact_file_exists_on_disk(patches_dir, &migrated_name) {
+            Self::rename_with_retry(&old_path, &new_path)?;
             rollback.push(RollbackOp::RestoreRename {
                 orig: old_path,
                 moved: new_path,
@@ -613,13 +667,12 @@ impl LocalDb {
             // Canonical hashed copy is corrupt/truncated while the legacy file is valid:
             // preserve the corrupt file in a rollback backup and promote the valid legacy backup.
             let bak = patches_dir.join(format!(".bak-{}.tmp", rand::random::<u64>()));
-            fs::rename(&new_path, &bak)?;
+            Self::rename_with_retry(&new_path, &bak)?;
             rollback.push(RollbackOp::RestoreRename {
                 orig: new_path.clone(),
                 moved: bak.clone(),
             });
-            fs::rename(&old_path, &new_path)?;
-            exact_entries.remove(OsStr::new(&old_name));
+            Self::rename_with_retry(&old_path, &new_path)?;
             rollback.push(RollbackOp::RestoreRename {
                 orig: old_path,
                 moved: new_path,
@@ -629,8 +682,7 @@ impl LocalDb {
             // Canonical hashed copy is already valid (or both are unreadable); stage away the
             // stale legacy duplicate so creating `canonical_name` gets exact lowercase casing.
             let staged = patches_dir.join(format!(".mig-{}.tmp", rand::random::<u64>()));
-            fs::rename(&old_path, &staged)?;
-            exact_entries.remove(OsStr::new(&old_name));
+            Self::rename_with_retry(&old_path, &staged)?;
             rollback.push(RollbackOp::RestoreRename {
                 orig: old_path,
                 moved: staged.clone(),
@@ -660,7 +712,7 @@ impl LocalDb {
             f.write_all(content.as_bytes())?;
             f.sync_all()?;
             drop(f);
-            fs::rename(&tmp, &target)?;
+            Self::rename_with_retry(&tmp, &target)?;
             Ok(())
         })();
         if result.is_err() {
@@ -682,17 +734,16 @@ impl LocalDb {
         }
     }
 
-    /// Reads a single local patch body directly from its sidecar file without parsing
-    /// `offline_db.json`, verifying exact case-sensitive filenames so `abc` can never
-    /// accidentally read `ABC.patch` on Windows/macOS. Falls back to legacy inline JSON rows.
+    /// Reads a single local patch body directly from its sidecar file in O(1) without parsing
+    /// `offline_db.json` or enumerating `offline_patches/`, verifying exact case-sensitive
+    /// filenames so `abc` can never accidentally read `ABC.patch` on Windows/macOS.
     fn read_patch_body(dir: &Path, patch_id: &str) -> anyhow::Result<String> {
         let canonical_name = Self::sidecar_filename(patch_id)?;
         let patches_dir = dir.join("offline_patches");
-        let exact_entries = Self::read_dir_exact_entries(&patches_dir);
 
         let mut unstructured_fallback: Option<String> = None;
 
-        if Self::exact_filename_in_set(&exact_entries, &canonical_name) {
+        if Self::exact_file_exists_on_disk(&patches_dir, &canonical_name) {
             let target = patches_dir.join(&canonical_name);
             match fs::read_to_string(&target) {
                 Ok(content) if looks_like_structured_patch(&content) => return Ok(content),
@@ -709,7 +760,7 @@ impl LocalDb {
             }
         }
         if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id)
-            && Self::exact_filename_in_set(&exact_entries, &legacy_name)
+            && Self::exact_file_exists_on_disk(&patches_dir, &legacy_name)
         {
             let legacy_target = patches_dir.join(legacy_name);
             if let Ok(content) = fs::read_to_string(&legacy_target) {
@@ -767,63 +818,33 @@ impl LocalDb {
     }
 
     /// Stages all existing sidecars belonging strictly to `patch_id` by renaming them to
-    /// temporary `.del-*.tmp` paths BEFORE committing `offline_db.json`. On Windows, renaming
-    /// a locked file fails immediately while `offline_db.json` is still untouched, preventing
-    /// metadata/body drift. Verifies BOTH exact on-disk filename casing AND absence of any
-    /// case-colliding remaining active patch so deleting `ABC` can never delete `abc.patch`.
-    fn stage_delete_patch_sidecars(
-        dir: &Path,
-        patch_id: &str,
-        remaining_patches: &[CloudPatchRecord],
-        exact_entries: &HashSet<OsString>,
-    ) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+    /// temporary `.del-*.tmp` paths BEFORE committing `offline_db.json`. Uses O(1) exact-case
+    /// on-disk filename checks (zero `read_dir`) so deleting `ABC` can never delete `abc.patch`,
+    /// while cleanly removing `ABC.patch` instead of leaving an orphan that could later be
+    /// migrated when saving `abc`.
+    fn stage_delete_patch_sidecars(dir: &Path, patch_id: &str) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
         let patches_dir = dir.join("offline_patches");
         let mut candidates = Vec::with_capacity(2);
         if let Ok(canonical_name) = Self::sidecar_filename(patch_id)
-            && Self::exact_filename_in_set(exact_entries, &canonical_name)
+            && Self::exact_file_exists_on_disk(&patches_dir, &canonical_name)
         {
             candidates.push(patches_dir.join(canonical_name));
         }
-        // Only check remaining patches for case-collision when deleting a mixed-case ID that
-        // actually has a legacy sidecar on disk (O(1) on normal lowercase UUID deletes, and never
-        // reads unrelated patch files off disk).
         if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id)
-            && Self::exact_filename_in_set(exact_entries, &legacy_name)
+            && Self::exact_file_exists_on_disk(&patches_dir, &legacy_name)
         {
-            let target_lower = legacy_name.to_ascii_lowercase();
-            let colliding_active = remaining_patches.iter().any(|p| {
-                let canonical = Self::sidecar_filename(&p.id).ok();
-                if canonical
-                    .as_deref()
-                    .is_some_and(|c| c.to_ascii_lowercase() == target_lower)
-                {
-                    return true;
-                }
-                if Self::legacy_sidecar_filename(&p.id)
-                    .is_some_and(|l| l.to_ascii_lowercase() == target_lower)
-                {
-                    let has_valid_canonical = canonical.as_deref().is_some_and(|c| {
-                        Self::exact_filename_in_set(exact_entries, c)
-                            && Self::is_readable_nonempty_patch_file(&patches_dir.join(c))
-                    });
-                    return !has_valid_canonical;
-                }
-                false
-            });
-            if !colliding_active {
-                candidates.push(patches_dir.join(legacy_name));
-            }
+            candidates.push(patches_dir.join(legacy_name));
         }
         let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
         for orig in candidates {
             let parent = orig.parent().expect("patch parent dir");
             let temp = parent.join(format!(".del-{}.tmp", rand::random::<u64>()));
-            match fs::rename(&orig, &temp) {
+            match Self::rename_with_retry(&orig, &temp) {
                 Ok(()) => staged.push((orig, temp)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     for (prev_orig, prev_temp) in staged {
-                        let _ = fs::rename(prev_temp, prev_orig);
+                        let _ = Self::rename_with_retry(&prev_temp, &prev_orig);
                     }
                     return Err(e.into());
                 }
@@ -832,15 +853,10 @@ impl LocalDb {
         Ok(staged)
     }
 
-    fn is_readable_nonempty_patch_file(path: &Path) -> bool {
-        fs::read_to_string(path).is_ok_and(|s| is_valid_patch_body(&s))
-    }
-
     fn has_readable_nonempty_sidecar_for_patch(
         patches_dir: &Path,
         patch_id: &str,
         canonical_name: &str,
-        exact_entries: &HashSet<OsString>,
         reference_backup: Option<&str>,
     ) -> bool {
         let check_file = |path: PathBuf| -> bool {
@@ -852,13 +868,13 @@ impl LocalDb {
                 None => is_valid_patch_body(&content),
             }
         };
-        if Self::exact_filename_in_set(exact_entries, canonical_name)
+        if Self::exact_file_exists_on_disk(patches_dir, canonical_name)
             && check_file(patches_dir.join(canonical_name))
         {
             return true;
         }
         if let Some(legacy_name) = Self::legacy_sidecar_filename(patch_id)
-            && Self::exact_filename_in_set(exact_entries, &legacy_name)
+            && Self::exact_file_exists_on_disk(patches_dir, &legacy_name)
             && check_file(patches_dir.join(&legacy_name))
         {
             return true;
@@ -1160,7 +1176,6 @@ impl LocalDb {
         change(&mut db);
 
         let patches_dir = dir.join("offline_patches");
-        let mut exact_entries = Self::read_dir_exact_entries(&patches_dir);
         let mut rollback_ops: Vec<RollbackOp> = Vec::new();
         let mut post_commit_cleanup: VecDeque<PathBuf> = VecDeque::new();
 
@@ -1171,7 +1186,7 @@ impl LocalDb {
                         let _ = fs::remove_file(path);
                     }
                     RollbackOp::RestoreRename { orig, moved } => {
-                        let _ = fs::rename(moved, orig);
+                        let _ = Self::rename_with_retry(&moved, &orig);
                     }
                 }
             }
@@ -1191,7 +1206,6 @@ impl LocalDb {
                         &patches_dir,
                         &p.id,
                         &canonical_name,
-                        &exact_entries,
                         None,
                     ) {
                         p.patch_content.clear();
@@ -1208,7 +1222,6 @@ impl LocalDb {
                         &patches_dir,
                         &p.id,
                         &canonical_name,
-                        &exact_entries,
                         Some(&p.patch_content),
                     )
                 {
@@ -1218,7 +1231,6 @@ impl LocalDb {
                 if let Err(e) = Self::migrate_colliding_legacy_sidecar(
                     &patches_dir,
                     &canonical_name,
-                    &mut exact_entries,
                     &mut rollback_ops,
                     &mut post_commit_cleanup,
                 ) {
@@ -1230,22 +1242,21 @@ impl LocalDb {
                 // stale legacy body after an upsert.
                 if let Some(legacy_name) = Self::legacy_sidecar_filename(&p.id)
                     && legacy_name != canonical_name
-                    && Self::exact_filename_in_set(&exact_entries, &legacy_name)
+                    && Self::exact_file_exists_on_disk(&patches_dir, &legacy_name)
                 {
                     let legacy_path = patches_dir.join(&legacy_name);
                     let staged = patches_dir.join(format!(".mig-{}.tmp", rand::random::<u64>()));
-                    if let Err(e) = fs::rename(&legacy_path, &staged) {
+                    if let Err(e) = Self::rename_with_retry(&legacy_path, &staged) {
                         run_rollback(rollback_ops);
                         return Err(e.into());
                     }
-                    exact_entries.remove(OsStr::new(&legacy_name));
                     rollback_ops.push(RollbackOp::RestoreRename {
                         orig: legacy_path,
                         moved: staged.clone(),
                     });
                     post_commit_cleanup.push_back(staged);
                 }
-                let existed = Self::exact_filename_in_set(&exact_entries, &canonical_name);
+                let existed = Self::exact_file_exists_on_disk(&patches_dir, &canonical_name);
                 if existed {
                     let target = patches_dir.join(&canonical_name);
                     let bak = patches_dir.join(format!(".bak-{}.tmp", rand::random::<u64>()));
@@ -1264,7 +1275,6 @@ impl LocalDb {
                     Ok(written) => {
                         if !existed {
                             rollback_ops.push(RollbackOp::RemoveCreated(written));
-                            exact_entries.insert(OsString::from(&canonical_name));
                         }
                         p.patch_content.clear();
                     }
@@ -1285,7 +1295,7 @@ impl LocalDb {
         // Stage deletion of the target sidecar(s) BEFORE committing `offline_db.json` so a
         // locked sidecar on Windows aborts cleanly without leaving metadata and disk out of sync.
         let staged_deletes = if let Some(del_id) = deleted_patch_id {
-            match Self::stage_delete_patch_sidecars(dir, del_id, &db.cloud_patches, &exact_entries) {
+            match Self::stage_delete_patch_sidecars(dir, del_id) {
                 Ok(staged) => staged,
                 Err(e) => {
                     run_rollback(rollback_ops);
@@ -1311,34 +1321,13 @@ impl LocalDb {
             file.get_ref().sync_all()?;
             drop(file);
             let target = dir.join("offline_db.json");
-            let mut last_err = None;
-            for attempt in 0..8 {
-                match fs::rename(&tmp, &target) {
-                    Ok(()) => {
-                        last_err = None;
-                        break;
-                    }
-                    Err(e)
-                        if cfg!(target_os = "windows")
-                            && (e.kind() == std::io::ErrorKind::PermissionDenied
-                                || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)))
-                            && attempt + 1 < 8 =>
-                    {
-                        last_err = Some(e);
-                        std::thread::sleep(std::time::Duration::from_millis(15));
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            if let Some(e) = last_err {
-                return Err(e.into());
-            }
+            Self::rename_with_retry(&tmp, &target)?;
             Ok(())
         })();
         if let Err(e) = result {
             let _ = fs::remove_file(&tmp);
             for (orig, temp) in staged_deletes {
-                let _ = fs::rename(temp, orig);
+                let _ = Self::rename_with_retry(&temp, &orig);
             }
             run_rollback(rollback_ops);
             return Err(e);
@@ -2372,6 +2361,41 @@ mod tests {
             "stale legacy MyPatch.patch must be retired on upsert"
         );
         assert_eq!(store.read_patch_body("MyPatch").unwrap(), new_body);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h_prefix_and_windows_reserved_patch_ids_never_collide_on_disk() {
+        let dir = std::env::temp_dir().join(format!("hedgehog-hprefix-{}", rand::random::<u64>()));
+        let store = LocalStore::in_dir(&dir);
+
+        let mixed = "MixedCaseID";
+        let mixed_file = LocalDb::sidecar_filename(mixed).unwrap();
+        let forged_h_id = mixed_file.strip_suffix(".patch").unwrap().to_string();
+        assert_ne!(
+            LocalDb::sidecar_filename(&forged_h_id).unwrap(),
+            mixed_file,
+            "h_-prefixed patch IDs must be hashed to prevent canonical filename collisions"
+        );
+        assert!(
+            LocalDb::sidecar_filename("con").unwrap().starts_with("h_"),
+            "Windows reserved device names must be hashed"
+        );
+
+        store.save_patch(sample_patch(mixed, "body-mixed\n", 10)).unwrap();
+        store
+            .save_patch(sample_patch(&forged_h_id, "body-forged\n", 20))
+            .unwrap();
+        store.save_patch(sample_patch("nul", "body-nul\n", 30)).unwrap();
+
+        assert_eq!(store.read_patch_body(mixed).unwrap(), "body-mixed\n");
+        assert_eq!(store.read_patch_body(&forged_h_id).unwrap(), "body-forged\n");
+        assert_eq!(store.read_patch_body("nul").unwrap(), "body-nul\n");
+
+        store.delete_patch(&forged_h_id).unwrap();
+        assert_eq!(store.read_patch_body(mixed).unwrap(), "body-mixed\n");
+        assert!(store.read_patch_body(&forged_h_id).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

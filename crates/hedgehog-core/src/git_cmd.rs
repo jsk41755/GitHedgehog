@@ -114,28 +114,60 @@ pub(crate) fn base_command(git_binary: &Path) -> Command {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn macos_enriched_path() -> Option<OsString> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(OsString, Option<OsString>)>> = Mutex::new(None);
+
     let current = std::env::var_os("PATH").unwrap_or_default();
-    let mut entries: Vec<PathBuf> = std::env::split_paths(&current).collect();
-    // Insert missing Homebrew / user-local tool directories AHEAD of `/usr/bin` (so Finder's
-    // minimal `/usr/bin:/bin:/usr/sbin:/sbin` resolves Homebrew before Apple's `/usr/bin` xcrun
-    // shims, while preserving any custom user directories like Nix/MacPorts/asdf already placed
-    // ahead of `/usr/bin`).
+    if let Ok(guard) = CACHE.lock()
+        && let Some((ref cached_in, ref cached_out)) = *guard
+        && *cached_in == current
+    {
+        return cached_out.clone();
+    }
+
+    let mut entries: Vec<PathBuf> = std::env::split_paths(&current)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    let usr_bin_idx = entries.iter().position(|p| p == Path::new("/usr/bin"));
+    let extras = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"];
+
+    // Ensure every existing Homebrew/local directory sits AHEAD of `/usr/bin` (moving it if it
+    // was placed after `/usr/bin`, while preserving custom user dirs like Nix/MacPorts/asdf that
+    // are already placed ahead of `/usr/bin`).
     let mut to_insert: Vec<PathBuf> = Vec::new();
-    for extra in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+    for extra in extras {
         let p = PathBuf::from(extra);
-        if p.is_dir() && !entries.iter().any(|e| e == &p) {
-            to_insert.push(p);
+        if !p.is_dir() {
+            continue;
+        }
+        match (entries.iter().position(|e| e == &p), usr_bin_idx) {
+            (Some(idx), Some(ub)) if idx < ub => {}
+            (Some(_), None) => {}
+            (Some(idx), Some(_)) => {
+                entries.remove(idx);
+                to_insert.push(p);
+            }
+            (None, _) => {
+                to_insert.push(p);
+            }
         }
     }
-    if to_insert.is_empty() {
-        return None;
+
+    let enriched = if to_insert.is_empty() {
+        None
+    } else {
+        let insert_at = entries
+            .iter()
+            .position(|p| p == Path::new("/usr/bin"))
+            .unwrap_or(entries.len());
+        entries.splice(insert_at..insert_at, to_insert);
+        std::env::join_paths(entries).ok()
+    };
+
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((current, enriched.clone()));
     }
-    let insert_at = entries
-        .iter()
-        .position(|p| p == Path::new("/usr/bin"))
-        .unwrap_or(entries.len());
-    entries.splice(insert_at..insert_at, to_insert);
-    std::env::join_paths(entries).ok()
+    enriched
 }
 
 /// Returns `true` strictly when `git merge-tree --write-tree` is unsupported by the installed

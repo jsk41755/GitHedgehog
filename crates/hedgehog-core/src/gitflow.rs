@@ -111,17 +111,30 @@ impl GitFlow {
             .run_optional_exit0_or_1()?
         {
             for rec in raw.split('\0').filter(|r| !r.is_empty()) {
-                let Some((key, val)) = rec.split_once('\n') else {
-                    continue;
+                let (key, val) = match rec.split_once('\n') {
+                    Some((k, v)) => (k, v.trim()),
+                    // Match `GitEngine::read_repo_config`: valueless keys treat prefix as `""`.
+                    None => (rec, ""),
                 };
-                let v = val.trim();
                 match key {
-                    "gitflow.branch.master" if !v.is_empty() => cfg.master_branch = v.to_string(),
-                    "gitflow.branch.develop" if !v.is_empty() => cfg.develop_branch = v.to_string(),
-                    "gitflow.prefix.feature" => cfg.feature_prefix = v.to_string(),
-                    "gitflow.prefix.release" => cfg.release_prefix = v.to_string(),
-                    "gitflow.prefix.hotfix" => cfg.hotfix_prefix = v.to_string(),
-                    "gitflow.prefix.versiontag" => cfg.version_tag_prefix = v.to_string(),
+                    "gitflow.branch.master" => {
+                        if val.is_empty() {
+                            cfg.master_branch = GitFlowConfig::default().master_branch;
+                        } else {
+                            cfg.master_branch = val.to_string();
+                        }
+                    }
+                    "gitflow.branch.develop" => {
+                        if val.is_empty() {
+                            cfg.develop_branch = GitFlowConfig::default().develop_branch;
+                        } else {
+                            cfg.develop_branch = val.to_string();
+                        }
+                    }
+                    "gitflow.prefix.feature" => cfg.feature_prefix = val.to_string(),
+                    "gitflow.prefix.release" => cfg.release_prefix = val.to_string(),
+                    "gitflow.prefix.hotfix" => cfg.hotfix_prefix = val.to_string(),
+                    "gitflow.prefix.versiontag" => cfg.version_tag_prefix = val.to_string(),
                     _ => {}
                 }
             }

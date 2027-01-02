@@ -230,7 +230,7 @@ struct TerminalBuffer {
     csi_buf: String,
     seq_len: usize,
     last_row: Option<usize>,
-    cached_snapshot: Option<Arc<Vec<String>>>,
+    cached_snapshot: Option<(Arc<Vec<String>>, Option<usize>)>,
 }
 
 impl TerminalBuffer {
@@ -303,6 +303,9 @@ impl TerminalBuffer {
             self.lines.pop_front();
         }
         self.lines.push_back(completed);
+        if let Some(ref mut row) = self.last_row {
+            *row = row.saturating_add(1);
+        }
     }
 
     fn dispatch_csi(&mut self, final_ch: char) {
@@ -359,7 +362,7 @@ impl TerminalBuffer {
                     .unwrap_or(1)
                     .max(1);
                 if let Some(prev_row) = self.last_row {
-                    if row > prev_row && !self.current_line.is_empty() {
+                    if row != prev_row && !self.current_line.is_empty() {
                         self.flush_current_line();
                     } else if row == prev_row && col == 1 && !self.current_line.is_empty() {
                         self.pending_cr = true;
@@ -449,8 +452,15 @@ impl TerminalBuffer {
                     } else if ch == '\x1b' {
                         self.csi_buf.clear();
                         self.ansi = AnsiState::Esc;
-                    } else if self.csi_buf.len() < 64 {
+                    } else if (' '..='?').contains(&ch) && self.csi_buf.len() < 64 {
+                        // ECMA-48 CSI parameter (`0x30..=0x3F`) and intermediate (`0x20..=0x2F`) bytes.
                         self.csi_buf.push(ch);
+                    } else {
+                        // Malformed/unterminated CSI sequence (or >64 params): abort back to
+                        // normal mode and emit this character so output can never hang forever.
+                        self.csi_buf.clear();
+                        self.ansi = AnsiState::Normal;
+                        self.push_plain_char(ch);
                     }
                 }
                 AnsiState::Osc => {
@@ -524,18 +534,28 @@ impl TerminalBuffer {
         self.lines.len() + usize::from(!self.current_line.is_empty())
     }
 
-    fn snapshot_arc(&mut self) -> Arc<Vec<String>> {
-        if let Some(ref cached) = self.cached_snapshot {
-            return Arc::clone(cached);
+    fn snapshot_arc_with_widest(&mut self) -> (Arc<Vec<String>>, Option<usize>) {
+        if let Some((ref cached, widest)) = self.cached_snapshot {
+            return (Arc::clone(cached), widest);
         }
         let mut out: Vec<String> = Vec::with_capacity(self.line_count());
         out.extend(self.lines.iter().cloned());
         if !self.current_line.is_empty() {
             out.push(self.current_line.clone());
         }
+        let widest = out
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, line)| display_cols_estimate(line))
+            .map(|(i, _)| i);
         let arc = Arc::new(out);
-        self.cached_snapshot = Some(Arc::clone(&arc));
-        arc
+        self.cached_snapshot = Some((Arc::clone(&arc), widest));
+        (arc, widest)
+    }
+
+    #[cfg(test)]
+    fn snapshot_arc(&mut self) -> Arc<Vec<String>> {
+        self.snapshot_arc_with_widest().0
     }
 
     #[cfg(test)]
@@ -682,13 +702,19 @@ impl TerminalSession {
         }
     }
 
+    /// Returns a cached `(Arc<Vec<String>>, widest_line_idx)` snapshot (zero deep copies across
+    /// repaints when terminal output has not changed).
+    pub fn lines_arc_with_widest(&self) -> (Arc<Vec<String>>, Option<usize>) {
+        self.buffer
+            .lock()
+            .map(|mut b| b.snapshot_arc_with_widest())
+            .unwrap_or_else(|_| (Arc::new(Vec::new()), None))
+    }
+
     /// Returns a cached `Arc<Vec<String>>` snapshot (zero deep copies across repaints
     /// when terminal output has not changed).
     pub fn lines_arc(&self) -> Arc<Vec<String>> {
-        self.buffer
-            .lock()
-            .map(|mut b| b.snapshot_arc())
-            .unwrap_or_else(|_| Arc::new(Vec::new()))
+        self.lines_arc_with_widest().0
     }
 
     /// O(1) line count without cloning scrollback buffers (use in polling timers).
@@ -803,24 +829,36 @@ fn default_shell_command() -> CommandBuilder {
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = {
+        let is_exec = |p: &std::path::Path| -> bool {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p)
+                .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+                .unwrap_or(false)
+        };
+        let fallback_shells: &[&str] = if cfg!(target_os = "macos") {
+            &["/bin/zsh", "/bin/bash", "/bin/sh"]
+        } else {
+            &["/bin/bash", "/bin/zsh", "/bin/sh"]
+        };
         let shell = std::env::var("SHELL")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| {
                 let p = std::path::Path::new(s);
-                !s.is_empty() && p.is_absolute() && p.is_file()
+                !s.is_empty() && p.is_absolute() && is_exec(p)
             })
             .or_else(|| {
-                std::path::Path::new("/bin/bash")
-                    .is_file()
-                    .then(|| "/bin/bash".into())
+                fallback_shells
+                    .iter()
+                    .find(|&&s| is_exec(std::path::Path::new(s)))
+                    .map(|&s| s.to_string())
             })
             .unwrap_or_else(|| "/bin/sh".into());
         #[allow(unused_mut)]
         let mut c = CommandBuilder::new(&shell);
         // macOS GUI apps launched from Finder/Dock do not inherit login-shell PATH (`~/.zprofile`
-        // / `brew shellenv`); start interactive shells as login shells and enrich PATH ahead of
-        // `/usr/bin` so Homebrew tools work even for non-zsh/bash shells.
+        // / `brew shellenv`); start interactive shells as login shells and ensure Homebrew dirs
+        // sit ahead of `/usr/bin` (even if already present after `/usr/bin`).
         #[cfg(target_os = "macos")]
         {
             let name = std::path::Path::new(&shell)
@@ -831,12 +869,24 @@ fn default_shell_command() -> CommandBuilder {
                 c.arg("-l");
             }
             let current = std::env::var_os("PATH").unwrap_or_default();
-            let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
+            let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            let usr_bin_idx = entries.iter().position(|p| p == std::path::Path::new("/usr/bin"));
             let mut to_insert = Vec::new();
             for extra in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
                 let p = std::path::PathBuf::from(extra);
-                if p.is_dir() && !entries.iter().any(|e| e == &p) {
-                    to_insert.push(p);
+                if !p.is_dir() {
+                    continue;
+                }
+                match (entries.iter().position(|e| e == &p), usr_bin_idx) {
+                    (Some(idx), Some(ub)) if idx < ub => {}
+                    (Some(_), None) => {}
+                    (Some(idx), Some(_)) => {
+                        entries.remove(idx);
+                        to_insert.push(p);
+                    }
+                    (None, _) => to_insert.push(p),
                 }
             }
             if !to_insert.is_empty() {
@@ -863,6 +913,16 @@ fn default_shell_command() -> CommandBuilder {
     cmd.env("PYTHONUTF8", "1");
     cmd.env("NO_COLOR", "1");
     cmd
+}
+
+fn display_cols_estimate(line: &str) -> usize {
+    line.chars()
+        .map(|c| match c {
+            '\t' => 4,
+            c if c.is_ascii() => 1,
+            _ => 2,
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -917,6 +977,24 @@ mod tests {
         buf.clear();
         buf.push_raw_bytes(b"after clear\n");
         assert_eq!(buf.snapshot(), vec!["after clear"]);
+    }
+
+    #[test]
+    fn malformed_csi_recovers_without_swallowing_output_and_tracks_widest_and_rows() {
+        let mut buf = TerminalBuffer::new();
+        // Broken CSI (`\x1b[` followed by newline / non-ASCII Korean) must abort cleanly and keep text.
+        buf.push_raw_bytes("\x1b[123\n안녕하세요\n".as_bytes());
+        assert_eq!(buf.snapshot(), vec!["", "안녕하세요"]);
+
+        // ConPTY redraw moving back to row 1 after `\n` lines must flush instead of concatenating.
+        let mut buf2 = TerminalBuffer::new();
+        buf2.push_raw_bytes(b"\x1b[2;1Hshort\nsecond line is much wider than row zero\x1b[1;1Htop\n");
+        let (lines, widest) = buf2.snapshot_arc_with_widest();
+        assert_eq!(
+            *lines,
+            vec!["short", "second line is much wider than row zero", "top"]
+        );
+        assert_eq!(widest, Some(1));
     }
 
     #[cfg(target_os = "windows")]

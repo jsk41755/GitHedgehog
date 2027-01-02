@@ -107,9 +107,9 @@ impl GitEngine {
             .map(|s| {
                 let p = PathBuf::from(s.trim_end_matches('\r'));
                 if p.is_absolute() {
-                    p
+                    normalize_lexical_path(&p)
                 } else {
-                    let joined = raw.join(&p);
+                    let joined = normalize_lexical_path(&raw.join(&p));
                     if std::fs::canonicalize(&joined).ok() == std::fs::canonicalize(&git_dir).ok() {
                         git_dir.clone()
                     } else {
@@ -267,11 +267,16 @@ impl GitEngine {
                         if let Some(v) = val_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                             cfg.gitflow_initialized = true;
                             cfg.gitflow_config.master_branch = v.to_string();
+                        } else {
+                            cfg.gitflow_initialized = false;
+                            cfg.gitflow_config.master_branch = GitFlowConfig::default().master_branch;
                         }
                     }
                     "gitflow.branch.develop" => {
                         if let Some(v) = val_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                             cfg.gitflow_config.develop_branch = v.to_string();
+                        } else {
+                            cfg.gitflow_config.develop_branch = GitFlowConfig::default().develop_branch;
                         }
                     }
                     "gitflow.prefix.feature" => {
@@ -622,10 +627,11 @@ impl GitEngine {
             refs_by_oid.entry(r.oid.as_str()).or_default().push(r);
         }
 
-        // Format fields separated by Unit Separator (\x1f) and records by Record Separator (\x1e).
+        // Separate fields and commits strictly with NUL (`%x00` + `-z`, which Git forbids inside
+        // commit objects) so commit messages containing literal `\x1e`/`\x1f` are never truncated.
         // Deliberately omit `%G?` and pass `--no-show-signature` to prevent N synchronous
         // GPG/SSH signature verifications on every history load; inspect single commits lazily.
-        let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s%x1f%b%x1e";
+        let format_arg = "--format=%H%x00%h%x00%P%x00%an%x00%ae%x00%ct%x00%s%x00%b";
         let limit_str = limit.to_string();
         let skip_str = skip.to_string();
 
@@ -635,6 +641,7 @@ impl GitEngine {
             "--topo-order",
             "--no-show-signature",
             "--encoding=UTF-8",
+            "-z",
             "-n",
             &limit_str,
             "--skip",
@@ -672,50 +679,7 @@ impl GitEngine {
             Err(e) => return Err(e),
         };
 
-        let mut commits = Vec::new();
-        for record in raw.split('\x1e') {
-            let trimmed = record.trim_start_matches(['\n', '\r']);
-            if trimmed.is_empty() {
-                continue;
-            }
-            let fields: Vec<&str> = trimmed.split('\x1f').collect();
-            if fields.len() < 8 {
-                continue;
-            }
-            let oid = fields[0].trim().to_string();
-            let short_oid = fields[1].trim().to_string();
-            let parents: Vec<String> = fields[2].split_whitespace().map(|s| s.to_string()).collect();
-            let author_name = fields[3].to_string();
-            let author_email = fields[4].to_string();
-            let timestamp = fields[5].trim().parse::<i64>().unwrap_or(0);
-            let subject = fields[6].to_string();
-            let body = fields[7].trim().to_string();
-
-            let refs = refs_by_oid
-                .remove(oid.as_str())
-                .map(|v| v.into_iter().cloned().collect())
-                .unwrap_or_default();
-
-            commits.push(CommitNode {
-                oid,
-                short_oid,
-                parents,
-                author_name,
-                author_email,
-                timestamp,
-                subject,
-                body,
-                refs,
-                is_signed: false,
-                lane: 0,
-                color_idx: 0,
-                incoming_edges: Vec::new(),
-                outgoing_edges: Vec::new(),
-                max_lanes: 1,
-            });
-        }
-
-        Ok(commits)
+        Ok(parse_commit_log_z(&raw, &mut refs_by_oid))
     }
 
     /// Loads up to `limit` commits starting from a specific revision (e.g. a branch/tag OID
@@ -740,7 +704,7 @@ impl GitEngine {
         for r in all_refs {
             refs_by_oid.entry(r.oid.as_str()).or_default().push(r);
         }
-        let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s%x1f%b%x1e";
+        let format_arg = "--format=%H%x00%h%x00%P%x00%an%x00%ae%x00%ct%x00%s%x00%b";
         let limit_str = limit.to_string();
         let skip_arg = format!("--skip={skip}");
         let mut args = vec![
@@ -748,6 +712,7 @@ impl GitEngine {
             "--topo-order",
             "--no-show-signature",
             "--encoding=UTF-8",
+            "-z",
             "-n",
             &limit_str,
         ];
@@ -756,47 +721,7 @@ impl GitEngine {
         }
         args.extend([format_arg, "--end-of-options", rev, "--"]);
         let raw = self.run_git(&args)?;
-        let mut commits = Vec::new();
-        for record in raw.split('\x1e') {
-            let trimmed = record.trim_start_matches(['\n', '\r']);
-            if trimmed.is_empty() {
-                continue;
-            }
-            let fields: Vec<&str> = trimmed.split('\x1f').collect();
-            if fields.len() < 8 {
-                continue;
-            }
-            let oid = fields[0].trim().to_string();
-            let short_oid = fields[1].trim().to_string();
-            let parents: Vec<String> = fields[2].split_whitespace().map(|s| s.to_string()).collect();
-            let author_name = fields[3].to_string();
-            let author_email = fields[4].to_string();
-            let timestamp = fields[5].trim().parse::<i64>().unwrap_or(0);
-            let subject = fields[6].to_string();
-            let body = fields[7].trim().to_string();
-            let refs = refs_by_oid
-                .remove(oid.as_str())
-                .map(|v| v.into_iter().cloned().collect())
-                .unwrap_or_default();
-            commits.push(CommitNode {
-                oid,
-                short_oid,
-                parents,
-                author_name,
-                author_email,
-                timestamp,
-                subject,
-                body,
-                refs,
-                is_signed: false,
-                lane: 0,
-                color_idx: 0,
-                incoming_edges: Vec::new(),
-                outgoing_edges: Vec::new(),
-                max_lanes: 1,
-            });
-        }
-        Ok(commits)
+        Ok(parse_commit_log_z(&raw, &mut refs_by_oid))
     }
 
     /// Reads the exact `(subject, body)` of `HEAD` directly from Git so Amend never reads
@@ -1995,10 +1920,14 @@ impl GitEngine {
         if raw.iter().all(u8::is_ascii_whitespace) {
             return Ok(String::new());
         }
-        if !raw.contains(&0)
-            && let Ok(text) = String::from_utf8(raw.clone())
-        {
-            return Ok(text);
+        if !raw.contains(&0) {
+            match String::from_utf8(raw) {
+                Ok(text) => return Ok(text),
+                Err(e) => {
+                    let bytes = e.into_bytes();
+                    return Ok(format!("{RAW_PATCH_BASE64_HEADER}{}", encode_base64(&bytes)));
+                }
+            }
         }
         Ok(format!("{RAW_PATCH_BASE64_HEADER}{}", encode_base64(&raw)))
     }
@@ -2229,8 +2158,12 @@ impl GitEngine {
         let exact_prefix = format!("branch.{branch_name}.");
         let mut entries = Vec::new();
         for record in raw.split('\0').filter(|s| !s.is_empty()) {
-            if let Some((key, val)) = record.split_once('\n')
-                && let Some(var_name) = key.strip_prefix(&exact_prefix)
+            let (key, val) = match record.split_once('\n') {
+                Some((k, v)) => (k, v),
+                // Valueless boolean config entries (e.g. `[branch "feat"]\n\trebase`) mean `true`.
+                None => (record, "true"),
+            };
+            if let Some(var_name) = key.strip_prefix(&exact_prefix)
                 && !var_name.is_empty()
                 && !var_name.contains('.')
             {
@@ -2321,7 +2254,9 @@ impl GitEngine {
 
     /// Guards `merge --abort`, `cherry-pick --abort`, `revert --abort`, and `reset --hard <oid>`
     /// against overwriting ignored/untracked local files at paths removed from or unmerged in the
-    /// index relative to `target_rev` (comparing `index -> target_rev` via `-R`, including `U`).
+    /// index relative to `target_rev` (comparing `index -> target_rev` via `-R`, including `U`)
+    /// AND at tracked paths deleted or typechanged in the working tree (e.g. file replaced by a
+    /// directory containing ignored files, or parent dir replaced by an ignored file).
     fn check_index_to_target_ignored_file_conflicts(&self, target_rev: &str) -> Result<()> {
         if self.resolve_head_oid_checked()?.is_none() {
             return Ok(());
@@ -2341,8 +2276,23 @@ impl GitEngine {
                 "--",
             ])
             .run_utf8()?;
-        let paths: Vec<&str> = raw.split('\0').filter(|p| !p.is_empty()).collect();
-        self.check_untracked_conflicts_for_paths(paths.into_iter())
+        let wt_raw = self
+            .git_cmd()
+            .profile(GitExecProfile::PlumbingDiff)
+            .args([
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=DT",
+                "-z",
+                "--",
+            ])
+            .run_utf8()?;
+        let paths = raw
+            .split('\0')
+            .chain(wt_raw.split('\0'))
+            .filter(|p| !p.is_empty());
+        self.check_untracked_conflicts_for_paths(paths)
     }
 
     fn check_abort_ignored_file_conflicts(&self) -> Result<()> {
@@ -2723,11 +2673,7 @@ impl GitEngine {
         let real_objects = self.git_common_dir.join("objects");
         let alt_sep = if cfg!(target_os = "windows") { ';' } else { ':' };
         let alt_objects_str = real_objects.to_string_lossy();
-        let alt_env_val = if alt_objects_str.contains(alt_sep) {
-            format!("\"{alt_objects_str}\"")
-        } else {
-            alt_objects_str.into_owned()
-        };
+        let alt_env_val = c_quote_git_alt_odb_path(&alt_objects_str, alt_sep);
         Ok((TempObjDir(sim_dir), alt_env_val))
     }
 
@@ -2902,6 +2848,7 @@ impl GitEngine {
         autostash_oid: Option<&str>,
     ) -> Result<()> {
         let trimmed = orig_head.trim();
+        let mut resolved_orig_opt: Option<String> = None;
         if !trimmed.is_empty() {
             let resolved_orig = self
                 .run_git(&[
@@ -2927,12 +2874,36 @@ impl GitEngine {
                 &resolved_orig,
                 "--",
             ])?;
-            self.check_untracked_conflicts_for_paths(idx_diff.split('\0').filter(|p| !p.is_empty()))?;
+            let wt_diff = self
+                .git_cmd()
+                .profile(GitExecProfile::PlumbingDiff)
+                .args([
+                    "diff",
+                    "--no-renames",
+                    "--name-only",
+                    "--diff-filter=DT",
+                    "-z",
+                    "--",
+                ])
+                .run_utf8()?;
+            self.check_untracked_conflicts_for_paths(
+                idx_diff
+                    .split('\0')
+                    .chain(wt_diff.split('\0'))
+                    .filter(|p| !p.is_empty()),
+            )?;
+            resolved_orig_opt = Some(resolved_orig);
         }
+        // `git rebase --abort` resets to `orig_head` BEFORE applying `autostash`, so NEVER run
+        // live-index `write-tree` (`check_stash_ignored_file_conflicts`), which would fail with
+        // `needs merge` whenever the rebase paused on unresolved conflicts.
         if let Some(stash_oid) = autostash_oid.map(str::trim).filter(|s| !s.is_empty()) {
-            self.check_stash_ignored_file_conflicts(stash_oid)?;
-            if !trimmed.is_empty() {
-                self.check_autostash_against_target(stash_oid, trimmed, None)?;
+            if let Some(ref resolved_orig) = resolved_orig_opt {
+                self.check_autostash_against_target(stash_oid, resolved_orig, None)?;
+            } else if let Some(head_oid) = self.resolve_head_oid_checked()? {
+                self.check_autostash_against_target(stash_oid, &head_oid, None)?;
+            } else {
+                self.check_stash_direct_ignored_file_conflicts(stash_oid)?;
             }
         }
         Ok(())
@@ -3068,6 +3039,41 @@ impl GitEngine {
         self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str))
     }
 
+    /// Guards direct stash paths (`stash^1..stash` + optional `stash^3` untracked tree) without
+    /// touching `.git/index` via `write-tree` (used as fallback when `HEAD`/`orig_head` is unborn).
+    fn check_stash_direct_ignored_file_conflicts(&self, stash_oid: &str) -> Result<()> {
+        let base_ref = format!("{stash_oid}^1");
+        let mut candidates: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let direct = self.run_git(&[
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "--name-only",
+            "--diff-filter=ACMRT",
+            "-z",
+            &base_ref,
+            stash_oid,
+            "--",
+        ])?;
+        candidates.extend(direct.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
+        let untracked_parent = format!("{stash_oid}^3");
+        if self
+            .run_git(&["rev-parse", "--verify", "--quiet", &untracked_parent])
+            .is_ok()
+        {
+            let untracked = self.run_git(&["ls-tree", "-r", "--name-only", "-z", &untracked_parent, "--"])?;
+            candidates.extend(
+                untracked
+                    .split('\0')
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string),
+            );
+        }
+        self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str))
+    }
+
     /// Guards `git rebase --continue` and `git rebase --skip` against overwriting ignored or
     /// untracked local files created while paused (including externally started rebases using
     /// `--rebase-merges` `label`/`reset`/`merge`, `--autostash`, or `--apply` queues).
@@ -3088,7 +3094,7 @@ impl GitEngine {
         let mut candidates: std::collections::HashSet<String> = plan.extra_paths.iter().cloned().collect();
 
         // `git rebase --skip` first resets index/worktree to `HEAD`, which would restore any
-        // path removed from the index during the pause.
+        // path removed from the index or replaced by a colliding file/directory on disk.
         if is_skip {
             let idx_diff = self.run_git(&[
                 "-c",
@@ -3104,7 +3110,25 @@ impl GitEngine {
                 "HEAD",
                 "--",
             ])?;
-            candidates.extend(idx_diff.split('\0').filter(|p| !p.is_empty()).map(str::to_string));
+            let wt_diff = self
+                .git_cmd()
+                .profile(GitExecProfile::PlumbingDiff)
+                .args([
+                    "diff",
+                    "--no-renames",
+                    "--name-only",
+                    "--diff-filter=DT",
+                    "-z",
+                    "--",
+                ])
+                .run_utf8()?;
+            candidates.extend(
+                idx_diff
+                    .split('\0')
+                    .chain(wt_diff.split('\0'))
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string),
+            );
         }
 
         let mut remaining_oids: Vec<&str> = Vec::new();
@@ -3118,10 +3142,25 @@ impl GitEngine {
             }
         }
 
+        // Read HEAD OID, conflict presence, and staged index status up front in ONE `status -uno`
+        // call so `autostash` guards never invoke live-index `write-tree` on a conflicted index.
+        let status_head = self.status_v2_with_untracked("-uno")?;
+        let use_index_base =
+            !is_skip && status_head.status.conflicted.is_empty() && !status_head.status.staged.is_empty();
+        let check_resume_autostash = |stash_oid: &str| -> Result<()> {
+            if use_index_base {
+                self.check_stash_ignored_file_conflicts(stash_oid)
+            } else if let Some(ref h) = status_head.head_oid {
+                self.check_autostash_against_target(stash_oid, h, None)
+            } else {
+                self.check_stash_direct_ignored_file_conflicts(stash_oid)
+            }
+        };
+
         if remaining_oids.is_empty() && !has_graph_steps {
             self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str))?;
             if let Some(ref stash_oid) = plan.autostash_oid {
-                self.check_stash_ignored_file_conflicts(stash_oid)?;
+                check_resume_autostash(stash_oid)?;
             }
             return Ok(());
         }
@@ -3222,17 +3261,12 @@ impl GitEngine {
 
         self.check_untracked_conflicts_for_paths(candidates.iter().map(String::as_str))?;
 
-        // Read HEAD OID, conflict presence, and staged index status in ONE `status -uno` call
-        // instead of 3 separate `rev-parse` + `ls-files --unmerged` + `diff --cached --quiet` spawns.
-        let status_head = self.status_v2_with_untracked("-uno")?;
-        let Some(head_oid) = status_head.head_oid else {
+        let Some(head_oid) = status_head.head_oid.clone() else {
             if let Some(ref stash_oid) = plan.autostash_oid {
-                self.check_stash_ignored_file_conflicts(stash_oid)?;
+                check_resume_autostash(stash_oid)?;
             }
             return Ok(());
         };
-        let use_index_base =
-            !is_skip && status_head.status.conflicted.is_empty() && !status_head.status.staged.is_empty();
 
         // Fast path for linear contiguous commit chains when NO directory rename or cross-dir
         // delete+add exists in EITHER `diff(first_parent -> start_state)` OR any remaining commit.
@@ -3241,7 +3275,7 @@ impl GitEngine {
         if !has_graph_steps && !remaining_oids.is_empty() {
             if !rename_cfg.dir_renames_enabled {
                 if let Some(ref stash_oid) = plan.autostash_oid {
-                    self.check_stash_ignored_file_conflicts(stash_oid)?;
+                    check_resume_autostash(stash_oid)?;
                 }
                 return Ok(());
             }
@@ -3302,7 +3336,7 @@ impl GitEngine {
 
                 if !any_dir_move && !has_cross_dir_delete_add(&all_deleted_dirs, &all_added_dirs) {
                     if let Some(ref stash_oid) = plan.autostash_oid {
-                        self.check_stash_ignored_file_conflicts(stash_oid)?;
+                        check_resume_autostash(stash_oid)?;
                     }
                     return Ok(());
                 }
@@ -3312,7 +3346,7 @@ impl GitEngine {
 
         if !has_graph_steps && !rename_cfg.dir_renames_enabled {
             if let Some(ref stash_oid) = plan.autostash_oid {
-                self.check_stash_ignored_file_conflicts(stash_oid)?;
+                check_resume_autostash(stash_oid)?;
             }
             return Ok(());
         }
@@ -3611,7 +3645,7 @@ impl GitEngine {
             self.check_untracked_conflicts_for_paths(projected.iter().map(String::as_str))?;
         }
         if let Some(ref stash_oid) = plan.autostash_oid {
-            self.check_stash_ignored_file_conflicts(stash_oid)?;
+            check_resume_autostash(stash_oid)?;
             // Also project autostash's added paths through forward dir renames of remaining commits.
             let stash_base = format!("{stash_oid}^1");
             let raw = self.run_git_with_rename_config(
@@ -3676,7 +3710,13 @@ impl GitEngine {
         original_oids: &[String],
         items: &[crate::models::RebaseTodoItem],
     ) -> Result<()> {
-        self.check_interactive_rebase_plan_ignored_file_conflicts_ex(onto_rev, original_oids, items, true)
+        self.check_interactive_rebase_plan_ignored_file_conflicts_ex(
+            onto_rev,
+            original_oids,
+            items,
+            true,
+            None,
+        )
     }
 
     fn check_interactive_rebase_plan_ignored_file_conflicts_ex(
@@ -3685,6 +3725,7 @@ impl GitEngine {
         original_oids: &[String],
         items: &[crate::models::RebaseTodoItem],
         allow_ff_prefix: bool,
+        explicit_diverged_base: Option<&str>,
     ) -> Result<()> {
         let onto_oid_raw = self.run_git(&[
             "rev-parse",
@@ -3785,9 +3826,19 @@ impl GitEngine {
             }
         }
 
-        // Check `merge-base..onto` only when `onto` is not an ancestor of `HEAD`.
+        // Check `base..onto` when `explicit_diverged_base` was supplied (e.g. `pull --rebase`
+        // after a remote force-push rolled back to an ancestor of `HEAD`) or when `onto` is not
+        // an ancestor of `HEAD`.
         let mut diverged_base_and_onto: Option<(String, ParsedNameStatus)> = None;
-        if !is_onto_ancestor
+        if let Some(base_oid) = explicit_diverged_base
+            && base_oid != onto_oid
+        {
+            let onto_raw_ns = self.run_git_with_rename_config(
+                &rename_cfg,
+                &["diff", "--name-status", "-M", "-z", base_oid, onto_oid, "--"],
+            )?;
+            diverged_base_and_onto = Some((base_oid.to_string(), parse_name_status_z(&onto_raw_ns)));
+        } else if !is_onto_ancestor
             && let Some(mb) = self.merge_base_checked("HEAD", onto_oid)?
             && mb != onto_oid
         {
@@ -3802,10 +3853,12 @@ impl GitEngine {
 
         // Directory-rename synthesis can ONLY happen if:
         //   - directory renames are enabled, AND
-        //   - commits are actually replayed onto a different base (`!is_onto_ancestor`, `tail_has_drop`,
-        //     or `tail_reordered`), AND
+        //   - commits are actually replayed onto a different base (`!is_onto_ancestor`,
+        //     `diverged_base_and_onto.is_some()`, `tail_has_drop`, or `tail_reordered`), AND
         //   - at least one explicit directory rename OR cross-directory delete+add exists in scope.
-        if !rename_cfg.dir_renames_enabled || (is_onto_ancestor && !tail_has_drop && !tail_reordered) {
+        if !rename_cfg.dir_renames_enabled
+            || (is_onto_ancestor && diverged_base_and_onto.is_none() && !tail_has_drop && !tail_reordered)
+        {
             return Ok(());
         }
 
@@ -3852,18 +3905,21 @@ impl GitEngine {
             let mut cur_commit = effective_start.to_string();
             let mut merge_tree_unsupported = false;
 
+            let mut empty_tree_oid: Option<String> = None;
             for &commit_oid in &kept_after_ff {
-                let parent_oid = if let Some(p) = first_parent_map.get(commit_oid) {
+                let merge_base_oid = if let Some(p) = first_parent_map.get(commit_oid) {
                     p.clone()
+                } else if let Some(p) = self.resolve_first_parent_checked(commit_oid)? {
+                    p
                 } else {
-                    self.run_git(&[
-                        "rev-parse",
-                        "--verify",
-                        "--end-of-options",
-                        &format!("{commit_oid}^1^{{commit}}"),
-                    ])?
-                    .trim()
-                    .to_string()
+                    if empty_tree_oid.is_none() {
+                        empty_tree_oid = Some(
+                            self.run_git_with_stdin_bytes(&["hash-object", "-t", "tree", "--stdin"], b"")?
+                                .trim()
+                                .to_string(),
+                        );
+                    }
+                    empty_tree_oid.clone().expect("empty tree computed above")
                 };
 
                 match self
@@ -3873,7 +3929,7 @@ impl GitEngine {
                         "merge-tree",
                         "--write-tree",
                         "--no-messages",
-                        &format!("--merge-base={parent_oid}"),
+                        &format!("--merge-base={merge_base_oid}"),
                         &cur_commit,
                         commit_oid,
                     ])
@@ -4191,14 +4247,16 @@ impl GitEngine {
                                         new_message: None,
                                     })
                                     .collect();
-                                // Disable `ff_prefix_len` fast-forwarding when `upstream_base` is
-                                // set (e.g. remote force-pushed back to an ancestor of HEAD),
-                                // because `rebase --onto` replays `fork_oid..HEAD` from scratch.
+                                // Disable `ff_prefix_len` fast-forwarding and pass `base_oid` when
+                                // `upstream_base` is set (e.g. remote force-pushed back to an
+                                // ancestor of HEAD), so Git < 2.38 still projects `base..onto`
+                                // restored paths through local directory renames.
                                 self.check_interactive_rebase_plan_ignored_file_conflicts_ex(
                                     onto_oid,
                                     &local_oids,
                                     &pick_items,
                                     upstream_base.is_none(),
+                                    upstream_base.map(|_| base_oid.as_str()),
                                 )?;
                             }
                         }
@@ -4702,16 +4760,29 @@ impl GitEngine {
             return Ok(());
         }
 
-        // Load index entries with modes (`ls-files --stage -z`) so we distinguish regular/unmerged
-        // tracked files from true `160000` gitlink/submodule directories. Otherwise a tracked or
-        // unmerged regular file replaced on disk by a directory `foo/secret.env` would falsely skip
-        // scanning `foo/`!
+        // Load index entries with modes & stages (`ls-files --stage -z`) so we:
+        // 1. Only count stage 0 (tracked) and stage 2 (ours in HEAD) as tracked on disk — stage 1/3
+        //    only conflicts (DD/UD deleted by ours) must NEVER mask a newly created local file.
+        // 2. Distinguish `160000` gitlinks from regular/unmerged files replaced on disk by a dir.
+        // 3. Use O(candidates) pathspec queries on BOTH case-sensitive AND case-insensitive FS
+        //    (Windows/macOS) via `:(icase,literal)<path>` instead of dumping the entire index!
         let case_insensitive = self.is_case_insensitive_fs();
-        let stage_bytes = if !case_insensitive && dir_candidates.is_empty() && file_candidates.len() <= 32 {
-            let mut args = Vec::with_capacity(4 + file_candidates.len());
-            args.extend(["ls-files", "--stage", "-z", "--"]);
-            args.extend(file_candidates.iter().map(String::as_str));
-            self.file_command(&args)?
+        let stage_bytes = if dir_candidates.is_empty() && file_candidates.len() <= 32 {
+            if case_insensitive {
+                let icase_specs: Vec<String> = file_candidates
+                    .iter()
+                    .map(|p| format!(":(icase,literal){p}"))
+                    .collect();
+                let mut args = Vec::with_capacity(4 + icase_specs.len());
+                args.extend(["ls-files", "--stage", "-z", "--"]);
+                args.extend(icase_specs.iter().map(String::as_str));
+                self.git_cmd().args(args).run_bytes()?
+            } else {
+                let mut args = Vec::with_capacity(4 + file_candidates.len());
+                args.extend(["ls-files", "--stage", "-z", "--"]);
+                args.extend(file_candidates.iter().map(String::as_str));
+                self.file_command(&args)?
+            }
         } else {
             self.file_command(&["ls-files", "--stage", "-z"])?
         };
@@ -4723,6 +4794,10 @@ impl GitEngine {
                 continue;
             };
             if path.is_empty() {
+                continue;
+            }
+            let stage = meta.rsplit_once(' ').map(|(_, s)| s);
+            if !matches!(stage, Some("0" | "2")) {
                 continue;
             }
             let key = if case_insensitive {
@@ -4742,12 +4817,13 @@ impl GitEngine {
                 tracked.contains(rel)
             }
         };
-        let is_tracked_gitlink = |rel: &str| -> bool {
-            if case_insensitive {
+        let is_initialized_gitlink = |abs_dir: &Path, rel: &str| -> bool {
+            let tracked_gl = if case_insensitive {
                 tracked_gitlinks.contains(&rel.to_lowercase())
             } else {
                 tracked_gitlinks.contains(rel)
-            }
+            };
+            tracked_gl && abs_dir.join(".git").symlink_metadata().is_ok()
         };
 
         let mut conflicts: Vec<String> = Vec::new();
@@ -4758,20 +4834,33 @@ impl GitEngine {
         }
 
         for dir_rel in dir_candidates {
-            // Only true `160000` gitlink/submodule directories may be skipped; a regular/unmerged
-            // file replaced on disk by a directory MUST be scanned for untracked/ignored files.
-            if is_tracked_gitlink(&dir_rel) {
+            let abs_root = self.repo_path.join(&dir_rel);
+            // Only initialized `160000` submodules (having their own `.git`) may be skipped;
+            // uninitialized submodule dirs (e.g. `160000 -> 100644` typechange) and regular/unmerged
+            // files replaced on disk by a directory MUST be scanned for untracked/ignored files.
+            if is_initialized_gitlink(&abs_root, &dir_rel) {
                 continue;
             }
-            let mut stack = vec![(self.repo_path.join(&dir_rel), dir_rel)];
+            let mut stack = vec![(abs_root, dir_rel)];
             while let Some((abs_dir, rel_dir)) = stack.pop() {
                 if conflicts.len() >= 16 {
                     break;
                 }
-                let Ok(entries) = std::fs::read_dir(&abs_dir) else {
-                    continue;
+                let entries = match std::fs::read_dir(&abs_dir) {
+                    Ok(rd) => rd,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(HedgehogError::InvalidOperation(format!(
+                            "Cannot inspect directory '{rel_dir}' for untracked files: {e}"
+                        )));
+                    }
                 };
-                for entry in entries.flatten() {
+                for entry_res in entries {
+                    let entry = entry_res.map_err(|e| {
+                        HedgehogError::InvalidOperation(format!(
+                            "Cannot read directory entry under '{rel_dir}': {e}"
+                        ))
+                    })?;
                     let name = entry.file_name();
                     if name == ".git" {
                         continue;
@@ -4779,11 +4868,17 @@ impl GitEngine {
                     let name_str = name.to_string_lossy();
                     let child_rel = format!("{rel_dir}/{name_str}");
                     let child_abs = entry.path();
-                    let Ok(meta) = child_abs.symlink_metadata() else {
-                        continue;
+                    let is_dir = match entry.file_type() {
+                        Ok(ft) => ft.is_dir(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(HedgehogError::InvalidOperation(format!(
+                                "Cannot inspect '{child_rel}' for untracked files: {e}"
+                            )));
+                        }
                     };
-                    if meta.is_dir() {
-                        if !is_tracked_gitlink(&child_rel) {
+                    if is_dir {
+                        if !is_initialized_gitlink(&child_abs, &child_rel) {
                             stack.push((child_abs, child_rel));
                         }
                     } else if !is_tracked(&child_rel) {
@@ -6359,20 +6454,89 @@ pub(crate) fn checked_working_file_path(root: &Path, rel_path: &str) -> Result<P
     Ok(path)
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_has_xcode_clt() -> bool {
+    // `xcode-select -p` exits 0 silently when CLT/Xcode is installed and exits 2 silently when
+    // absent, unlike `/usr/bin/git --version` which pops up Apple's modal CLT installer dialog.
+    std::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 pub fn detect_git_binary() -> Result<PathBuf> {
     if let Some(cached) = GIT_BINARY_CACHE.get() {
         return Ok(cached.clone());
     }
+    let exe_name = if cfg!(target_os = "windows") {
+        "git.exe"
+    } else {
+        "git"
+    };
     #[cfg(target_os = "macos")]
+    let search_path =
+        crate::git_cmd::macos_enriched_path().unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
+    #[cfg(not(target_os = "macos"))]
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+
+    for dir in std::env::split_paths(&search_path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(exe_name);
+        if !is_executable_file(&candidate) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if candidate == Path::new("/usr/bin/git") && !macos_has_xcode_clt() {
+            continue;
+        }
+        if GitCmd::standalone(&candidate)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            let _ = GIT_BINARY_CACHE.set(candidate.clone());
+            return Ok(candidate);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
     {
-        // Walk the enriched PATH in priority order (user custom paths before `/usr/bin`, then
-        // Homebrew `/opt/homebrew/bin` & `/usr/local/bin`, then `/usr/bin`) so custom Nix/MacPorts
-        // Git wins when configured AND Finder launches prefer Homebrew over Apple's xcrun shim.
-        let search_path = crate::git_cmd::macos_enriched_path()
-            .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
-        for dir in std::env::split_paths(&search_path) {
-            let candidate = dir.join("git");
-            if candidate.is_file()
+        let mut fallbacks: Vec<PathBuf> = Vec::new();
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            fallbacks.push(PathBuf::from(pf).join("Git").join("cmd").join("git.exe"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            fallbacks.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("Git")
+                    .join("cmd")
+                    .join("git.exe"),
+            );
+        }
+        for candidate in fallbacks {
+            if is_executable_file(&candidate)
                 && GitCmd::standalone(&candidate)
                     .arg("--version")
                     .output()
@@ -6384,15 +6548,21 @@ pub fn detect_git_binary() -> Result<PathBuf> {
             }
         }
     }
-    let candidate = PathBuf::from("git");
-    if GitCmd::standalone(&candidate)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+
+    // Never fall through to bare `Command::new("git")` on macOS (which would re-trigger Apple's
+    // `/usr/bin/git` CLT popup after the enriched PATH scan already checked every valid entry).
+    #[cfg(not(target_os = "macos"))]
     {
-        let _ = GIT_BINARY_CACHE.set(candidate.clone());
-        return Ok(candidate);
+        let candidate = PathBuf::from("git");
+        if GitCmd::standalone(&candidate)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            let _ = GIT_BINARY_CACHE.set(candidate.clone());
+            return Ok(candidate);
+        }
     }
     Err(HedgehogError::GitNotFound)
 }
@@ -6998,4 +7168,103 @@ fn project_paths_through_dir_renames(
             cur = next;
         }
     }
+}
+
+/// Lexically normalizes `.` and `..` path components without touching the filesystem or adding
+/// Windows `\\?\` verbatim prefixes (needed for Git 2.48+ `worktree.useRelativePaths=true`).
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
+                ) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// C-quotes a path for `GIT_ALTERNATE_OBJECT_DIRECTORIES` when it contains the platform separator
+/// (`;` on Windows, `:` on Unix) or starts with `"`, escaping `\`, `"`, and control characters to
+/// match Git's `unquote_c_style()` parser in `link_alt_odb_entries()`.
+pub(crate) fn c_quote_git_alt_odb_path(raw: &str, sep: char) -> String {
+    if !raw.contains(sep) && !raw.starts_with('"') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Parses `git log -z --format=%H%x00%h%x00%P%x00%an%x00%ae%x00%ct%x00%s%x00%b` output where
+/// every commit occupies exactly 8 NUL-terminated fields.
+fn parse_commit_log_z(raw: &str, refs_by_oid: &mut HashMap<&str, Vec<&GitRef>>) -> Vec<CommitNode> {
+    let mut commits = Vec::new();
+    let mut fields = raw.split('\0');
+    while let Some(f0) = fields.next() {
+        let oid = f0.trim();
+        if oid.is_empty() {
+            break;
+        }
+        let Some(f1) = fields.next() else { break };
+        let Some(f2) = fields.next() else { break };
+        let Some(f3) = fields.next() else { break };
+        let Some(f4) = fields.next() else { break };
+        let Some(f5) = fields.next() else { break };
+        let Some(f6) = fields.next() else { break };
+        let Some(f7) = fields.next() else { break };
+
+        let oid = oid.to_string();
+        let short_oid = f1.trim().to_string();
+        let parents: Vec<String> = f2.split_whitespace().map(str::to_string).collect();
+        let author_name = f3.to_string();
+        let author_email = f4.to_string();
+        let timestamp = f5.trim().parse::<i64>().unwrap_or(0);
+        let subject = f6.to_string();
+        let body = f7.trim().to_string();
+        let refs = refs_by_oid
+            .remove(oid.as_str())
+            .map(|v| v.into_iter().cloned().collect())
+            .unwrap_or_default();
+
+        commits.push(CommitNode {
+            oid,
+            short_oid,
+            parents,
+            author_name,
+            author_email,
+            timestamp,
+            subject,
+            body,
+            refs,
+            is_signed: false,
+            lane: 0,
+            color_idx: 0,
+            incoming_edges: Vec::new(),
+            outgoing_edges: Vec::new(),
+            max_lanes: 1,
+        });
+    }
+    commits
 }

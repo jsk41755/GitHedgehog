@@ -15,8 +15,6 @@ use crate::git_cmd::GitExecProfile;
 use crate::git_exec::{GitEngine, read_preview};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-#[cfg(target_os = "windows")]
-use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -242,9 +240,11 @@ where
 }
 
 /// OS-locked Compare-And-Swap text file writer:
-/// - On Windows: opens with `FILE_SHARE_READ` + `FILE_FLAG_OPEN_REPARSE_POINT` (blocking
-///   concurrent writers/deletes and symlink TOCTOU while still permitting read-only AV/IDE/Git
-///   readers), and restores `expected_original` if `write_all`/`set_len` fails mid-write.
+/// - On Windows: opens `target` with `FILE_SHARE_READ` (blocking concurrent writers/deletes while
+///   preserving OneDrive/Cloud Files placeholders), verifies `expected_original` and non-symlink
+///   status, writes + `sync_all()`s a sibling temp file, releases the read-share handle, and
+///   atomically renames the temp file over `target` with transient AV sharing-violation retries
+///   (preventing torn reads and crash-time mid-write corruption).
 /// - On Unix: acquires a bounded `try_lock()` on the target fd, verifies `(dev, ino)` + non-symlink
 ///   identity before and after reading `expected_original`, writes + `sync_all()`s a sibling temp
 ///   file preserving file mode bits, re-verifies `(dev, ino)`, and atomically renames over `target`
@@ -325,22 +325,46 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
         if existing.contains('\0') || existing != expected_original {
             return Ok(false);
         }
-        let write_res: std::io::Result<()> = (|| {
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(new_content.as_bytes())?;
-            file.set_len(new_content.len() as u64)?;
-            file.sync_all()
-        })();
-        if let Err(e) = write_res {
-            let _ = (|| -> std::io::Result<()> {
-                file.seek(SeekFrom::Start(0))?;
-                file.write_all(expected_original.as_bytes())?;
-                file.set_len(expected_original.len() as u64)?;
-                file.sync_all()
-            })();
-            return Err(e.into());
+
+        // Write and sync a sibling temporary file BEFORE releasing our `FILE_SHARE_READ` handle
+        // so readers never observe a torn half-written file and ENOSPC/crash leaves `target` intact.
+        let parent = target.parent().ok_or_else(|| {
+            HedgehogError::InvalidOperation("Cannot determine target parent directory".into())
+        })?;
+        let tmp_name = format!(".hedgehog-cas-{}.tmp", uuid::Uuid::new_v4().simple());
+        let mut tmp_lock = FileLock::acquire(
+            parent.join(tmp_name),
+            1,
+            Duration::from_millis(1),
+            "Could not create temporary save file",
+        )?;
+        tmp_lock.write_and_close(new_content.as_bytes())?;
+
+        // Re-verify target is still a regular non-symlink file while holding our non-delete handle.
+        let pre_drop_meta = std::fs::symlink_metadata(target)?;
+        if pre_drop_meta.file_type().is_symlink() || !pre_drop_meta.is_file() {
+            return Ok(false);
         }
-        Ok(true)
+        drop(file);
+
+        // Atomically replace `target` with bounded retry on transient AV/indexer sharing locks.
+        for attempt in 0..8 {
+            match std::fs::rename(tmp_lock.path(), target) {
+                Ok(()) => {
+                    tmp_lock.armed = false;
+                    return Ok(true);
+                }
+                Err(e)
+                    if (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)))
+                        && attempt + 1 < 8 =>
+                {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!("rename retry loop returns on final attempt")
     }
 
     #[cfg(unix)]
@@ -422,6 +446,8 @@ enum PriorLocalConfig {
     Missing,
     /// Valueless boolean key (e.g. `[commit]\n\tgpgsign`), semantically equivalent to `"true"`.
     Valueless,
+    /// Prior local value contained non-UTF-8 bytes (e.g. CP949/Latin-1); never write `\u{FFFD}` back.
+    NonUtf8,
     Value(String),
 }
 
@@ -460,10 +486,11 @@ fn read_all_local_config(engine: &GitEngine) -> Result<std::collections::HashMap
     for rec in output.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         if let Some(nl_pos) = rec.iter().position(|&b| b == b'\n') {
             let k = canonicalize_git_config_key(&String::from_utf8_lossy(&rec[..nl_pos]));
-            map.insert(
-                k,
-                PriorLocalConfig::Value(String::from_utf8_lossy(&rec[nl_pos + 1..]).into_owned()),
-            );
+            let prior = match std::str::from_utf8(&rec[nl_pos + 1..]) {
+                Ok(s) => PriorLocalConfig::Value(s.to_owned()),
+                Err(_) => PriorLocalConfig::NonUtf8,
+            };
+            map.insert(k, prior);
         } else {
             let k = canonicalize_git_config_key(&String::from_utf8_lossy(rec));
             map.insert(k, PriorLocalConfig::Valueless);
@@ -545,6 +572,33 @@ impl<'a> GitConfigTxn<'a> {
     fn rollback_applied(&mut self) -> Result<()> {
         let mut first_err: Option<HedgehogError> = None;
         while let Some((key, written, previous)) = self.applied.pop() {
+            if matches!(previous, PriorLocalConfig::NonUtf8) {
+                continue;
+            }
+            // Guard against Git's `config <key> <old> <pattern>` appending a duplicate multi-value
+            // entry if a concurrent process already changed `<key>` away from `written`.
+            let current_raw = self
+                .engine
+                .git_cmd()
+                .profile(GitExecProfile::RawConfig)
+                .args(["config", "--local", "--null", "--get-all", &key])
+                .run_optional_exit0_or_1();
+            let matches_written = match current_raw {
+                Ok(Some(raw)) => {
+                    let vals: Vec<&str> = raw.split('\0').filter(|s| !s.is_empty()).collect();
+                    vals.len() == 1 && vals[0] == written
+                }
+                Ok(None) => false,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            };
+            if !matches_written {
+                continue;
+            }
             let res = match previous {
                 PriorLocalConfig::Value(old) => self
                     .engine
@@ -564,6 +618,7 @@ impl<'a> GitConfigTxn<'a> {
                     .profile(GitExecProfile::RawConfig)
                     .args(["config", "--local", "--fixed-value", "--unset", &key, &written])
                     .run_utf8(),
+                PriorLocalConfig::NonUtf8 => unreachable!(),
             };
             if let Err(e) = res
                 && first_err.is_none()

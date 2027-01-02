@@ -4280,4 +4280,118 @@ mod integration_tests {
 
         let _ = std::fs::remove_dir_all(&repo.repo_path);
     }
+
+    #[test]
+    fn autostash_conflict_abort_skip_unmerged_stage_unstaged_dir_swap_and_alt_odb_quoting() {
+        // 1. C-quoting for Windows `;`-containing `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
+        assert_eq!(
+            crate::git_exec::c_quote_git_alt_odb_path(r"C:\work\a;b\repo\.git\objects", ';'),
+            r#""C:\\work\\a;b\\repo\\.git\\objects""#
+        );
+        assert_eq!(
+            crate::git_exec::c_quote_git_alt_odb_path(r"C:\work\plain\repo\.git\objects", ';'),
+            r"C:\work\plain\repo\.git\objects"
+        );
+
+        let repo = file_test_repo();
+        std::fs::write(repo.repo_path.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::write(repo.repo_path.join("c.txt"), "base\n").unwrap();
+        std::fs::write(repo.repo_path.join("dirty.txt"), "base-dirty\n").unwrap();
+        std::fs::write(repo.repo_path.join("foo"), "tracked-foo\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("base\n\nbody\x1fwith\x1econtrol", false, false)
+            .unwrap();
+
+        // 2. Commit body containing `\x1f`/`\x1e` survives NUL-delimited log parsing intact.
+        let page = repo.load_commit_page_with_refs(10, 0, None, None).unwrap();
+        assert_eq!(page[0].body, "body\x1fwith\x1econtrol");
+
+        // 3. Unstaged replacement of tracked `foo` (`HEAD == index == target`) with `foo/secret.env`
+        //    MUST be blocked by `reset --hard HEAD`.
+        std::fs::remove_file(repo.repo_path.join("foo")).unwrap();
+        std::fs::create_dir_all(repo.repo_path.join("foo")).unwrap();
+        std::fs::write(repo.repo_path.join("foo/secret.env"), "UNSTAGED_SWAP\n").unwrap();
+        let err = repo
+            .reset("HEAD", ResetMode::Hard)
+            .expect_err("reset --hard HEAD must block unstaged file->dir swap holding ignored file");
+        assert!(err.to_string().contains("foo/secret.env"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(repo.repo_path.join("foo/secret.env")).unwrap(),
+            "UNSTAGED_SWAP\n"
+        );
+        std::fs::remove_dir_all(repo.repo_path.join("foo")).unwrap();
+        repo.reset("HEAD", ResetMode::Hard).unwrap();
+
+        // 4. Unmerged conflict with stage 1/3 ONLY (no stage 0 or stage 2, e.g. DU delete/modify):
+        //    local ignored file created during pause MUST be protected by `reset --hard <base>`.
+        repo.run_git(&["add", "-f", ".gitignore"]).unwrap();
+        std::fs::write(repo.repo_path.join("secret.env"), "tracked-v1\n").unwrap();
+        repo.run_git(&["add", "-f", "secret.env"]).unwrap();
+        repo.commit("track secret.env", false, false).unwrap();
+        let base_with_secret = repo.run_git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        repo.create_branch("mod-secret", None, true).unwrap();
+        std::fs::write(repo.repo_path.join("secret.env"), "tracked-v2\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("modify secret.env", false, false).unwrap();
+
+        repo.checkout("main").unwrap();
+        repo.run_git(&["rm", "secret.env"]).unwrap();
+        repo.commit("delete secret.env on main", false, false).unwrap();
+        let _ = repo.merge("mod-secret", false);
+        assert!(
+            repo.conflicted_paths().unwrap().iter().any(|p| p == "secret.env"),
+            "expected DU conflict on secret.env"
+        );
+        std::fs::write(repo.repo_path.join("secret.env"), "LOCAL_DURING_DU\n").unwrap();
+        let err = repo
+            .reset(&base_with_secret, ResetMode::Hard)
+            .expect_err("stage-1/3-only conflict must not mask local ignored secret.env");
+        assert!(err.to_string().contains("secret.env"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(repo.repo_path.join("secret.env")).unwrap(),
+            "LOCAL_DURING_DU\n"
+        );
+        std::fs::remove_file(repo.repo_path.join("secret.env")).unwrap();
+        repo.merge_abort().unwrap();
+
+        // 5. `--autostash` rebase paused on UNRESOLVED conflict: BOTH `rebase_abort` AND
+        //    `rebase_skip` must succeed without `git write-tree: needs merge`!
+        repo.create_branch("feat-auto", None, true).unwrap();
+        std::fs::write(repo.repo_path.join("c.txt"), "feat-change\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("feat edits c.txt", false, false).unwrap();
+
+        repo.checkout("main").unwrap();
+        std::fs::write(repo.repo_path.join("c.txt"), "main-change\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("main edits c.txt", false, false).unwrap();
+
+        repo.checkout("feat-auto").unwrap();
+        std::fs::write(repo.repo_path.join("dirty.txt"), "autostash-wip\n").unwrap();
+        let _ = repo.run_git(&["rebase", "--autostash", "main"]);
+        assert_eq!(repo.detect_repo_state(), RepoState::Rebasing);
+        assert!(!repo.conflicted_paths().unwrap().is_empty());
+
+        crate::rebase::rebase_abort(&repo)
+            .expect("rebase_abort must succeed on unresolved --autostash conflict");
+        assert_eq!(repo.detect_repo_state(), RepoState::Clean);
+        assert_eq!(
+            std::fs::read_to_string(repo.repo_path.join("dirty.txt")).unwrap(),
+            "autostash-wip\n"
+        );
+
+        let _ = repo.run_git(&["rebase", "--autostash", "main"]);
+        assert_eq!(repo.detect_repo_state(), RepoState::Rebasing);
+        assert!(!repo.conflicted_paths().unwrap().is_empty());
+        crate::rebase::rebase_skip(&repo)
+            .expect("rebase_skip must succeed on unresolved --autostash conflict");
+        assert_eq!(repo.detect_repo_state(), RepoState::Clean);
+        assert_eq!(
+            std::fs::read_to_string(repo.repo_path.join("dirty.txt")).unwrap(),
+            "autostash-wip\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo.repo_path);
+    }
 }
