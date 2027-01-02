@@ -6,6 +6,9 @@ fn main() {
         res.set_icon("../../assets/icons/app-icon.ico");
         res.set("ProductName", "GitHedgehog");
         res.set("FileDescription", "GitHedgehog — Native Rust & GPUI Git Client");
+        res.set("CompanyName", "GitHedgehog Contributors");
+        res.set("InternalName", "git-hedgehog");
+        res.set("OriginalFilename", "git-hedgehog.exe");
         res.set("LegalCopyright", "Copyright 2026 GitHedgehog Contributors");
         if let Err(err) = res.compile() {
             if std::env::var("PROFILE").as_deref() == Ok("release") {

@@ -261,10 +261,8 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 0x0000_0001;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
         let initial_meta = std::fs::symlink_metadata(target)?;
         if initial_meta.file_type().is_symlink() || !initial_meta.is_file() {
@@ -275,21 +273,40 @@ pub(crate) fn write_text_file_cas(target: &Path, expected_original: &str, new_co
         if initial_meta.permissions().readonly() {
             return Err(HedgehogError::InvalidOperation("The file is read-only".into()));
         }
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(target)
-        {
-            Ok(f) => f,
-            Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)) => {
-                return Ok(false);
+        // Retry briefly on transient sharing violations from AV / search indexers, while
+        // preserving OneDrive / Cloud Files / ProjFS reparse placeholders (which have
+        // `FILE_ATTRIBUTE_REPARSE_POINT` set but `file_type().is_symlink() == false`).
+        let mut file = None;
+        for attempt in 0..5 {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(target)
+            {
+                Ok(f) => {
+                    file = Some(f);
+                    break;
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)) => {
+                    if attempt + 1 < 5 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
-        };
+        }
+        let mut file = file.expect("open loop returned or broke with file");
+        let after_meta = std::fs::symlink_metadata(target)?;
+        if after_meta.file_type().is_symlink() || !after_meta.is_file() {
+            return Err(HedgehogError::InvalidOperation(
+                "Only regular files can be edited".into(),
+            ));
+        }
         let fd_meta = file.metadata()?;
-        if fd_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !fd_meta.is_file() {
+        if !fd_meta.is_file() {
             return Err(HedgehogError::InvalidOperation(
                 "Only regular files can be edited".into(),
             ));
@@ -408,10 +425,26 @@ enum PriorLocalConfig {
     Value(String),
 }
 
-/// Reads the exact local value of `key` via `git config --local --list --null` so valueless
-/// boolean keys (`commit.gpgsign` with no `\n`) and multiline values with trailing newlines are
-/// preserved losslessly.
-fn read_prior_local_config(engine: &GitEngine, key: &str) -> Result<PriorLocalConfig> {
+/// Canonicalizes a Git config key matching Git's own casing rules:
+/// `<section>` and `<variable>` are ASCII case-insensitive, while `<subsection>` (everything
+/// between the first and last `.` in a 3+ part key like `branch.Feature/Foo.remote`) is
+/// strictly case-sensitive.
+pub(crate) fn canonicalize_git_config_key(key: &str) -> String {
+    match (key.find('.'), key.rfind('.')) {
+        (Some(first), Some(last)) if first < last => format!(
+            "{}.{}.{}",
+            key[..first].to_ascii_lowercase(),
+            &key[first + 1..last],
+            key[last + 1..].to_ascii_lowercase()
+        ),
+        _ => key.to_ascii_lowercase(),
+    }
+}
+
+/// Reads all local Git config entries in a single `git config --local --list --null` invocation,
+/// preserving valueless boolean entries (`commit.gpgsign` with no `\n`), multiline values with
+/// trailing newlines, and exact subsection casing.
+fn read_all_local_config(engine: &GitEngine) -> Result<std::collections::HashMap<String, PriorLocalConfig>> {
     let output = engine
         .git_cmd()
         .profile(GitExecProfile::RawConfig)
@@ -423,29 +456,28 @@ fn read_prior_local_config(engine: &GitEngine, key: &str) -> Result<PriorLocalCo
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-    let key_lower = key.to_ascii_lowercase();
-    let mut found = PriorLocalConfig::Missing;
+    let mut map = std::collections::HashMap::new();
     for rec in output.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         if let Some(nl_pos) = rec.iter().position(|&b| b == b'\n') {
-            let k = String::from_utf8_lossy(&rec[..nl_pos]);
-            if k.eq_ignore_ascii_case(&key_lower) {
-                found = PriorLocalConfig::Value(String::from_utf8_lossy(&rec[nl_pos + 1..]).into_owned());
-            }
+            let k = canonicalize_git_config_key(&String::from_utf8_lossy(&rec[..nl_pos]));
+            map.insert(
+                k,
+                PriorLocalConfig::Value(String::from_utf8_lossy(&rec[nl_pos + 1..]).into_owned()),
+            );
         } else {
-            let k = String::from_utf8_lossy(rec);
-            if k.eq_ignore_ascii_case(&key_lower) {
-                found = PriorLocalConfig::Valueless;
-            }
+            let k = canonicalize_git_config_key(&String::from_utf8_lossy(rec));
+            map.insert(k, PriorLocalConfig::Valueless);
         }
     }
-    Ok(found)
+    Ok(map)
 }
 
-/// Transactional local Git configuration writer: records the prior local value of every key
-/// before overwriting it, and rolls back all already-written keys in reverse order if any step
-/// fails (or if dropped without calling [`Self::commit`]).
+/// Transactional local Git configuration writer: snapshots all local config keys once, records
+/// the prior local value of every modified key before overwriting it, and rolls back all
+/// already-written keys in reverse order if any step fails (or if dropped uncommitted).
 pub(crate) struct GitConfigTxn<'a> {
     engine: &'a GitEngine,
+    prior_snapshot: Option<std::collections::HashMap<String, PriorLocalConfig>>,
     /// `(key, new_value_written, previous_local_value)`
     applied: Vec<(String, String, PriorLocalConfig)>,
     committed: bool,
@@ -455,6 +487,7 @@ impl<'a> GitConfigTxn<'a> {
     pub(crate) fn begin(engine: &'a GitEngine) -> Self {
         Self {
             engine,
+            prior_snapshot: None,
             applied: Vec::new(),
             committed: false,
         }
@@ -463,17 +496,26 @@ impl<'a> GitConfigTxn<'a> {
     /// Sets local Git config `key = value`, capturing its prior local value so it can be rolled
     /// back atomically if a subsequent write fails.
     pub(crate) fn set_local(&mut self, key: &str, value: &str) -> Result<()> {
-        let previous = match read_prior_local_config(self.engine, key) {
-            Ok(prev) => prev,
-            Err(e) => {
-                if let Err(re) = self.rollback_applied() {
-                    return Err(HedgehogError::InvalidOperation(format!(
-                        "Could not roll back earlier Git config changes after reading '{key}' failed ({e}): {re}"
-                    )));
+        if self.prior_snapshot.is_none() {
+            match read_all_local_config(self.engine) {
+                Ok(snap) => self.prior_snapshot = Some(snap),
+                Err(e) => {
+                    if let Err(re) = self.rollback_applied() {
+                        return Err(HedgehogError::InvalidOperation(format!(
+                            "Could not roll back earlier Git config changes after reading '{key}' failed ({e}): {re}"
+                        )));
+                    }
+                    return Err(e);
                 }
-                return Err(e);
             }
-        };
+        }
+        let canon = canonicalize_git_config_key(key);
+        let previous = self
+            .prior_snapshot
+            .as_ref()
+            .and_then(|m| m.get(&canon))
+            .cloned()
+            .unwrap_or(PriorLocalConfig::Missing);
         if let Err(e) = self
             .engine
             .git_cmd()
@@ -488,6 +530,9 @@ impl<'a> GitConfigTxn<'a> {
                 )));
             }
             return Err(e);
+        }
+        if let Some(ref mut snap) = self.prior_snapshot {
+            snap.insert(canon, PriorLocalConfig::Value(value.to_string()));
         }
         self.applied.push((key.to_string(), value.to_string(), previous));
         Ok(())
@@ -822,7 +867,35 @@ mod tests {
             "rolling back valueless commit.gpgsign must preserve true (never corrupt to false)"
         );
 
-        // 5. Kernel advisory lock blocks concurrent acquisition until dropped.
+        // 5. Case-sensitive Git subsections (`[gitflow "Branch"]` != `[gitflow "branch"]`):
+        //    rolling back `gitflow.branch.master` must unset it rather than copying `Branch`'s value.
+        engine
+            .run_git(&["config", "--local", "gitflow.Branch.master", "legacy"])
+            .unwrap();
+        {
+            let mut txn = GitConfigTxn::begin(&engine);
+            txn.set_local("gitflow.branch.master", "main").unwrap();
+            // Drop uncommitted -> must unset `gitflow.branch.master` without touching `Branch`.
+        }
+        assert!(
+            engine
+                .git_cmd()
+                .profile(GitExecProfile::RawConfig)
+                .args(["config", "--local", "--get", "gitflow.branch.master"])
+                .run_optional_exit0_or_1()
+                .unwrap()
+                .is_none(),
+            "rollback must unset gitflow.branch.master instead of matching gitflow.Branch.master"
+        );
+        assert_eq!(
+            engine
+                .run_git(&["config", "--local", "--get", "gitflow.Branch.master"])
+                .unwrap()
+                .trim(),
+            "legacy"
+        );
+
+        // 6. Kernel advisory lock blocks concurrent acquisition until dropped.
         let lock_path = engine.git_common_dir().join("test-advisory.lock");
         let guard = FileLock::acquire_advisory(&lock_path, Duration::from_millis(50), "BUSY").unwrap();
         assert!(

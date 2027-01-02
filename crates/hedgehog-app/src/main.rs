@@ -147,20 +147,31 @@ fn report_startup_error(err: &str, log_path: Option<&Path>) {
     }
     #[cfg(target_os = "macos")]
     {
-        let escaped = msg.replace('\\', "\\\\").replace('"', "\\\"");
+        // Pass message out-of-band via `argv` so quotes, backslashes, or newlines in error text
+        // can never break AppleScript parsing.
         let _ = std::process::Command::new("osascript")
             .args([
                 "-e",
-                &format!(
-                    "display dialog \"{escaped}\" with title \"GitHedgehog Startup Error\" buttons {{\"OK\"}} default button 1 with icon stop"
-                ),
+                "on run argv",
+                "-e",
+                "display dialog (item 1 of argv) with title \"GitHedgehog Startup Error\" buttons {\"OK\"} default button 1 with icon stop",
+                "-e",
+                "end run",
+                "--",
+                &msg,
             ])
             .status();
     }
     #[cfg(target_os = "linux")]
     {
         let shown = std::process::Command::new("zenity")
-            .args(["--error", "--title=GitHedgehog Startup Error", "--text", &msg])
+            .args([
+                "--error",
+                "--no-markup",
+                "--title=GitHedgehog Startup Error",
+                "--text",
+                &msg,
+            ])
             .status()
             .is_ok_and(|s| s.success());
         if !shown {
@@ -317,9 +328,14 @@ fn parse_cli_args() -> CliAction {
         }
         if repo_arg.is_none() {
             let path = PathBuf::from(arg);
-            if path.exists() {
-                repo_arg = Some(path);
-            }
+            // Resolve file arguments to their parent directory (matching drag-and-drop), while
+            // preserving nonexistent paths so `restore_tabs` surfaces a clear error toast.
+            let target = if path.is_file() {
+                path.parent().map(Path::to_path_buf).unwrap_or(path)
+            } else {
+                path
+            };
+            repo_arg = Some(target);
         }
     }
     CliAction::Launch(repo_arg)
@@ -380,9 +396,12 @@ fn main() {
                 });
                 app_entity
             });
-            cx.spawn(async move |_| {
+            cx.spawn(async move |cx| {
                 if let Err(err) = open_task.await {
                     report_startup_error(&err.to_string(), err_log_path.as_deref());
+                    // Quit explicitly because `QuitMode::LastWindowClosed` only fires when an
+                    // opened window closes; without `quit()`, a failed startup hangs headlessly.
+                    cx.update(|cx| cx.quit());
                 }
             })
             .detach();

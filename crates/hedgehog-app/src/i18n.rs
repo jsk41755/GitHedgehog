@@ -5,7 +5,11 @@ use std::sync::{Mutex, OnceLock, mpsc};
 
 static PREFS_LOCK: Mutex<()> = Mutex::new(());
 type PrefsUpdateFn = Box<dyn FnOnce(&mut UserPreferences) + Send + 'static>;
-static PREFS_WRITER: OnceLock<mpsc::Sender<PrefsUpdateFn>> = OnceLock::new();
+enum PrefsMsg {
+    Update(PrefsUpdateFn),
+    Flush(mpsc::SyncSender<()>),
+}
+static PREFS_WRITER: OnceLock<mpsc::Sender<PrefsMsg>> = OnceLock::new();
 
 /// Snapshot of user preferences loaded ONCE at startup to avoid repeated synchronous disk I/O.
 #[derive(Debug, Clone)]
@@ -182,39 +186,53 @@ fn prefs_path() -> PathBuf {
 /// and `sync_all()` never stalls rendering.
 fn update_prefs_async(mutate: impl FnOnce(&mut UserPreferences) + Send + 'static) {
     let tx = PREFS_WRITER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<PrefsUpdateFn>();
+        let (tx, rx) = mpsc::channel::<PrefsMsg>();
         let _ = std::thread::Builder::new()
             .name("prefs-writer".into())
             .spawn(move || {
                 let path = prefs_path();
                 while let Ok(first) = rx.recv() {
-                    let _guard = PREFS_LOCK.lock().ok();
-                    let mut prefs = load_prefs_from(&path);
-                    first(&mut prefs);
-                    // Drain any coalesced queued updates in strict FIFO order before writing once.
-                    while let Ok(next) = rx.try_recv() {
-                        next(&mut prefs);
+                    let mut updates: Vec<PrefsUpdateFn> = Vec::new();
+                    let mut flush_waiters: Vec<mpsc::SyncSender<()>> = Vec::new();
+                    match first {
+                        PrefsMsg::Update(f) => updates.push(f),
+                        PrefsMsg::Flush(done) => flush_waiters.push(done),
                     }
-                    save_prefs_to(&path, &prefs);
+                    // Coalesce queued updates and flush barriers in strict FIFO order.
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            PrefsMsg::Update(f) => updates.push(f),
+                            PrefsMsg::Flush(done) => flush_waiters.push(done),
+                        }
+                    }
+                    // Only touch disk when real preference mutations exist; notify flush waiters
+                    // STRICTLY AFTER `save_prefs_to` finishes syncing and renaming.
+                    if !updates.is_empty() {
+                        let _guard = PREFS_LOCK.lock().ok();
+                        let mut prefs = load_prefs_from(&path);
+                        for apply in updates {
+                            apply(&mut prefs);
+                        }
+                        save_prefs_to(&path, &prefs);
+                    }
+                    for done in flush_waiters {
+                        let _ = done.send(());
+                    }
                 }
             });
         tx
     });
-    let _ = tx.send(Box::new(mutate));
+    let _ = tx.send(PrefsMsg::Update(Box::new(mutate)));
 }
 
-/// Blocks briefly until all queued asynchronous preference writes have been flushed to disk.
+/// Blocks briefly until all queued asynchronous preference writes have been synced to disk,
+/// without writing to disk when no updates are pending.
 pub fn flush_prefs() {
     let Some(tx) = PREFS_WRITER.get() else {
         return;
     };
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-    if tx
-        .send(Box::new(move |_| {
-            let _ = done_tx.send(());
-        }))
-        .is_ok()
-    {
+    if tx.send(PrefsMsg::Flush(done_tx)).is_ok() {
         let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
     }
 }

@@ -21,6 +21,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 static LFS_INSTALLED: OnceLock<bool> = OnceLock::new();
+static GIT_BINARY_CACHE: OnceLock<PathBuf> = OnceLock::new();
 
 /// Combined working-tree status + live HEAD snapshot returned by a single
 /// `git status --porcelain=v2 --branch -z -uall` invocation (avoids spawning
@@ -2008,7 +2009,7 @@ impl GitEngine {
             "--3way",
             "--whitespace=nowarn",
         ]);
-        if let Some(encoded) = patch_content.strip_prefix(RAW_PATCH_BASE64_HEADER) {
+        if let Some(encoded) = strip_raw_patch_base64_header(patch_content) {
             let raw = decode_base64(encoded)?;
             cmd.run_with_stdin_bytes(&raw)?;
         } else {
@@ -2312,15 +2313,13 @@ impl GitEngine {
         self.run_git(&args)
     }
 
-    /// Guards `merge --abort`, `cherry-pick --abort`, and `revert --abort` against overwriting
-    /// ignored/untracked local files created during a conflict pause at paths deleted from the
-    /// index by the in-progress operation (comparing the live index against `HEAD`, not `HEAD..HEAD`).
-    fn check_abort_ignored_file_conflicts(&self) -> Result<()> {
+    /// Guards `merge --abort`, `cherry-pick --abort`, `revert --abort`, and `reset --hard <oid>`
+    /// against overwriting ignored/untracked local files at paths removed from or unmerged in the
+    /// index relative to `target_rev` (comparing `index -> target_rev` via `-R`, including `U`).
+    fn check_index_to_target_ignored_file_conflicts(&self, target_rev: &str) -> Result<()> {
         if self.resolve_head_oid_checked()?.is_none() {
             return Ok(());
         }
-        // `-R` reverses the diff direction to `index -> HEAD` (the exact direction `--abort`
-        // restores), so paths deleted from the index by the paused operation appear as `A`.
         let raw = self
             .git_cmd()
             .profile(GitExecProfile::PlumbingDiff)
@@ -2330,14 +2329,18 @@ impl GitEngine {
                 "-R",
                 "--no-renames",
                 "--name-only",
-                "--diff-filter=AMT",
+                "--diff-filter=AMTU",
                 "-z",
-                "HEAD",
+                target_rev,
                 "--",
             ])
             .run_utf8()?;
         let paths: Vec<&str> = raw.split('\0').filter(|p| !p.is_empty()).collect();
         self.check_untracked_conflicts_for_paths(paths.into_iter())
+    }
+
+    fn check_abort_ignored_file_conflicts(&self) -> Result<()> {
+        self.check_index_to_target_ignored_file_conflicts("HEAD")
     }
 
     pub fn merge_abort(&self) -> Result<()> {
@@ -2405,6 +2408,7 @@ impl GitEngine {
         validate_non_flag(oid, "reset target")?;
         if mode == ResetMode::Hard {
             self.check_ignored_file_conflicts(oid)?;
+            self.check_index_to_target_ignored_file_conflicts(oid)?;
         }
         self.run_git(&["reset", mode.flag(), oid, "--"])?;
         Ok(())
@@ -2912,7 +2916,7 @@ impl GitEngine {
                 "--cached",
                 "-R",
                 "--name-only",
-                "--diff-filter=ACMRT",
+                "--diff-filter=ACMRTU",
                 "-z",
                 &resolved_orig,
                 "--",
@@ -3089,7 +3093,7 @@ impl GitEngine {
                 "--cached",
                 "-R",
                 "--name-only",
-                "--diff-filter=ACMRT",
+                "--diff-filter=ACMRTU",
                 "-z",
                 "HEAD",
                 "--",
@@ -3666,6 +3670,16 @@ impl GitEngine {
         original_oids: &[String],
         items: &[crate::models::RebaseTodoItem],
     ) -> Result<()> {
+        self.check_interactive_rebase_plan_ignored_file_conflicts_ex(onto_rev, original_oids, items, true)
+    }
+
+    fn check_interactive_rebase_plan_ignored_file_conflicts_ex(
+        &self,
+        onto_rev: &str,
+        original_oids: &[String],
+        items: &[crate::models::RebaseTodoItem],
+        allow_ff_prefix: bool,
+    ) -> Result<()> {
         let onto_oid_raw = self.run_git(&[
             "rev-parse",
             "--verify",
@@ -3676,7 +3690,7 @@ impl GitEngine {
         let head_oid_raw = self.run_git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
         let head_oid = head_oid_raw.trim();
 
-        let is_onto_ancestor = self.is_ancestor_checked(onto_oid, "HEAD")?;
+        let is_onto_ancestor = allow_ff_prefix && self.is_ancestor_checked(onto_oid, "HEAD")?;
 
         // Git `rebase -i` fast-forwards over leading unchanged `Pick` commits when `onto` is an
         // ancestor of `HEAD` without checking out `onto` or replaying those commits.
@@ -4160,7 +4174,7 @@ impl GitEngine {
                                 .map(|l| l.trim().to_string())
                                 .filter(|l| !l.is_empty())
                                 .collect();
-                            if local_oids.len() > 1 {
+                            if !local_oids.is_empty() {
                                 let pick_items: Vec<crate::models::RebaseTodoItem> = local_oids
                                     .iter()
                                     .map(|oid| crate::models::RebaseTodoItem {
@@ -4171,10 +4185,14 @@ impl GitEngine {
                                         new_message: None,
                                     })
                                     .collect();
-                                self.check_interactive_rebase_plan_ignored_file_conflicts(
+                                // Disable `ff_prefix_len` fast-forwarding when `upstream_base` is
+                                // set (e.g. remote force-pushed back to an ancestor of HEAD),
+                                // because `rebase --onto` replays `fork_oid..HEAD` from scratch.
+                                self.check_interactive_rebase_plan_ignored_file_conflicts_ex(
                                     onto_oid,
                                     &local_oids,
                                     &pick_items,
+                                    upstream_base.is_none(),
                                 )?;
                             }
                         }
@@ -4678,36 +4696,51 @@ impl GitEngine {
             return Ok(());
         }
 
-        // On case-sensitive filesystems with a small number of file-only candidates, query ONLY
-        // those paths in the index so huge monorepos don't dump 300k index entries on a 1-file switch.
-        // Otherwise load the Git index ONCE (~10-20ms) and compare lowercased when `core.ignorecase`
-        // is true so `SECRET.env` vs `secret.env` can never slip past the guard.
+        // Load index entries with modes (`ls-files --stage -z`) so we distinguish regular/unmerged
+        // tracked files from true `160000` gitlink/submodule directories. Otherwise a tracked or
+        // unmerged regular file replaced on disk by a directory `foo/secret.env` would falsely skip
+        // scanning `foo/`!
         let case_insensitive = self.is_case_insensitive_fs();
-        let cached_bytes = if !case_insensitive && dir_candidates.is_empty() && file_candidates.len() <= 32 {
+        let stage_bytes = if !case_insensitive && dir_candidates.is_empty() && file_candidates.len() <= 32 {
             let mut args = Vec::with_capacity(4 + file_candidates.len());
-            args.extend(["ls-files", "--cached", "-z", "--"]);
+            args.extend(["ls-files", "--stage", "-z", "--"]);
             args.extend(file_candidates.iter().map(String::as_str));
             self.file_command(&args)?
         } else {
-            self.file_command(&["ls-files", "--cached", "-z"])?
+            self.file_command(&["ls-files", "--stage", "-z"])?
         };
-        let cached_raw = String::from_utf8_lossy(&cached_bytes);
-        let tracked: std::collections::HashSet<String> = cached_raw
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                if case_insensitive {
-                    p.to_lowercase()
-                } else {
-                    p.to_string()
-                }
-            })
-            .collect();
+        let stage_raw = String::from_utf8_lossy(&stage_bytes);
+        let mut tracked: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut tracked_gitlinks: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for rec in stage_raw.split('\0').filter(|r| !r.is_empty()) {
+            let Some((meta, path)) = rec.split_once('\t') else {
+                continue;
+            };
+            if path.is_empty() {
+                continue;
+            }
+            let key = if case_insensitive {
+                path.to_lowercase()
+            } else {
+                path.to_string()
+            };
+            if meta.starts_with("160000 ") {
+                tracked_gitlinks.insert(key.clone());
+            }
+            tracked.insert(key);
+        }
         let is_tracked = |rel: &str| -> bool {
             if case_insensitive {
                 tracked.contains(&rel.to_lowercase())
             } else {
                 tracked.contains(rel)
+            }
+        };
+        let is_tracked_gitlink = |rel: &str| -> bool {
+            if case_insensitive {
+                tracked_gitlinks.contains(&rel.to_lowercase())
+            } else {
+                tracked_gitlinks.contains(rel)
             }
         };
 
@@ -4719,8 +4752,9 @@ impl GitEngine {
         }
 
         for dir_rel in dir_candidates {
-            // Tracked gitlink/submodule directories exist in `--cached` directly.
-            if is_tracked(&dir_rel) {
+            // Only true `160000` gitlink/submodule directories may be skipped; a regular/unmerged
+            // file replaced on disk by a directory MUST be scanned for untracked/ignored files.
+            if is_tracked_gitlink(&dir_rel) {
                 continue;
             }
             let mut stack = vec![(self.repo_path.join(&dir_rel), dir_rel)];
@@ -4743,7 +4777,7 @@ impl GitEngine {
                         continue;
                     };
                     if meta.is_dir() {
-                        if !is_tracked(&child_rel) {
+                        if !is_tracked_gitlink(&child_rel) {
                             stack.push((child_abs, child_rel));
                         }
                     } else if !is_tracked(&child_rel) {
@@ -4816,7 +4850,7 @@ impl GitEngine {
                 if old_oid == fetched_oid {
                     if current_head.as_deref() != Some(local_full_ref.as_str()) {
                         self.check_ignored_file_conflicts(&local_full_ref)?;
-                        self.run_git(&["checkout", &local_branch, "--"])?;
+                        self.run_git(&["switch", "--no-guess", "--", &local_branch])?;
                     }
                 } else if self
                     .run_git(&["merge-base", "--is-ancestor", &old_oid, &fetched_oid])
@@ -5973,6 +6007,12 @@ const MAX_PREVIEW_LINES: usize = 250_000;
 const MAX_CLOUD_PATCH_BYTES: u64 = 4 * 1024 * 1024;
 const RAW_PATCH_BASE64_HEADER: &str = "HEDGEHOG-RAW-PATCH-BASE64-V1\n";
 
+fn strip_raw_patch_base64_header(patch: &str) -> Option<&str> {
+    patch
+        .strip_prefix("HEDGEHOG-RAW-PATCH-BASE64-V1\r\n")
+        .or_else(|| patch.strip_prefix(RAW_PATCH_BASE64_HEADER))
+}
+
 /// Lightweight O(1) metadata for rendering Cloud Patch cards without decoding Base64 payloads
 /// or scanning lines on every paint frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5992,7 +6032,7 @@ pub struct CloudPatchPreview {
 
 /// Computes O(1) Cloud Patch card metadata without decoding Base64 or counting lines.
 pub fn summarize_cloud_patch(patch: &str) -> CloudPatchSummary {
-    if let Some(encoded) = patch.strip_prefix(RAW_PATCH_BASE64_HEADER) {
+    if let Some(encoded) = strip_raw_patch_base64_header(patch) {
         let b64_len = encoded.trim_end().len();
         CloudPatchSummary {
             approx_bytes: (b64_len / 4) * 3,
@@ -6076,7 +6116,7 @@ fn normalize_tag_full_ref(tag_ref_or_name: &str) -> Result<String> {
 
 /// Decodes a stored patch for human-readable UI preview (returns `(preview_text, was_raw_encoded)`).
 pub fn decode_patch_for_preview(patch: &str) -> (std::borrow::Cow<'_, str>, bool) {
-    if let Some(encoded) = patch.strip_prefix(RAW_PATCH_BASE64_HEADER)
+    if let Some(encoded) = strip_raw_patch_base64_header(patch)
         && let Ok(raw) = decode_base64(encoded)
     {
         return (
@@ -6314,13 +6354,18 @@ pub(crate) fn checked_working_file_path(root: &Path, rel_path: &str) -> Result<P
 }
 
 pub fn detect_git_binary() -> Result<PathBuf> {
+    if let Some(cached) = GIT_BINARY_CACHE.get() {
+        return Ok(cached.clone());
+    }
     #[cfg(target_os = "macos")]
     {
-        // When launched from Finder/Dock, prefer Homebrew/user-installed Git before falling back
-        // to Apple's `/usr/bin/git` xcrun shim (which triggers an Xcode CLT install dialog if CLT
-        // is not installed).
-        for explicit in ["/opt/homebrew/bin/git", "/usr/local/bin/git"] {
-            let candidate = PathBuf::from(explicit);
+        // Walk the enriched PATH in priority order (user custom paths before `/usr/bin`, then
+        // Homebrew `/opt/homebrew/bin` & `/usr/local/bin`, then `/usr/bin`) so custom Nix/MacPorts
+        // Git wins when configured AND Finder launches prefer Homebrew over Apple's xcrun shim.
+        let search_path = crate::git_cmd::macos_enriched_path()
+            .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
+        for dir in std::env::split_paths(&search_path) {
+            let candidate = dir.join("git");
             if candidate.is_file()
                 && GitCmd::standalone(&candidate)
                     .arg("--version")
@@ -6328,6 +6373,7 @@ pub fn detect_git_binary() -> Result<PathBuf> {
                     .map(|o| o.status.success())
                     .unwrap_or(false)
             {
+                let _ = GIT_BINARY_CACHE.set(candidate.clone());
                 return Ok(candidate);
             }
         }
@@ -6339,6 +6385,7 @@ pub fn detect_git_binary() -> Result<PathBuf> {
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
+        let _ = GIT_BINARY_CACHE.set(candidate.clone());
         return Ok(candidate);
     }
     Err(HedgehogError::GitNotFound)

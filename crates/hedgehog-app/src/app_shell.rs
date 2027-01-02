@@ -35,7 +35,10 @@ impl Render for GitHedgehogApp {
                 style.border_2().border_color(accent_blue).bg(drop_tint)
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if this.show_startup_splash {
+                if this.show_startup_splash
+                    || this.current_overlay_loading().is_some()
+                    || matches!(this.modal, ModalKind::Confirm { .. })
+                {
                     return;
                 }
                 this.handle_dropped_paths(paths.paths(), window, cx);

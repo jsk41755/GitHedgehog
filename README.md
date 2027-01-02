@@ -234,7 +234,7 @@ The release workflow automatically activates full OS code signing and notarizati
 | Platform | GitHub Actions Secrets | Behavior When Configured |
 | :--- | :--- | :--- |
 | **All OSes (Default)** | *(None — automatic)* | Free GitHub Build Provenance Attestation (`actions/attest-build-provenance`) + `SHA256SUMS.txt` |
-| **Windows** | `WINDOWS_CERT_PFX_BASE64`, `WINDOWS_CERT_PASSWORD` | Authenticode SHA-256 signing via `signtool.exe` with DigiCert RFC-3161 timestamp |
+| **Windows** | `WINDOWS_CERT_PFX_BASE64`, `WINDOWS_CERT_PASSWORD` | Authenticode SHA-256 signing via `signtool.exe` with RFC-3161 TSA fallback (DigiCert / Sectigo / GlobalSign) |
 | **macOS** | `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `MACOS_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD` | Developer ID hardened-runtime `codesign` + Apple `notarytool` notarization & stapling |
 | **Linux & Checksums** | `RELEASE_GPG_PRIVATE_KEY`, `RELEASE_GPG_PASSPHRASE` *(optional)* | GPG detached `.asc` signatures for `SHA256SUMS.txt` and all Linux `.deb` / `.tar.gz` packages |
 

@@ -26,6 +26,8 @@
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
   <key>NSHumanReadableCopyright</key>
   <string>Copyright 2026 GitHedgehog Contributors</string>
   <key>NSDesktopFolderUsageDescription</key>

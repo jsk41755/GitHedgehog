@@ -493,7 +493,7 @@ pub struct OpenRepoTab {
     pub active_diff_staged: bool,
     pub active_diff_untracked: bool,
     drafts: std::collections::HashMap<String, EditorDraft>,
-    saving_editor_path: Option<String>,
+    saving_editor_paths: std::collections::HashSet<String>,
     pub active_blame: Vec<BlameLine>,
     pub active_blame_widest: Option<usize>,
     pub loading_blame: bool,
@@ -883,7 +883,7 @@ impl OpenRepoTab {
             active_diff_staged: false,
             active_diff_untracked: false,
             drafts: Default::default(),
-            saving_editor_path: None,
+            saving_editor_paths: std::collections::HashSet::new(),
             active_blame: Vec::new(),
             active_blame_widest: None,
             loading_blame: false,
@@ -1367,7 +1367,8 @@ pub struct GitHedgehogApp {
     pub cloud_patches_cursor: Option<PatchPageCursor>,
     pub cloud_patches_has_more: bool,
     pub loading_more_patches: bool,
-    local_store_mutated: bool,
+    deleted_workspace_ids: std::collections::HashSet<String>,
+    deleted_patch_ids: std::collections::HashSet<String>,
     pub expanded_patch_id: Option<String>,
     pub expanded_patch_preview: Option<CloudPatchPreviewState>,
     patch_preview_request: uuid::Uuid,
@@ -1730,22 +1731,49 @@ impl GitHedgehogApp {
             if let Ok((ws_res, patches_res)) = loaded {
                 let _ = this.update(cx, |app, cx| {
                     let mut load_err: Option<String> = None;
-                    if !app.local_store_mutated {
-                        match ws_res {
-                            Ok(ws) => app.workspaces = ws,
-                            Err(e) => load_err = Some(e.to_string()),
-                        }
-                        match patches_res {
-                            Ok((patches, has_more_patches)) => {
-                                app.cloud_patches_cursor = patches.last().map(PatchPageCursor::from_record);
-                                app.cloud_patches = patches;
-                                app.cloud_patches_has_more = has_more_patches;
-                                app.loading_more_patches = false;
-                            }
-                            Err(e) => {
-                                if load_err.is_none() {
-                                    load_err = Some(e.to_string());
+                    // Merge boot-loaded records by ID rather than discarding them if the user
+                    // already saved/deleted an entry before boot I/O finished.
+                    match ws_res {
+                        Ok(ws) => {
+                            let existing_ids: std::collections::HashSet<String> =
+                                app.workspaces.iter().map(|w| w.id.clone()).collect();
+                            for item in ws {
+                                if !existing_ids.contains(&item.id)
+                                    && !app.deleted_workspace_ids.contains(&item.id)
+                                {
+                                    app.workspaces.push(item);
                                 }
+                            }
+                            app.workspaces.sort_by(|a, b| {
+                                b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id))
+                            });
+                        }
+                        Err(e) => load_err = Some(e.to_string()),
+                    }
+                    match patches_res {
+                        Ok((patches, has_more_patches)) => {
+                            let boot_cursor = patches.last().map(PatchPageCursor::from_record);
+                            let existing_ids: std::collections::HashSet<String> =
+                                app.cloud_patches.iter().map(|p| p.id.clone()).collect();
+                            for patch in patches {
+                                if !existing_ids.contains(&patch.id)
+                                    && !app.deleted_patch_ids.contains(&patch.id)
+                                {
+                                    app.cloud_patches.push(patch);
+                                }
+                            }
+                            app.cloud_patches.sort_by(|a, b| {
+                                b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id))
+                            });
+                            if app.cloud_patches_cursor.is_none() {
+                                app.cloud_patches_cursor = boot_cursor;
+                            }
+                            app.cloud_patches_has_more = has_more_patches;
+                            app.loading_more_patches = false;
+                        }
+                        Err(e) => {
+                            if load_err.is_none() {
+                                load_err = Some(e.to_string());
                             }
                         }
                     }
@@ -1787,7 +1815,8 @@ impl GitHedgehogApp {
             cloud_patches_cursor: None,
             cloud_patches_has_more: false,
             loading_more_patches: false,
-            local_store_mutated: false,
+            deleted_workspace_ids: std::collections::HashSet::new(),
+            deleted_patch_ids: std::collections::HashSet::new(),
             expanded_patch_id: None,
             expanded_patch_preview: None,
             patch_preview_request: uuid::Uuid::nil(),
@@ -3484,14 +3513,15 @@ impl GitHedgehogApp {
 
                 if opened_count > 0 {
                     app.commit_context_menu = None;
+                    // Never switch active tab out from under a pending confirmation dialog.
                     if !matches!(app.modal, ModalKind::Confirm { .. }) {
                         app.modal = ModalKind::None;
                         app.suspended_modal = None;
+                        app.active_repo_idx = target_idx;
+                        app.show_new_tab = false;
+                        app.active_main_tab = MainTab::Repository;
+                        app.restore_active_tab_inputs(window, cx);
                     }
-                    app.active_repo_idx = target_idx;
-                    app.show_new_tab = false;
-                    app.active_main_tab = MainTab::Repository;
-                    app.restore_active_tab_inputs(window, cx);
                     app.save_open_repos();
                     let msg = if opened_count > 1 {
                         match app.language {
@@ -3521,7 +3551,7 @@ impl GitHedgehogApp {
                             ),
                             cx,
                         );
-                    } else {
+                    } else if app.modal == ModalKind::None {
                         app.modal = ModalKind::DropNonGitFolder(dir);
                         cx.notify();
                     }
@@ -4048,6 +4078,14 @@ impl GitHedgehogApp {
             (u, None)
         };
         let Some(is_untracked) = untracked_now else {
+            // Never close the built-in editor mid-typing when an external stage/revert clears
+            // working-tree status while unsaved edits exist (prevents unreachable ghost drafts).
+            if repo.diff_mode == DiffViewMode::Editor
+                && repo.drafts.get(&path).is_some_and(|d| d.is_dirty(cx))
+            {
+                repo.invalidate_blame();
+                return;
+            }
             repo.clear_file_selection();
             return;
         };
@@ -4428,7 +4466,7 @@ impl GitHedgehogApp {
             return;
         };
         let path = diff.path.clone();
-        if repo.saving_editor_path.as_deref() == Some(path.as_str()) {
+        if repo.saving_editor_paths.contains(&path) {
             return;
         }
         let Some(draft) = repo.drafts.get(&path) else {
@@ -4437,9 +4475,9 @@ impl GitHedgehogApp {
         let original = draft.original.clone();
         let save_version = draft.edit_version;
         let edited = draft.input.read(cx).value().to_string();
-        // Cancel any in-flight disk reload and guard against concurrent double-saves.
+        // Cancel any in-flight disk reload and guard against concurrent double-saves per path.
         repo.editor_load_request = uuid::Uuid::new_v4();
-        repo.saving_editor_path = Some(path.clone());
+        repo.saving_editor_paths.insert(path.clone());
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
         let untracked = repo.active_diff_untracked;
@@ -4467,10 +4505,8 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.end_busy();
-                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root)
-                    && repo.saving_editor_path.as_deref() == Some(path.as_str())
-                {
-                    repo.saving_editor_path = None;
+                if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                    repo.saving_editor_paths.remove(&path);
                 }
                 let l = app.language;
                 match res {
@@ -4484,15 +4520,16 @@ impl GitHedgehogApp {
                                 draft.saved_version = save_version;
                                 draft.cached_dirty.set(None);
                             }
-                            repo.file_request = uuid::Uuid::new_v4();
-                            repo.loading_file = false;
-                            repo.invalidate_blame();
-                            if let Some(diff) = updated_diff
-                                && repo.active_file_diff.as_ref().is_some_and(|d| d.path == path)
-                                && (!repo.active_diff_staged || !diff.hunks.is_empty())
-                            {
-                                repo.active_diff_staged = false;
-                                repo.set_active_file_diff(Some(diff));
+                            if repo.active_file_diff.as_ref().is_some_and(|d| d.path == path) {
+                                repo.file_request = uuid::Uuid::new_v4();
+                                repo.loading_file = false;
+                                repo.invalidate_blame();
+                                if let Some(diff) = updated_diff
+                                    && (!repo.active_diff_staged || !diff.hunks.is_empty())
+                                {
+                                    repo.active_diff_staged = false;
+                                    repo.set_active_file_diff(Some(diff));
+                                }
                             }
                         }
                         app.refresh_working_tree_by_path(&root, cx);
@@ -4544,6 +4581,9 @@ impl GitHedgehogApp {
         let Some(diff) = repo.active_file_diff.as_ref().filter(|d| !d.is_binary) else {
             return;
         };
+        if repo.saving_editor_paths.contains(&diff.path) {
+            return;
+        }
         let req = uuid::Uuid::new_v4();
         repo.editor_load_request = req;
         let root = repo.engine.repo_path.clone();
@@ -6773,12 +6813,36 @@ impl GitHedgehogApp {
         let msg = self
             .language
             .t("Commit signing settings updated", "커밋 서명 설정을 저장했습니다");
-        self.update_repo_config(
-            &root,
-            msg,
-            move |engine| engine.configure_signing(enabled, &format, key.as_deref()),
-            cx,
-        );
+        let Some(repo) = self.active_repo().filter(|r| r.engine.repo_path == root) else {
+            return;
+        };
+        let engine = repo.engine.clone();
+        self.modal = ModalKind::None;
+        let label = self
+            .language
+            .t("Updating repository settings...", "저장소 설정 변경 중...");
+        self.begin_busy(label, cx);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || engine.configure_signing(enabled, &format, key.as_deref()))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.end_busy();
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(repo) = app.open_repos.iter_mut().find(|r| r.engine.repo_path == root) {
+                            repo.sign_commit = enabled;
+                        }
+                        app.notify_toast(ToastKind::Success, msg, cx);
+                    }
+                    Ok(Err(e)) => app.notify_toast(ToastKind::Error, e.to_string(), cx),
+                    Err(e) => app.notify_toast(ToastKind::Error, e.to_string(), cx),
+                }
+                app.refresh_repo_by_path(&root, cx);
+            });
+        })
+        .detach();
     }
 
     // --- 3-Way Merge Conflict Editor ---
@@ -8379,7 +8443,7 @@ impl GitHedgehogApp {
                 .await;
             let _ = this.update(cx, |app, cx| match res {
                 Ok(Ok(saved)) => {
-                    app.local_store_mutated = true;
+                    app.deleted_workspace_ids.remove(&saved.id);
                     app.workspaces.insert(0, saved);
                     app.notify_toast(
                         ToastKind::Success,
@@ -8589,7 +8653,7 @@ impl GitHedgehogApp {
                 app.end_busy();
                 match res {
                     Ok(Ok(saved)) => {
-                        app.local_store_mutated = true;
+                        app.deleted_patch_ids.remove(&saved.id);
                         app.cloud_patches.insert(0, saved);
                         app.notify_toast(
                             ToastKind::Success,
@@ -8867,8 +8931,8 @@ impl GitHedgehogApp {
                 app.end_busy();
                 match res {
                     Ok(Ok(())) => {
-                        app.local_store_mutated = true;
                         if is_workspace {
+                            app.deleted_workspace_ids.insert(id.clone());
                             app.workspaces.retain(|w| w.id != id);
                             app.notify_toast(
                                 ToastKind::Info,
@@ -8876,6 +8940,7 @@ impl GitHedgehogApp {
                                 cx,
                             );
                         } else {
+                            app.deleted_patch_ids.insert(id.clone());
                             app.cloud_patches.retain(|p| p.id != id);
                             if app.expanded_patch_id.as_deref() == Some(id.as_str()) {
                                 app.expanded_patch_id = None;

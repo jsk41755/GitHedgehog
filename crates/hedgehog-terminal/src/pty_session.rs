@@ -805,9 +805,10 @@ fn default_shell_command() -> CommandBuilder {
     let mut cmd = {
         let shell = std::env::var("SHELL")
             .ok()
+            .map(|s| s.trim().to_string())
             .filter(|s| {
-                let p = std::path::Path::new(s.trim());
-                !s.trim().is_empty() && p.is_absolute() && p.is_file()
+                let p = std::path::Path::new(s);
+                !s.is_empty() && p.is_absolute() && p.is_file()
             })
             .or_else(|| {
                 std::path::Path::new("/bin/bash")
@@ -818,15 +819,35 @@ fn default_shell_command() -> CommandBuilder {
         #[allow(unused_mut)]
         let mut c = CommandBuilder::new(&shell);
         // macOS GUI apps launched from Finder/Dock do not inherit login-shell PATH (`~/.zprofile`
-        // / `brew shellenv`); start zsh/bash as a login shell so Homebrew and user tools work.
+        // / `brew shellenv`); start interactive shells as login shells and enrich PATH ahead of
+        // `/usr/bin` so Homebrew tools work even for non-zsh/bash shells.
         #[cfg(target_os = "macos")]
         {
             let name = std::path::Path::new(&shell)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            if matches!(name, "zsh" | "bash") {
+            if matches!(name, "zsh" | "bash" | "fish" | "tcsh") {
                 c.arg("-l");
+            }
+            let current = std::env::var_os("PATH").unwrap_or_default();
+            let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
+            let mut to_insert = Vec::new();
+            for extra in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+                let p = std::path::PathBuf::from(extra);
+                if p.is_dir() && !entries.iter().any(|e| e == &p) {
+                    to_insert.push(p);
+                }
+            }
+            if !to_insert.is_empty() {
+                let idx = entries
+                    .iter()
+                    .position(|p| p == std::path::Path::new("/usr/bin"))
+                    .unwrap_or(entries.len());
+                entries.splice(idx..idx, to_insert);
+                if let Ok(joined) = std::env::join_paths(entries) {
+                    c.env("PATH", joined);
+                }
             }
         }
         c

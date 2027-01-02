@@ -68,5 +68,9 @@ Source: "..\..\..\dist\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\GitHedgehog"; Filename: "{app}\git-hedgehog.exe"
 Name: "{autodesktop}\GitHedgehog"; Filename: "{app}\git-hedgehog.exe"; Tasks: desktopicon
 
+[Registry]
+; Clean up the obsolete v0.1.0 URL protocol handler during in-place upgrades without creating it on fresh installs.
+Root: HKA; Subkey: "Software\Classes\githedgehog"; Flags: deletekey dontcreatekey
+
 [Run]
 Filename: "{app}\git-hedgehog.exe"; Description: "{cm:LaunchProgram,GitHedgehog}"; Flags: nowait postinstall skipifsilent

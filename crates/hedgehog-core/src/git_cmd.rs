@@ -113,22 +113,29 @@ pub(crate) fn base_command(git_binary: &Path) -> Command {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_enriched_path() -> Option<OsString> {
+pub(crate) fn macos_enriched_path() -> Option<OsString> {
     let current = std::env::var_os("PATH").unwrap_or_default();
     let mut entries: Vec<PathBuf> = std::env::split_paths(&current).collect();
-    let mut changed = false;
+    // Insert missing Homebrew / user-local tool directories AHEAD of `/usr/bin` (so Finder's
+    // minimal `/usr/bin:/bin:/usr/sbin:/sbin` resolves Homebrew before Apple's `/usr/bin` xcrun
+    // shims, while preserving any custom user directories like Nix/MacPorts/asdf already placed
+    // ahead of `/usr/bin`).
+    let mut to_insert: Vec<PathBuf> = Vec::new();
     for extra in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
         let p = PathBuf::from(extra);
         if p.is_dir() && !entries.iter().any(|e| e == &p) {
-            entries.push(p);
-            changed = true;
+            to_insert.push(p);
         }
     }
-    if changed {
-        std::env::join_paths(entries).ok()
-    } else {
-        None
+    if to_insert.is_empty() {
+        return None;
     }
+    let insert_at = entries
+        .iter()
+        .position(|p| p == Path::new("/usr/bin"))
+        .unwrap_or(entries.len());
+    entries.splice(insert_at..insert_at, to_insert);
+    std::env::join_paths(entries).ok()
 }
 
 /// Returns `true` strictly when `git merge-tree --write-tree` is unsupported by the installed

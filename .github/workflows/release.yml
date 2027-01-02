@@ -382,7 +382,13 @@ jobs:
           install -m 0644 PRIVACY.md "${DEB_ROOT}/usr/share/doc/git-hedgehog/PRIVACY.md"
           install -m 0644 dist/THIRD-PARTY-LICENSES.txt "${DEB_ROOT}/usr/share/doc/git-hedgehog/THIRD-PARTY-LICENSES.txt"
           install -m 0644 dist/README.md "${DEB_ROOT}/usr/share/doc/git-hedgehog/README.md"
+          python3 scripts/prepare-release-readme.py --verify-dir "${DEB_ROOT}/usr/share/doc/git-hedgehog"
           INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | cut -f1)"
+          GLIBC_VER="$(ldd --version | head -n1 | grep -oE '[0-9]+\.[0-9]+$' | head -n1)"
+          if [[ -z "${GLIBC_VER}" ]]; then
+            echo "::error::Could not detect build host glibc version for DEBIAN/control"
+            exit 1
+          fi
           cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
           Package: git-hedgehog
           Version: ${{ needs.prepare.outputs.deb_version }}
@@ -391,7 +397,7 @@ jobs:
           Architecture: amd64
           Installed-Size: ${INSTALLED_KB}
           Homepage: https://github.com/jsk41755/GitHedgehog
-          Depends: ca-certificates, git, libx11-6, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libvulkan1, libwayland-client0, libstdc++6, xdg-utils
+          Depends: libc6 (>= ${GLIBC_VER}), ca-certificates, git, libx11-6, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libvulkan1, libwayland-client0, libstdc++6, xdg-utils
           Recommends: mesa-vulkan-drivers, libegl1, libwayland-egl1, libgles2, xdg-desktop-portal, dbus-user-session
           Maintainer: GitHedgehog Contributors <noreply@users.noreply.github.com>
           Description: Ultra-lightweight native Rust & GPUI Git GUI client
@@ -461,8 +467,16 @@ jobs:
           test "$(git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
           # Verify startup resilience even if CA certificates are absent on minimal hosts.
           test "$(SSL_CERT_FILE=/nonexistent/ca.crt SSL_CERT_DIR=/nonexistent git-hedgehog --self-check)" = "git-hedgehog $VERSION self-check ok"
+          test -s /usr/share/doc/git-hedgehog/LICENSE
+          test -s /usr/share/doc/git-hedgehog/NOTICE
           test -s /usr/share/doc/git-hedgehog/PRIVACY.md
+          test -s /usr/share/doc/git-hedgehog/README.md
           test -s /usr/share/doc/git-hedgehog/THIRD-PARTY-LICENSES.txt
+          test -s /usr/share/applications/git-hedgehog.desktop
+          test -s /usr/share/icons/hicolor/512x512/apps/git-hedgehog.png
+          for rec_pkg in mesa-vulkan-drivers libegl1 libwayland-egl1 libgles2 xdg-desktop-portal dbus-user-session; do
+            apt-cache show "$rec_pkg" >/dev/null
+          done
           tar -xzf GitHedgehog-*-x86_64.tar.gz
           test -s ./git-hedgehog-*/PRIVACY.md
           test -s ./git-hedgehog-*/THIRD-PARTY-LICENSES.txt
@@ -535,17 +549,13 @@ jobs:
 
           # Fail loudly on partial signing/notarization secret configurations instead of silently
           # shipping an ad-hoc signed or signed-but-unnotarized .app that Gatekeeper rejects.
-          if [[ (-n "$MACOS_CERT_P12_BASE64" && -z "$MACOS_SIGNING_IDENTITY") || (-z "$MACOS_CERT_P12_BASE64" && -n "$MACOS_SIGNING_IDENTITY") ]]; then
-            echo "::error::Both MACOS_CERT_P12_BASE64 and MACOS_SIGNING_IDENTITY must be set together."
-            exit 1
+          HAS_ANY_MACOS_SECRET="false"
+          if [[ -n "$MACOS_CERT_P12_BASE64" || -n "$MACOS_CERT_PASSWORD" || -n "$MACOS_SIGNING_IDENTITY" || -n "$APPLE_ID" || -n "$APPLE_TEAM_ID" || -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+            HAS_ANY_MACOS_SECRET="true"
           fi
-          HAS_ANY_NOTARY="false"
-          if [[ -n "$APPLE_ID" || -n "$APPLE_TEAM_ID" || -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
-            HAS_ANY_NOTARY="true"
-          fi
-          if [[ "$HAS_ANY_NOTARY" == "true" ]]; then
-            if [[ -z "$MACOS_CERT_P12_BASE64" || -z "$APPLE_ID" || -z "$APPLE_TEAM_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
-              echo "::error::Partial Apple notarization secrets detected. Set MACOS_CERT_P12_BASE64, MACOS_SIGNING_IDENTITY, APPLE_ID, APPLE_TEAM_ID, and APPLE_APP_SPECIFIC_PASSWORD together."
+          if [[ "$HAS_ANY_MACOS_SECRET" == "true" ]]; then
+            if [[ -z "$MACOS_CERT_P12_BASE64" || -z "$MACOS_CERT_PASSWORD" || -z "$MACOS_SIGNING_IDENTITY" || -z "$APPLE_ID" || -z "$APPLE_TEAM_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+              echo "::error::Partial macOS signing/notarization secrets detected. Configure all 6 secrets (MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_SIGNING_IDENTITY, APPLE_ID, APPLE_TEAM_ID, APPLE_APP_SPECIFIC_PASSWORD) together, or leave all unset for ad-hoc builds."
               exit 1
             fi
           fi
@@ -644,8 +654,13 @@ jobs:
               echo "::error::Invalid CFBundleVersion: '$ACTUAL_BUILD' (expected '$BUILD_NUM', max 3 integer segments)"
               exit 1
             fi
+            test -s "$UNPACKED/Contents/Resources/LICENSE"
+            test -s "$UNPACKED/Contents/Resources/NOTICE"
             test -s "$UNPACKED/Contents/Resources/PRIVACY.md"
+            test -s "$UNPACKED/Contents/Resources/README.md"
             test -s "$UNPACKED/Contents/Resources/THIRD-PARTY-LICENSES.txt"
+            test -s "$UNPACKED/Contents/Resources/AppIcon.icns"
+            python3 scripts/prepare-release-readme.py --verify-dir "$UNPACKED/Contents/Resources"
             codesign --verify --deep --strict "$UNPACKED"
             if [[ "$IS_NOTARIZED" == "true" ]]; then
               xcrun stapler validate "$UNPACKED"
@@ -719,6 +734,7 @@ jobs:
       - name: Download all platform release artifacts
         uses: actions/download-artifact@v8
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
@@ -735,19 +751,25 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          if [[ -n "$GPG_PASS" && -z "$GPG_KEY" ]]; then
+            echo "::error::RELEASE_GPG_PASSPHRASE is set without RELEASE_GPG_PRIVATE_KEY."
+            exit 1
+          fi
           pushd release-assets >/dev/null
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+          HAS_GPG_SIGS="false"
           if [[ -n "$GPG_KEY" ]]; then
-            mkdir -p "$HOME/.gnupg"
-            chmod 700 "$HOME/.gnupg"
-            echo "allow-loopback-pinentry" >> "$HOME/.gnupg/gpg-agent.conf"
-            gpgconf --kill gpg-agent || true
+            # Isolate imported GPG private key and gpg-agent inside an ephemeral GNUPGHOME wiped
+            # completely before the third-party GitHub Release action runs.
+            export GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/gnupg.XXXXXX")"
+            chmod 700 "$GNUPGHOME"
+            echo "allow-loopback-pinentry" > "$GNUPGHOME/gpg-agent.conf"
             KEY_FILE="$(mktemp "$RUNNER_TEMP/gpg-key.XXXXXX")"
             PASS_FILE="$(mktemp "$RUNNER_TEMP/gpg-pass.XXXXXX")"
             chmod 600 "$KEY_FILE" "$PASS_FILE"
-            trap 'rm -f "$KEY_FILE" "$PASS_FILE"' EXIT
+            trap 'gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME" "$KEY_FILE" "$PASS_FILE"' EXIT
             printf '%s\n' "$GPG_KEY" > "$KEY_FILE"
             if [[ -n "$GPG_PASS" ]]; then
               printf '%s' "$GPG_PASS" > "$PASS_FILE"
@@ -767,6 +789,7 @@ jobs:
             for f in *.deb *.tar.gz; do
               sign_file "$f"
             done
+            HAS_GPG_SIGS="true"
           fi
           popd >/dev/null
 
@@ -782,8 +805,8 @@ jobs:
           | Platform | Architecture | Package |
           | :--- | :--- | :--- |
           | **Windows 10 / 11** | \`x86_64\` | \`GitHedgehog-${VER}-windows-x86_64-setup.exe\` |
-          | **Ubuntu 24.04 LTS** | \`x86_64\` | \`git-hedgehog_${CLEAN_VER}_ubuntu-24.04_amd64.deb\` / \`.tar.gz\` |
-          | **Ubuntu 22.04 LTS** | \`x86_64\` | \`git-hedgehog_${CLEAN_VER}_ubuntu-22.04_amd64.deb\` / \`.tar.gz\` |
+          | **Ubuntu 24.04 LTS** | \`x86_64\` | \`git-hedgehog_${CLEAN_VER}_ubuntu-24.04_amd64.deb\` / \`GitHedgehog-${VER}-ubuntu-24.04-x86_64.tar.gz\` |
+          | **Ubuntu 22.04 LTS** | \`x86_64\` | \`git-hedgehog_${CLEAN_VER}_ubuntu-22.04_amd64.deb\` / \`GitHedgehog-${VER}-ubuntu-22.04-x86_64.tar.gz\` |
           | **macOS (Apple Silicon)** | \`arm64\` | \`GitHedgehog-${VER}-macos-arm64.zip\` |
           | **macOS (Intel)** | \`x86_64\` | \`GitHedgehog-${VER}-macos-x86_64.zip\` |
           EOF
@@ -826,6 +849,16 @@ jobs:
           gh attestation verify <downloaded-file> --repo ${REPO}
           \`\`\`
           EOF
+
+          if [[ "$HAS_GPG_SIGS" == "true" ]]; then
+            cat >> "$NOTES_FILE" <<'EOF'
+
+          ```bash
+          # Detached GPG signature verification (after importing the maintainer's public key)
+          gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
+          ```
+          EOF
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3

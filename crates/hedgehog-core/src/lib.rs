@@ -3447,6 +3447,17 @@ mod integration_tests {
             "colliding file `dir` must not be staged: {:?}",
             st.staged
         );
+        // `merge_abort()` must refuse to silently delete the colliding untracked file `dir`
+        // while restoring unmerged `dir/sub.txt`, then succeed once `dir` is removed.
+        let abort_err = engine
+            .merge_abort()
+            .expect_err("merge_abort must refuse to overwrite colliding untracked file `dir`");
+        assert!(abort_err.to_string().contains("dir"), "got: {abort_err}");
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("dir")).unwrap(),
+            "colliding file\n"
+        );
+        std::fs::remove_file(engine.repo_path.join("dir")).unwrap();
         engine.merge_abort().unwrap();
 
         // Case 2: `item` is UD-conflicted while file `item` is replaced by directory `item/child.txt`.
@@ -3475,6 +3486,17 @@ mod integration_tests {
         let st2 = engine.working_tree_status().unwrap();
         assert!(st2.staged.iter().any(|f| f.path == "clean2.txt"));
         assert!(!st2.staged.iter().any(|f| f.path == "item/child.txt"));
+        let abort_err2 = engine
+            .merge_abort()
+            .expect_err("merge_abort must refuse to overwrite colliding untracked `item/child.txt`");
+        assert!(
+            abort_err2.to_string().contains("item/child.txt"),
+            "got: {abort_err2}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("item/child.txt")).unwrap(),
+            "descendant\n"
+        );
         std::fs::remove_dir_all(engine.repo_path.join("item")).unwrap();
         engine.merge_abort().unwrap();
 
@@ -4213,6 +4235,48 @@ mod integration_tests {
         std::fs::remove_file(repo.repo_path.join("gone.env")).unwrap();
         repo.merge_abort().unwrap();
         assert_eq!(repo.detect_repo_state(), RepoState::Clean);
+
+        // 5. `reset --hard HEAD` must protect ignored files at staged-deletion paths AND inside a
+        //    directory that replaced a tracked regular file (`foo` -> `foo/secret.env`).
+        std::fs::write(repo.repo_path.join("foo"), "regular-tracked-file\n").unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("track regular file foo", false, false).unwrap();
+
+        std::fs::remove_file(repo.repo_path.join("foo")).unwrap();
+        repo.stage_file("foo").unwrap();
+        std::fs::create_dir_all(repo.repo_path.join("foo")).unwrap();
+        std::fs::write(repo.repo_path.join("foo/secret.env"), "NESTED_LOCAL_SECRET\n").unwrap();
+        let err = repo
+            .reset("HEAD", ResetMode::Hard)
+            .expect_err("reset --hard HEAD must scan directory foo/ replacing tracked file foo");
+        assert!(err.to_string().contains("foo/secret.env"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(repo.repo_path.join("foo/secret.env")).unwrap(),
+            "NESTED_LOCAL_SECRET\n"
+        );
+
+        // Even WITHOUT staging the deletion of regular file `foo`, a tracked regular file replaced
+        // on disk by directory `foo/secret.env` must NOT be mistaken for a `160000` gitlink when
+        // resetting to another commit that writes `foo`!
+        repo.unstage_file("foo").unwrap();
+        std::fs::remove_dir_all(repo.repo_path.join("foo")).unwrap();
+        std::fs::write(repo.repo_path.join("foo"), "regular-tracked-file-v2\n").unwrap();
+        repo.stage_file("foo").unwrap();
+        repo.commit("update regular file foo", false, false).unwrap();
+        let prev = repo.run_git(&["rev-parse", "HEAD~1"]).unwrap().trim().to_string();
+        std::fs::remove_file(repo.repo_path.join("foo")).unwrap();
+        std::fs::create_dir_all(repo.repo_path.join("foo")).unwrap();
+        std::fs::write(repo.repo_path.join("foo/secret.env"), "NESTED_LOCAL_SECRET\n").unwrap();
+        let err = repo
+            .reset(&prev, ResetMode::Hard)
+            .expect_err("hard reset must not treat tracked regular file foo as a gitlink directory");
+        assert!(err.to_string().contains("foo/secret.env"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(repo.repo_path.join("foo/secret.env")).unwrap(),
+            "NESTED_LOCAL_SECRET\n"
+        );
+        std::fs::remove_dir_all(repo.repo_path.join("foo")).unwrap();
+        repo.reset("HEAD", ResetMode::Hard).unwrap();
 
         let _ = std::fs::remove_dir_all(&repo.repo_path);
     }

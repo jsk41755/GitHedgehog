@@ -99,29 +99,34 @@ impl GitFlow {
     }
 
     pub fn read_config(engine: &GitEngine) -> GitFlowConfig {
+        Self::read_config_checked(engine).unwrap_or_default()
+    }
+
+    fn read_config_checked(engine: &GitEngine) -> Result<GitFlowConfig> {
         let mut cfg = GitFlowConfig::default();
-        if let Ok(Some(out)) = engine
+        if let Some(raw) = engine
             .git_cmd()
             .profile(GitExecProfile::RawConfig)
-            .args(["config", "--get-regexp", "^gitflow\\."])
-            .run_optional_exit0_or_1()
+            .args(["config", "--null", "--get-regexp", "^gitflow\\."])
+            .run_optional_exit0_or_1()?
         {
-            for line in out.lines() {
-                if let Some((key, val)) = line.split_once(' ') {
-                    let v = val.trim();
-                    match key {
-                        "gitflow.branch.master" if !v.is_empty() => cfg.master_branch = v.to_string(),
-                        "gitflow.branch.develop" if !v.is_empty() => cfg.develop_branch = v.to_string(),
-                        "gitflow.prefix.feature" => cfg.feature_prefix = v.to_string(),
-                        "gitflow.prefix.release" => cfg.release_prefix = v.to_string(),
-                        "gitflow.prefix.hotfix" => cfg.hotfix_prefix = v.to_string(),
-                        "gitflow.prefix.versiontag" => cfg.version_tag_prefix = v.to_string(),
-                        _ => {}
-                    }
+            for rec in raw.split('\0').filter(|r| !r.is_empty()) {
+                let Some((key, val)) = rec.split_once('\n') else {
+                    continue;
+                };
+                let v = val.trim();
+                match key {
+                    "gitflow.branch.master" if !v.is_empty() => cfg.master_branch = v.to_string(),
+                    "gitflow.branch.develop" if !v.is_empty() => cfg.develop_branch = v.to_string(),
+                    "gitflow.prefix.feature" => cfg.feature_prefix = v.to_string(),
+                    "gitflow.prefix.release" => cfg.release_prefix = v.to_string(),
+                    "gitflow.prefix.hotfix" => cfg.hotfix_prefix = v.to_string(),
+                    "gitflow.prefix.versiontag" => cfg.version_tag_prefix = v.to_string(),
+                    _ => {}
                 }
             }
         }
-        cfg
+        Ok(cfg)
     }
 
     pub fn start_feature(engine: &GitEngine, name: &str) -> Result<String> {
@@ -130,7 +135,7 @@ impl GitFlow {
                 "Finish or abort the current Git operation first".into(),
             ));
         }
-        let cfg = Self::read_config(engine);
+        let cfg = Self::read_config_checked(engine)?;
         let clean = strip_prefix_trimmed(name, &cfg.feature_prefix);
         if clean.is_empty() {
             return Err(HedgehogError::InvalidOperation(
@@ -155,7 +160,7 @@ impl GitFlow {
         delete_branch: bool,
     ) -> Result<GitFlowFinishOutcome> {
         ensure_clean_worktree(engine)?;
-        let cfg = Self::read_config(engine);
+        let cfg = Self::read_config_checked(engine)?;
         let clean = strip_prefix_trimmed(name, &cfg.feature_prefix);
         if clean.is_empty() {
             return Err(HedgehogError::InvalidOperation(
@@ -205,7 +210,7 @@ impl GitFlow {
                 "Finish or abort the current Git operation first".into(),
             ));
         }
-        let cfg = Self::read_config(engine);
+        let cfg = Self::read_config_checked(engine)?;
         let clean = strip_prefix_trimmed(version, &cfg.release_prefix);
         if clean.is_empty() {
             return Err(HedgehogError::InvalidOperation(
@@ -226,7 +231,7 @@ impl GitFlow {
 
     pub fn finish_release(engine: &GitEngine, version: &str) -> Result<GitFlowFinishOutcome> {
         ensure_clean_worktree(engine)?;
-        let cfg = Self::read_config(engine);
+        let cfg = Self::read_config_checked(engine)?;
         let clean = strip_prefix_trimmed(version, &cfg.release_prefix);
         if clean.is_empty() {
             return Err(HedgehogError::InvalidOperation(
@@ -287,7 +292,7 @@ impl GitFlow {
                 "Finish or abort the current Git operation first".into(),
             ));
         }
-        let cfg = Self::read_config(engine);
+        let cfg = Self::read_config_checked(engine)?;
         let clean = strip_prefix_trimmed(version, &cfg.hotfix_prefix);
         if clean.is_empty() {
             return Err(HedgehogError::InvalidOperation(
@@ -308,7 +313,7 @@ impl GitFlow {
 
     pub fn finish_hotfix(engine: &GitEngine, version: &str) -> Result<GitFlowFinishOutcome> {
         ensure_clean_worktree(engine)?;
-        let cfg = Self::read_config(engine);
+        let cfg = Self::read_config_checked(engine)?;
         let clean = strip_prefix_trimmed(version, &cfg.hotfix_prefix);
         if clean.is_empty() {
             return Err(HedgehogError::InvalidOperation(
