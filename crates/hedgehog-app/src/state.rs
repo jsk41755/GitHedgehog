@@ -5,9 +5,9 @@ use gpui_kit::*;
 use hedgehog_auth::{CloudPatchRecord, LOCAL_USER_ID, LocalStore, PatchPageCursor, WorkspaceRecord};
 use hedgehog_core::merge::load_conflict_file;
 use hedgehog_core::rebase::{
-    current_head_ref_and_oid, execute_interactive_rebase_for_head, plan_interactive_rebase,
-    rebase_abort_discarding_edits, rebase_continue, rebase_skip_discarding_edits,
-    unrelated_rebase_dirty_files,
+    RebaseDirtySnapshot, current_head_ref_and_oid, execute_interactive_rebase_for_head,
+    plan_interactive_rebase, rebase_abort_with_confirmed_snapshot, rebase_continue,
+    rebase_skip_with_confirmed_snapshot, unrelated_rebase_dirty_snapshot,
 };
 use hedgehog_core::{
     BlameLine, CommitNode, ConflictChoice, ConflictFile, FileDiff, GitEngine, GitFlow, GitFlowConfig, GitRef,
@@ -62,6 +62,7 @@ pub enum DestructiveAction {
         path: String,
         index: usize,
         request: uuid::Uuid,
+        diff: Box<FileDiff>,
     },
     HardReset {
         oid: String,
@@ -98,10 +99,10 @@ pub enum DestructiveAction {
         file_count: usize,
     },
     RebaseSkip {
-        dirty_files: Vec<String>,
+        snapshot: RebaseDirtySnapshot,
     },
     RebaseAbort {
-        dirty_files: Vec<String>,
+        snapshot: RebaseDirtySnapshot,
     },
     InitGitFlow,
 }
@@ -608,6 +609,52 @@ fn conflict_has_unsaved_edits(cf: &ConflictFile) -> bool {
                 if h.choice != hedgehog_core::ConflictChoice::Unresolved
         )
     })
+}
+
+/// Reconciles a previously saved conflict draft with the live file read from disk when reopening
+/// a conflict file, returning `(chosen_conflict, disk_changed_while_preserving_draft)`.
+/// Never silently discards unsaved conflict resolutions when an external edit modified the file
+/// on disk (or removed its conflict markers).
+fn reconcile_reopened_conflict_draft(
+    saved_draft: Option<ConflictFile>,
+    fresh_res: hedgehog_core::Result<ConflictFile>,
+) -> hedgehog_core::Result<(ConflictFile, bool)> {
+    match (saved_draft, fresh_res) {
+        (Some(draft), Ok(fresh)) => {
+            if draft.original_content() == fresh.original_content() {
+                Ok((draft, false))
+            } else if conflict_has_unsaved_edits(&draft) {
+                Ok((draft, true))
+            } else {
+                Ok((fresh, false))
+            }
+        }
+        (Some(draft), Err(_)) if conflict_has_unsaved_edits(&draft) => Ok((draft, true)),
+        (_, fresh_res) => fresh_res.map(|cf| (cf, false)),
+    }
+}
+
+/// Prunes clean/unmodified conflict state when a background refresh reports no active conflicts,
+/// returning `true` if `active_conflict` was cleared. Preserves all unsaved conflict drafts.
+fn prune_clean_conflict_state(
+    is_clean: bool,
+    has_conflicts: bool,
+    active_conflict: &mut Option<ConflictFile>,
+    conflict_drafts: &mut std::collections::HashMap<String, ConflictFile>,
+) -> bool {
+    if !is_clean || has_conflicts {
+        return false;
+    }
+    conflict_drafts.retain(|_, cf| conflict_has_unsaved_edits(cf));
+    if active_conflict
+        .as_ref()
+        .is_some_and(|cf| !conflict_has_unsaved_edits(cf))
+    {
+        *active_conflict = None;
+        true
+    } else {
+        false
+    }
 }
 
 struct ApplyRefreshOutcome {
@@ -1141,6 +1188,23 @@ impl OpenRepoTab {
         );
     }
 
+    /// Prunes clean/unmodified conflict editor state after a background refresh reports no active
+    /// repository conflicts, while preserving any unsaved conflict resolution drafts so external
+    /// filesystem/Git changes never silently discard in-progress manual conflict resolutions.
+    fn prune_clean_conflicts_after_refresh(&mut self) {
+        if prune_clean_conflict_state(
+            self.summary.state == hedgehog_core::RepoState::Clean,
+            self.status.has_conflicts(),
+            &mut self.active_conflict,
+            &mut self.conflict_drafts,
+        ) {
+            self.conflict_output_lines = Arc::new(Vec::new());
+            if self.workspace_view == WorkspaceView::MergeConflict {
+                self.workspace_view = WorkspaceView::FileStatus;
+            }
+        }
+    }
+
     fn apply_refresh_snapshot(
         &mut self,
         snap: RefreshSnapshot,
@@ -1190,14 +1254,7 @@ impl OpenRepoTab {
         if let Some(hk) = snap.hooks {
             self.hooks = hk;
         }
-        if self.summary.state == hedgehog_core::RepoState::Clean && !self.status.has_conflicts() {
-            self.active_conflict = None;
-            self.conflict_drafts.clear();
-            self.conflict_output_lines = Arc::new(Vec::new());
-            if self.workspace_view == WorkspaceView::MergeConflict {
-                self.workspace_view = WorkspaceView::FileStatus;
-            }
-        }
+        self.prune_clean_conflicts_after_refresh();
         let mut old_commits = None;
         let mut reload_selected_diff = false;
         if let Some(c) = snap.commits {
@@ -3617,16 +3674,7 @@ impl GitHedgehogApp {
                                 repo.amend_target = None;
                             }
                         }
-                        if repo.summary.state == hedgehog_core::RepoState::Clean
-                            && !repo.status.has_conflicts()
-                        {
-                            repo.active_conflict = None;
-                            repo.conflict_drafts.clear();
-                            repo.conflict_output_lines = Arc::new(Vec::new());
-                            if repo.workspace_view == WorkspaceView::MergeConflict {
-                                repo.workspace_view = WorkspaceView::FileStatus;
-                            }
-                        }
+                        repo.prune_clean_conflicts_after_refresh();
                         if !head_changed
                             && let Some(ref w) = repo.watcher
                             && let Some(seq) = watched_seq
@@ -3643,6 +3691,19 @@ impl GitHedgehogApp {
                         }
                         app.reconcile_open_working_diff_for(&root_owned, cx);
                         cx.notify();
+                    }
+                });
+            } else {
+                // Transient working-tree status refresh failure (e.g. `.git/index.lock` held by an
+                // external Git process): schedule an automatic watcher retry instead of staying stale.
+                let _ = this.update(cx, |app, _| {
+                    if let Some(repo) = app
+                        .open_repos
+                        .iter()
+                        .find(|r| r.engine.repo_path == root_owned && r.status_request == status_req)
+                        && let Some(ref w) = repo.watcher
+                    {
+                        w.mark_refresh_failed();
                     }
                 });
             }
@@ -3739,6 +3800,14 @@ impl GitHedgehogApp {
                         }
                         app.reconcile_open_working_diff_for(&repo_path, cx);
                         cx.notify();
+                    }
+                });
+            } else {
+                let _ = this.update(cx, |app, _| {
+                    if let Some(repo) = app.open_repos.iter().find(|r| r.refresh_request == request)
+                        && let Some(ref w) = repo.watcher
+                    {
+                        w.mark_refresh_failed();
                     }
                 });
             }
@@ -3879,10 +3948,15 @@ impl GitHedgehogApp {
                         }
                         app.reconcile_open_working_diff_for(&repo_path, cx);
                     }
-                } else if let Err(e) = result
-                    && app.active_repo().is_some_and(|r| r.refresh_request == request)
-                {
-                    app.notify_toast(ToastKind::Error, format!("Refresh failed: {e}"), cx);
+                } else if let Err(e) = result {
+                    if let Some(repo) = app.open_repos.iter().find(|r| r.refresh_request == request)
+                        && let Some(ref w) = repo.watcher
+                    {
+                        w.mark_refresh_failed();
+                    }
+                    if app.active_repo().is_some_and(|r| r.refresh_request == request) {
+                        app.notify_toast(ToastKind::Error, format!("Refresh failed: {e}"), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -4661,21 +4735,30 @@ impl GitHedgehogApp {
                 self.run_remove_worktree(root, path, force, cx)
             }
             DestructiveAction::InitGitFlow => self.gitflow_init(cx),
-            DestructiveAction::RebaseSkip { .. } => {
+            DestructiveAction::RebaseSkip { snapshot } => {
                 let engine = repo.engine.clone();
-                self.run_rebase(move || rebase_skip_discarding_edits(&engine), cx);
+                self.run_rebase(
+                    move || rebase_skip_with_confirmed_snapshot(&engine, &snapshot),
+                    cx,
+                );
             }
-            DestructiveAction::RebaseAbort { .. } => {
+            DestructiveAction::RebaseAbort { snapshot } => {
                 let engine = repo.engine.clone();
-                self.run_rebase(move || rebase_abort_discarding_edits(&engine), cx);
+                self.run_rebase(
+                    move || rebase_abort_with_confirmed_snapshot(&engine, &snapshot),
+                    cx,
+                );
             }
             DestructiveAction::Discard { path, untracked } => self.run_discard(&path, untracked, cx),
-            DestructiveAction::Hunk { path, index, request } => {
-                if request == repo.file_request
-                    && !repo.active_diff_staged
-                    && repo.active_file_diff.as_ref().is_some_and(|d| d.path == path)
+            DestructiveAction::Hunk {
+                path,
+                index,
+                request,
+                diff,
+            } => {
+                if !repo.active_diff_staged && repo.active_file_diff.as_ref().is_some_and(|d| d.path == path)
                 {
-                    self.run_discard_hunk(index, cx);
+                    self.run_discard_hunk(*diff, index, request, cx);
                 }
             }
         }
@@ -4806,7 +4889,7 @@ impl GitHedgehogApp {
 
     pub fn discard_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else { return };
-        let Some(diff) = repo.active_file_diff.as_ref() else {
+        let Some(diff) = repo.active_file_diff.clone() else {
             return;
         };
         self.ask_confirmation(
@@ -4814,21 +4897,18 @@ impl GitHedgehogApp {
                 path: diff.path.clone(),
                 index: hunk_idx,
                 request: repo.file_request,
+                diff: Box::new(diff),
             },
             cx,
         );
     }
 
-    fn run_discard_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
+    fn run_discard_hunk(&mut self, diff: FileDiff, hunk_idx: usize, req: uuid::Uuid, cx: &mut Context<Self>) {
         let Some(repo) = self.active_repo() else {
-            return;
-        };
-        let Some(diff) = repo.active_file_diff.clone() else {
             return;
         };
         let engine = repo.engine.clone();
         let root = repo.engine.repo_path.clone();
-        let req = repo.file_request;
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
@@ -6632,17 +6712,12 @@ impl GitHedgehogApp {
             let root_read = repo_root.clone();
             let res = rt
                 .spawn_blocking(move || {
-                    let fresh = load_conflict_file(&root_read, &path_owned)?;
-                    // Reuse unsaved in-memory resolutions as long as the file on disk has not changed.
-                    let chosen = match saved_draft {
-                        Some(draft) if draft.original_content() == fresh.original_content() => draft,
-                        _ => fresh,
-                    };
-                    Ok::<ConflictFile, hedgehog_core::HedgehogError>(chosen)
+                    let fresh_res = load_conflict_file(&root_read, &path_owned);
+                    reconcile_reopened_conflict_draft(saved_draft, fresh_res)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| match res {
-                Ok(Ok(cf)) => {
+                Ok(Ok((cf, disk_changed))) => {
                     if let Some(repo) = app
                         .open_repos
                         .iter_mut()
@@ -6652,6 +6727,16 @@ impl GitHedgehogApp {
                         repo.active_conflict = Some(cf);
                         repo.rebuild_conflict_preview();
                         repo.workspace_view = WorkspaceView::MergeConflict;
+                    }
+                    if disk_changed {
+                        app.notify_toast(
+                            ToastKind::Info,
+                            app.language.t(
+                                "File changed on disk; your unsaved conflict draft was preserved. Use Reload to discard draft and load disk changes.",
+                                "디스크의 파일이 외부에서 변경되었지만 저장하지 않은 충돌 해결 초안을 유지했습니다. 디스크 내용으로 교체하려면 다시 불러오기를 누르세요.",
+                            ),
+                            cx,
+                        );
                     }
                     cx.notify();
                 }
@@ -6665,6 +6750,57 @@ impl GitHedgehogApp {
                     }
                 }
                 Err(e) => app.notify_toast(ToastKind::Error, format!("Conflict task error: {e}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Explicitly discards any unsaved conflict resolution draft for the currently open conflict
+    /// file and reloads it fresh from disk (or returns to File Status if conflict markers are gone).
+    pub fn reload_active_conflict_from_disk(&mut self, cx: &mut Context<Self>) {
+        let Some((repo_root, path, req_id)) = self.active_repo_mut().and_then(|repo| {
+            let path = repo.active_conflict.as_ref()?.path.clone();
+            let req_id = uuid::Uuid::new_v4();
+            repo.conflict_request = req_id;
+            Some((repo.engine.repo_path.clone(), path, req_id))
+        }) else {
+            return;
+        };
+        let path_for_apply = path.clone();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let root_read = repo_root.clone();
+            let res = rt
+                .spawn_blocking(move || load_conflict_file(&root_read, &path))
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(cf)) => {
+                    if let Some(repo) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == repo_root && r.conflict_request == req_id)
+                    {
+                        repo.conflict_drafts.remove(&path_for_apply);
+                        repo.active_conflict = Some(cf);
+                        repo.rebuild_conflict_preview();
+                    }
+                    cx.notify();
+                }
+                Ok(Err(e)) => {
+                    if let Some(repo) = app
+                        .open_repos
+                        .iter_mut()
+                        .find(|r| r.engine.repo_path == repo_root && r.conflict_request == req_id)
+                    {
+                        repo.conflict_drafts.remove(&path_for_apply);
+                        repo.active_conflict = None;
+                        repo.conflict_output_lines = Arc::new(Vec::new());
+                        repo.workspace_view = WorkspaceView::FileStatus;
+                    }
+                    app.notify_toast(ToastKind::Info, format!("Conflict draft discarded: {e}"), cx);
+                    cx.notify();
+                }
+                Err(e) => app.notify_toast(ToastKind::Error, format!("Conflict reload error: {e}"), cx),
             });
         })
         .detach();
@@ -6903,12 +7039,12 @@ impl GitHedgehogApp {
         let is_skip = action == "skip";
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
-            let dirty_res = rt
-                .spawn_blocking(move || unrelated_rebase_dirty_files(&engine))
+            let snapshot_res = rt
+                .spawn_blocking(move || unrelated_rebase_dirty_snapshot(&engine))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                let dirty_files = match dirty_res {
-                    Ok(Ok(files)) => files,
+                let snapshot = match snapshot_res {
+                    Ok(Ok(snap)) => snap,
                     Ok(Err(e)) => {
                         app.notify_toast(
                             ToastKind::Error,
@@ -6924,9 +7060,9 @@ impl GitHedgehogApp {
                 };
                 if app.active_repo().is_some_and(|r| r.engine.repo_path == root) {
                     let confirm_action = if is_skip {
-                        DestructiveAction::RebaseSkip { dirty_files }
+                        DestructiveAction::RebaseSkip { snapshot }
                     } else {
-                        DestructiveAction::RebaseAbort { dirty_files }
+                        DestructiveAction::RebaseAbort { snapshot }
                     };
                     app.ask_confirmation(confirm_action, cx);
                 }
@@ -9443,5 +9579,59 @@ mod tests {
             &same_head,
             &moved_head,
         ));
+    }
+
+    #[test]
+    fn unsaved_conflict_drafts_survive_external_disk_changes_and_clean_refreshes() {
+        use super::{prune_clean_conflict_state, reconcile_reopened_conflict_draft};
+        use hedgehog_core::merge::parse_conflict_file;
+        use hedgehog_core::{ConflictChoice, HedgehogError};
+
+        let conflict_src = "head\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feat\ntail\n";
+        let changed_src = "head-edited\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feat\ntail\n";
+
+        let mut draft = parse_conflict_file("a.txt", conflict_src);
+        draft.set_choice(0, ConflictChoice::Custom, Some("my manual resolution".into()));
+        let untouched = parse_conflict_file("b.txt", conflict_src);
+
+        // 1. Background clean refresh MUST preserve unsaved active conflict & background drafts,
+        //    while pruning unmodified conflict entries.
+        let mut active = Some(draft.clone());
+        let mut drafts = std::collections::HashMap::new();
+        drafts.insert("a.txt".into(), draft.clone());
+        drafts.insert("b.txt".into(), untouched.clone());
+
+        assert!(!prune_clean_conflict_state(true, false, &mut active, &mut drafts));
+        assert!(active.is_some(), "unsaved active conflict must be preserved");
+        assert!(
+            drafts.contains_key("a.txt"),
+            "unsaved background draft must be preserved"
+        );
+        assert!(!drafts.contains_key("b.txt"), "unmodified draft should be pruned");
+
+        let mut untouched_active = Some(untouched);
+        assert!(prune_clean_conflict_state(
+            true,
+            false,
+            &mut untouched_active,
+            &mut drafts
+        ));
+        assert!(untouched_active.is_none());
+
+        // 2. Reopening a conflict file whose disk content changed externally MUST keep the unsaved
+        //    draft and report `disk_changed = true`.
+        let fresh_changed = parse_conflict_file("a.txt", changed_src);
+        let (chosen, disk_changed) =
+            reconcile_reopened_conflict_draft(Some(draft.clone()), Ok(fresh_changed)).unwrap();
+        assert!(disk_changed);
+        assert_eq!(chosen.render_output(), "head\nmy manual resolution\ntail\n");
+
+        // 3. Even if an external tool removed all conflict markers (`load_conflict_file` returns Err),
+        //    the unsaved draft MUST still be preserved.
+        let (chosen_err, disk_changed_err) =
+            reconcile_reopened_conflict_draft(Some(draft), Err(HedgehogError::Conflict("no markers".into())))
+                .unwrap();
+        assert!(disk_changed_err);
+        assert_eq!(chosen_err.render_output(), "head\nmy manual resolution\ntail\n");
     }
 }

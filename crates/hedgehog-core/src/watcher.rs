@@ -17,12 +17,22 @@ const LINUX_WATCH_RECLAIM_INTERVAL: Duration = Duration::from_secs(30);
 
 const INDEX_RELOAD_BASE_BACKOFF_MS: u64 = 500;
 const INDEX_RELOAD_MAX_BACKOFF_MS: u64 = 15_000;
+const REFRESH_RETRY_BASE_BACKOFF_MS: u64 = 1_500;
+const REFRESH_RETRY_MAX_BACKOFF_MS: u64 = 15_000;
 
 fn index_reload_backoff_for_failure(consecutive_failures: u32) -> Duration {
     let shift = consecutive_failures.saturating_sub(1).min(5);
     let ms = INDEX_RELOAD_BASE_BACKOFF_MS
         .saturating_mul(1u64 << shift)
         .min(INDEX_RELOAD_MAX_BACKOFF_MS);
+    Duration::from_millis(ms)
+}
+
+fn refresh_retry_backoff_for_failure(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let ms = REFRESH_RETRY_BASE_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(REFRESH_RETRY_MAX_BACKOFF_MS);
     Duration::from_millis(ms)
 }
 
@@ -191,6 +201,9 @@ pub struct RepoWatcher {
     meta_seq: Arc<AtomicU64>,
     acked_meta_seq: AtomicU64,
     last_fired: Mutex<Instant>,
+    refresh_retry_pending: AtomicBool,
+    refresh_retry_failures: AtomicU32,
+    refresh_retry_after: Mutex<Option<Instant>>,
     #[cfg(target_os = "linux")]
     pending_new_dirs: Arc<Mutex<HashSet<PathBuf>>>,
     #[cfg(target_os = "linux")]
@@ -780,6 +793,9 @@ impl RepoWatcher {
             meta_seq,
             acked_meta_seq: AtomicU64::new(0),
             last_fired: Mutex::new(Instant::now()),
+            refresh_retry_pending: AtomicBool::new(false),
+            refresh_retry_failures: AtomicU32::new(0),
+            refresh_retry_after: Mutex::new(None),
             #[cfg(target_os = "linux")]
             pending_new_dirs,
             #[cfg(target_os = "linux")]
@@ -810,8 +826,37 @@ impl RepoWatcher {
         }
     }
 
-    /// Acknowledges all FS events (including `.git/HEAD` / ref changes) up to `seq`.
+    fn clear_refresh_retry(&self) {
+        self.refresh_retry_pending.store(false, Ordering::Release);
+        self.refresh_retry_failures.store(0, Ordering::Release);
+        if let Ok(mut deadline) = self.refresh_retry_after.lock() {
+            *deadline = None;
+        }
+    }
+
+    /// Schedules an automatic refresh retry after a transient status/snapshot refresh failure
+    /// (e.g. `.git/index.lock` held by an external Git process) with bounded exponential backoff,
+    /// because `poll_changed()` already consumed the triggering FS sequence number.
+    pub fn mark_refresh_failed(&self) {
+        let failures = self
+            .refresh_retry_failures
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let delay = refresh_retry_backoff_for_failure(failures);
+        self.schedule_refresh_retry_after(delay);
+    }
+
+    fn schedule_refresh_retry_after(&self, delay: Duration) {
+        if let Ok(mut deadline) = self.refresh_retry_after.lock() {
+            *deadline = Some(Instant::now() + delay);
+        }
+        self.refresh_retry_pending.store(true, Ordering::Release);
+    }
+
+    /// Acknowledges all FS events (including `.git/HEAD` / ref changes) up to `seq` and clears
+    /// any pending refresh-failure retry backoff.
     pub fn clear_up_to(&self, seq: WatcherSeq) {
+        self.clear_refresh_retry();
         self.acked_seq.fetch_max(seq.change, Ordering::AcqRel);
         self.acked_meta_seq.fetch_max(seq.meta, Ordering::AcqRel);
         if self.change_seq.load(Ordering::Acquire) <= seq.change
@@ -826,6 +871,7 @@ impl RepoWatcher {
     /// pending `.git/HEAD` or ref metadata changes so a fast Stage/Unstage refresh can never
     /// swallow an external branch checkout or commit.
     pub fn clear_worktree_up_to(&self, seq: WatcherSeq) {
+        self.clear_refresh_retry();
         self.acked_seq.fetch_max(seq.change, Ordering::AcqRel);
         let meta_pending =
             self.meta_seq.load(Ordering::Acquire) > self.acked_meta_seq.load(Ordering::Acquire);
@@ -843,9 +889,8 @@ impl RepoWatcher {
     }
 
     /// Returns `true` if at least one relevant FS mutation occurred after the last acknowledged
-    /// sequence and the cooldown elapsed. Never runs synchronous Git subprocesses on the caller
-    /// (UI) thread: `.git/index` reloads are dispatched asynchronously and coalesced in the
-    /// background so `poll_changed` stays strictly O(1) even in 100k-file repositories.
+    /// sequence and the cooldown elapsed, OR if a previous refresh failed and its retry backoff
+    /// deadline has elapsed. Never runs synchronous Git subprocesses on the caller (UI) thread.
     pub fn poll_changed(&self) -> bool {
         spawn_index_reload_if_needed(
             &self.repo_path,
@@ -884,18 +929,42 @@ impl RepoWatcher {
         let acked = self.acked_seq.load(Ordering::Acquire);
         let cur_meta = self.meta_seq.load(Ordering::Acquire);
         let acked_meta = self.acked_meta_seq.load(Ordering::Acquire);
-        if cur <= acked && cur_meta <= acked_meta {
-            return false;
-        }
-        if let Ok(mut last) = self.last_fired.lock() {
-            if last.elapsed() < Duration::from_millis(1200) {
-                return false;
+        if cur > acked || cur_meta > acked_meta {
+            if let Ok(mut last) = self.last_fired.lock() {
+                if last.elapsed() < Duration::from_millis(1200) {
+                    return false;
+                }
+                *last = Instant::now();
             }
-            *last = Instant::now();
+            self.acked_seq.fetch_max(cur, Ordering::AcqRel);
+            self.acked_meta_seq.fetch_max(cur_meta, Ordering::AcqRel);
+            // A fresh FS event supersedes any pending retry timer; if this refresh also fails,
+            // `mark_refresh_failed()` will arm the next retry slot.
+            self.refresh_retry_pending.store(false, Ordering::Release);
+            return true;
         }
-        self.acked_seq.fetch_max(cur, Ordering::AcqRel);
-        self.acked_meta_seq.fetch_max(cur_meta, Ordering::AcqRel);
-        true
+
+        if self.refresh_retry_pending.load(Ordering::Acquire) {
+            let due = self
+                .refresh_retry_after
+                .lock()
+                .ok()
+                .and_then(|d| *d)
+                .is_none_or(|deadline| Instant::now() >= deadline);
+            if due
+                && self
+                    .refresh_retry_pending
+                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                if let Ok(mut last) = self.last_fired.lock() {
+                    *last = Instant::now();
+                }
+                return true;
+            }
+        }
+
+        false
     }
 }
 
@@ -1796,5 +1865,57 @@ mod tests {
             is_git_index_event(&Ok(ev_write), &dir, None, None),
             "Data write on .git/index must trigger reload"
         );
+    }
+
+    #[test]
+    fn watcher_auto_retries_after_refresh_failure_and_resets_on_clear() {
+        let dir = std::env::temp_dir().join(format!("hedgehog_watch_retry_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let watcher = RepoWatcher::watch(&dir).unwrap();
+        watcher.clear();
+
+        // No FS event and no failed refresh -> poll_changed stays false.
+        assert!(!watcher.poll_changed());
+
+        // Exponential backoff progression is bounded cleanly.
+        assert_eq!(refresh_retry_backoff_for_failure(1), Duration::from_millis(1_500));
+        assert_eq!(refresh_retry_backoff_for_failure(2), Duration::from_millis(3_000));
+        assert_eq!(refresh_retry_backoff_for_failure(3), Duration::from_millis(6_000));
+        assert_eq!(
+            refresh_retry_backoff_for_failure(4),
+            Duration::from_millis(12_000)
+        );
+        assert_eq!(
+            refresh_retry_backoff_for_failure(5),
+            Duration::from_millis(15_000)
+        );
+        assert_eq!(
+            refresh_retry_backoff_for_failure(10),
+            Duration::from_millis(15_000)
+        );
+
+        // Failed refresh schedules retry after backoff: before deadline -> false; after deadline -> true!
+        watcher.mark_refresh_failed();
+        assert!(
+            !watcher.poll_changed(),
+            "retry must wait for backoff deadline before firing"
+        );
+        // Arm an already-elapsed retry deadline to verify immediate wakeup deterministically.
+        watcher.schedule_refresh_retry_after(Duration::from_millis(0));
+        assert!(
+            watcher.poll_changed(),
+            "poll_changed must fire automatic retry once backoff deadline elapses"
+        );
+        // Firing once disarms pending flag until either a new failure or FS event arrives.
+        assert!(!watcher.poll_changed());
+
+        // Successful refresh calling `clear_up_to` resets consecutive failure counter and pending retry.
+        watcher.mark_refresh_failed();
+        watcher.clear_up_to(watcher.current_seq());
+        assert_eq!(watcher.refresh_retry_failures.load(Ordering::Acquire), 0);
+        assert!(!watcher.refresh_retry_pending.load(Ordering::Acquire));
+        assert!(!watcher.poll_changed());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

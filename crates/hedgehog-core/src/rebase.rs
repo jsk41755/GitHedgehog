@@ -24,6 +24,7 @@ pub fn plan_interactive_rebase(engine: &GitEngine, onto_ref: &str) -> Result<Vec
         "--topo-order",
         "--no-show-signature",
         "--no-notes",
+        "--encoding=UTF-8",
         "--format=%H%x1f%h%x1f%P%x1f%s",
         "--end-of-options",
         &range,
@@ -216,6 +217,7 @@ pub fn execute_interactive_rebase_for_head(
             "-z",
             "--no-show-signature",
             "--no-notes",
+            "--encoding=UTF-8",
             "--format=%H%x00%b%x00%B",
             "--end-of-options",
             &range,
@@ -282,7 +284,12 @@ pub fn execute_interactive_rebase_for_head(
         .env("HEDGEHOG_EXPECTED_REF", &expected_full_ref)
         .env("HEDGEHOG_EXPECTED_HEAD", expected_head_oid.trim())
         .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
-        .args(["-c", &format!("core.commentChar={safe_comment_char}")]);
+        .args([
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            &format!("core.commentChar={safe_comment_char}"),
+        ]);
     #[cfg(target_os = "windows")]
     cmd.args(["-c", "core.longpaths=true"]);
     cmd.args([
@@ -406,46 +413,83 @@ fn git_path_in_repo(engine: &GitEngine, rel: &str) -> PathBuf {
     engine.git_dir().join(rel)
 }
 
-fn active_rebase_comment_prefix(engine: &GitEngine) -> String {
-    if let Some(ch) = saved_comment_char(engine) {
-        return ch.to_string();
-    }
-    // Check both `core.commentString` (Git 2.45+, takes precedence) and `core.commentChar`
-    // in one single config query.
-    let mut comment_string: Option<String> = None;
-    let mut comment_char: Option<String> = None;
-    if let Ok(raw) = engine.run_git(&[
-        "config",
-        "--null",
-        "--get-regexp",
-        "^core\\.comment(string|char)$",
-    ]) {
-        for record in raw.split('\0').filter(|r| !r.is_empty()) {
-            let Some((key, val)) = record.split_once('\n') else {
-                continue;
-            };
-            let v = val.trim();
-            if v.is_empty() {
-                continue;
-            }
-            match key.to_ascii_lowercase().as_str() {
-                "core.commentstring" => comment_string = Some(v.to_string()),
-                "core.commentchar" => comment_char = Some(v.to_string()),
-                _ => {}
+/// Detects the comment prefix used inside `git-rebase-todo` from Git's own footer lines
+/// (e.g. `<prefix> Rebase <from>..<to> onto <onto>` or `<prefix> Commands:`) so external rebases
+/// launched with one-off `-c core.commentChar=...` or `core.commentChar=auto` are still parsed
+/// accurately.
+fn detect_comment_prefix_from_todo(todo_content: &str) -> Option<String> {
+    for raw_line in todo_content.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim();
+        for marker in [" Rebase ", " Commands:"] {
+            if let Some(idx) = line.find(marker) {
+                let prefix = &line[..idx];
+                if !prefix.is_empty() && prefix.chars().all(|c| !c.is_alphanumeric() && !c.is_whitespace()) {
+                    return Some(prefix.to_string());
+                }
             }
         }
+    }
+    None
+}
+
+fn active_rebase_comment_prefix(engine: &GitEngine, todo_content: &str) -> Result<String> {
+    if let Some(ch) = saved_comment_char(engine) {
+        return Ok(ch.to_string());
+    }
+    // Check both `core.commentString` (Git 2.45+, takes precedence) and `core.commentChar`
+    // in one single config query, failing closed on real config errors.
+    let mut comment_string: Option<String> = None;
+    let mut comment_char: Option<String> = None;
+    let mut cmd = base_command(engine.git_binary());
+    cmd.current_dir(&engine.repo_path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "config",
+            "--null",
+            "--get-regexp",
+            "^core\\.comment(string|char)$",
+        ]);
+    let output = cmd.output()?;
+    match output.status.code() {
+        Some(0) => {
+            let raw = String::from_utf8_lossy(&output.stdout);
+            for record in raw.split('\0').filter(|r| !r.is_empty()) {
+                let Some((key, val)) = record.split_once('\n') else {
+                    continue;
+                };
+                let v = val.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                match key.to_ascii_lowercase().as_str() {
+                    "core.commentstring" => comment_string = Some(v.to_string()),
+                    "core.commentchar" => comment_char = Some(v.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        Some(1) if output.stderr.is_empty() => {}
+        _ => {
+            return Err(HedgehogError::GitCommandFailed {
+                command: "git config --null --get-regexp ^core\\.comment(string|char)$".into(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+    }
+    if let Some(detected) = detect_comment_prefix_from_todo(todo_content) {
+        return Ok(detected);
     }
     if let Some(cs) = comment_string
         && !cs.eq_ignore_ascii_case("auto")
     {
-        return cs;
+        return Ok(cs);
     }
     if let Some(cc) = comment_char
         && !cc.eq_ignore_ascii_case("auto")
     {
-        return cc;
+        return Ok(cc);
     }
-    "#".to_string()
+    Ok("#".to_string())
 }
 
 fn extract_mbox_commit_oid(patch: &str) -> Option<String> {
@@ -476,7 +520,7 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> Result<crate::git_exec::Pe
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let comment_prefix = active_rebase_comment_prefix(engine);
+        let comment_prefix = active_rebase_comment_prefix(engine, &content)?;
         enum RawStep {
             Commit(String),
             Label(String),
@@ -579,18 +623,17 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> Result<crate::git_exec::Pe
         if has_graph_cmd {
             // Seed pre-existing `refs/rewritten/*` labels (and `onto` from `rebase-merge/onto`)
             // in ONE `for-each-ref` call only when `--rebase-merges` instructions exist.
-            if let Ok(refs_raw) = engine.run_git(&[
+            let refs_raw = engine.run_git(&[
                 "for-each-ref",
                 "--format=%(refname:strip=2)%00%(objectname)",
                 "refs/rewritten",
-            ]) {
-                for line in refs_raw.lines() {
-                    if let Some((name, oid)) = line.split_once('\0') {
-                        let name = name.trim();
-                        let oid = oid.trim();
-                        if !name.is_empty() && !oid.is_empty() {
-                            plan.initial_labels.insert(name.to_string(), oid.to_string());
-                        }
+            ])?;
+            for line in refs_raw.lines() {
+                if let Some((name, oid)) = line.split_once('\0') {
+                    let name = name.trim();
+                    let oid = oid.trim();
+                    if !name.is_empty() && !oid.is_empty() {
+                        plan.initial_labels.insert(name.to_string(), oid.to_string());
                     }
                 }
             }
@@ -607,14 +650,17 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> Result<crate::git_exec::Pe
         }
 
         let rev_refs: Vec<&str> = revs_to_resolve.iter().map(String::as_str).collect();
-        let resolved_map = engine.resolve_commit_oids_batch(&rev_refs);
+        let resolved_map = engine.resolve_commit_oids_batch(&rev_refs)?;
 
         for step in raw_steps {
             match step {
                 RawStep::Commit(rev) => {
-                    if let Some(oid) = resolved_map.get(&rev) {
-                        plan.steps.push(RebaseResumeStep::ApplyCommit(oid.clone()));
-                    }
+                    let Some(oid) = resolved_map.get(&rev) else {
+                        return Err(HedgehogError::InvalidOperation(format!(
+                            "Cannot verify rebase safety: failed to resolve pending commit '{rev}' in git-rebase-todo."
+                        )));
+                    };
+                    plan.steps.push(RebaseResumeStep::ApplyCommit(oid.clone()));
                 }
                 RawStep::Label(name) => {
                     plan.steps.push(RebaseResumeStep::Label(name));
@@ -679,7 +725,7 @@ fn collect_pending_rebase_plan(engine: &GitEngine) -> Result<crate::git_exec::Pe
             }
         }
         let oid_refs: Vec<&str> = candidate_oids.iter().map(String::as_str).collect();
-        let verified = engine.resolve_commit_oids_batch(&oid_refs);
+        let verified = engine.resolve_commit_oids_batch(&oid_refs)?;
         for (maybe_oid, patch) in patches {
             if let Some(oid) = maybe_oid.and_then(|o| verified.get(&o).cloned()) {
                 plan.steps.push(RebaseResumeStep::ApplyCommit(oid));
@@ -739,6 +785,10 @@ pub fn unrelated_rebase_dirty_files(engine: &GitEngine) -> Result<Vec<String>> {
     if !is_edit_stop {
         if let Some(ref oid) = stopped_oid {
             if let Ok(raw) = engine.run_git(&[
+                "-c",
+                "diff.ignoreSubmodules=none",
+                "-c",
+                "diff.relative=false",
                 "diff-tree",
                 "--no-commit-id",
                 "-r",
@@ -847,6 +897,172 @@ pub fn unrelated_rebase_dirty_files(engine: &GitEngine) -> Result<Vec<String>> {
     Ok(dirty)
 }
 
+/// Exact fingerprint of a single unrelated dirty file captured when opening a destructive
+/// rebase Skip/Abort confirmation dialog so edits made *after* confirmation opened are never
+/// silently discarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebaseDirtyFileSnapshot {
+    pub path: String,
+    pub worktree_state: Option<String>,
+    pub index_blob: Option<String>,
+}
+
+/// Snapshot of all unrelated uncommitted tracked edits present when the user opened the
+/// rebase Skip/Abort confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RebaseDirtySnapshot {
+    pub files: Vec<RebaseDirtyFileSnapshot>,
+}
+
+impl RebaseDirtySnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        self.files.iter().map(|f| f.path.clone()).collect()
+    }
+}
+
+/// Captures both the list of unrelated dirty tracked files AND their exact live index +
+/// working-tree content fingerprints in at most 2 batched Git calls.
+pub fn unrelated_rebase_dirty_snapshot(engine: &GitEngine) -> Result<RebaseDirtySnapshot> {
+    let dirty = unrelated_rebase_dirty_files(engine)?;
+    if dirty.is_empty() {
+        return Ok(RebaseDirtySnapshot::default());
+    }
+
+    // 1. Capture live index blob OIDs in batched chunks.
+    let mut index_blobs: HashMap<String, String> = HashMap::with_capacity(dirty.len());
+    let mut chunk_start = 0;
+    while chunk_start < dirty.len() {
+        let mut chunk_end = chunk_start;
+        let mut chunk_bytes = 0usize;
+        while chunk_end < dirty.len() {
+            let add_len = dirty[chunk_end].len() + 3;
+            if chunk_end > chunk_start && (chunk_bytes + add_len > 16_000 || chunk_end - chunk_start >= 256) {
+                break;
+            }
+            chunk_bytes += add_len;
+            chunk_end += 1;
+        }
+        let slice = &dirty[chunk_start..chunk_end];
+        let mut args = Vec::with_capacity(6 + slice.len());
+        args.extend(["-c", "core.quotePath=false", "ls-files", "--stage", "-z", "--"]);
+        args.extend(slice.iter().map(String::as_str));
+        let raw = engine.run_git(&args)?;
+        for rec in raw.split('\0').filter(|r| !r.is_empty()) {
+            if let Some((meta, p)) = rec.split_once('\t') {
+                // Keep mode + blob OID so executable-bit changes are captured too.
+                index_blobs.insert(p.to_string(), meta.to_string());
+            }
+        }
+        chunk_start = chunk_end;
+    }
+
+    // 2. Capture live working-tree fingerprints for regular files (via one batched `git hash-object`),
+    //    symlinks (link target bytes), directories, or missing/deleted entries.
+    let mut wt_states: HashMap<String, Option<String>> = HashMap::with_capacity(dirty.len());
+    let mut regular_files: Vec<String> = Vec::new();
+    for p in &dirty {
+        let abs = engine.repo_path.join(p);
+        match std::fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&abs)
+                    .map(|t| t.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                wt_states.insert(p.clone(), Some(format!("symlink:{target}")));
+            }
+            Ok(meta) if meta.is_dir() => {
+                wt_states.insert(p.clone(), Some("dir".to_string()));
+            }
+            Ok(_) => {
+                regular_files.push(p.clone());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                wt_states.insert(p.clone(), None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    if !regular_files.is_empty() {
+        // Use individual `--no-filters -- <path>` only if a path contains a newline; otherwise
+        // batch all regular files in ONE single `git hash-object --no-filters --stdin-paths` call!
+        let has_newline = regular_files.iter().any(|p| p.contains(['\n', '\r']));
+        if has_newline {
+            for p in &regular_files {
+                let oid = engine
+                    .run_git(&["hash-object", "--no-filters", "--", p])?
+                    .trim()
+                    .to_string();
+                wt_states.insert(p.clone(), Some(format!("file:{oid}")));
+            }
+        } else {
+            let mut stdin_buf = String::with_capacity(regular_files.len() * 32);
+            for p in &regular_files {
+                stdin_buf.push_str(p);
+                stdin_buf.push('\n');
+            }
+            let out =
+                engine.run_git_with_stdin(&["hash-object", "--no-filters", "--stdin-paths"], &stdin_buf)?;
+            let oids: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            if oids.len() != regular_files.len() {
+                return Err(HedgehogError::Parse(
+                    "Unexpected output count from git hash-object --stdin-paths".into(),
+                ));
+            }
+            for (p, oid) in regular_files.into_iter().zip(oids) {
+                wt_states.insert(p, Some(format!("file:{oid}")));
+            }
+        }
+    }
+
+    let files = dirty
+        .into_iter()
+        .map(|path| RebaseDirtyFileSnapshot {
+            worktree_state: wt_states.remove(&path).flatten(),
+            index_blob: index_blobs.remove(&path),
+            path,
+        })
+        .collect();
+    Ok(RebaseDirtySnapshot { files })
+}
+
+fn verify_confirmed_rebase_dirty_snapshot(
+    engine: &GitEngine,
+    confirmed: &RebaseDirtySnapshot,
+    action: &str,
+) -> Result<()> {
+    let live = unrelated_rebase_dirty_snapshot(engine)?;
+    if live.is_empty() {
+        return Ok(());
+    }
+    let confirmed_map: HashMap<&str, &RebaseDirtyFileSnapshot> =
+        confirmed.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut changed: Vec<&str> = Vec::new();
+    for entry in &live.files {
+        match confirmed_map.get(entry.path.as_str()) {
+            Some(prev)
+                if prev.worktree_state == entry.worktree_state && prev.index_blob == entry.index_blob => {}
+            _ => changed.push(entry.path.as_str()),
+        }
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<&str> = changed.iter().copied().take(5).collect();
+    let suffix = if changed.len() > 5 {
+        format!(" (+{} more)", changed.len() - 5)
+    } else {
+        String::new()
+    };
+    Err(HedgehogError::InvalidOperation(format!(
+        "Refusing to {action} rebase because uncommitted edits changed after the confirmation dialog opened: {}{suffix}. Review your changes and try again.",
+        shown.join(", ")
+    )))
+}
+
 fn check_no_unrelated_rebase_edits(engine: &GitEngine, action: &str) -> Result<()> {
     let dirty = unrelated_rebase_dirty_files(engine)?;
     if dirty.is_empty() {
@@ -868,6 +1084,9 @@ pub fn rebase_continue(engine: &GitEngine) -> Result<String> {
     let plan = collect_pending_rebase_plan(engine)?;
     engine.check_rebase_resume_ignored_file_conflicts(&plan, false)?;
     let mut cmd = base_command(engine.git_binary());
+    if git_path_in_repo(engine, "rebase-merge/hm/i").is_file() {
+        cmd.args(["-c", "i18n.commitEncoding=UTF-8"]);
+    }
     if let Some(ch) = saved_comment_char(engine) {
         cmd.args(["-c", &format!("core.commentChar={ch}")]);
     }
@@ -882,12 +1101,25 @@ pub fn rebase_skip(engine: &GitEngine) -> Result<String> {
     rebase_skip_discarding_edits(engine)
 }
 
+/// Runs `git rebase --skip` only if the live unrelated dirty tracked files still match the exact
+/// file set and content hashes captured when the confirmation dialog was displayed.
+pub fn rebase_skip_with_confirmed_snapshot(
+    engine: &GitEngine,
+    confirmed: &RebaseDirtySnapshot,
+) -> Result<String> {
+    verify_confirmed_rebase_dirty_snapshot(engine, confirmed, "skip")?;
+    rebase_skip_discarding_edits(engine)
+}
+
 /// Runs `git rebase --skip` after the user explicitly confirmed discarding uncommitted edits,
 /// while still enforcing all untracked/ignored local file and autostash protection guards.
 pub fn rebase_skip_discarding_edits(engine: &GitEngine) -> Result<String> {
     let plan = collect_pending_rebase_plan(engine)?;
     engine.check_rebase_resume_ignored_file_conflicts(&plan, true)?;
     let mut cmd = base_command(engine.git_binary());
+    if git_path_in_repo(engine, "rebase-merge/hm/i").is_file() {
+        cmd.args(["-c", "i18n.commitEncoding=UTF-8"]);
+    }
     if let Some(ch) = saved_comment_char(engine) {
         cmd.args(["-c", &format!("core.commentChar={ch}")]);
     }
@@ -899,6 +1131,16 @@ pub fn rebase_skip_discarding_edits(engine: &GitEngine) -> Result<String> {
 
 pub fn rebase_abort(engine: &GitEngine) -> Result<String> {
     check_no_unrelated_rebase_edits(engine, "abort")?;
+    rebase_abort_discarding_edits(engine)
+}
+
+/// Runs `git rebase --abort` only if the live unrelated dirty tracked files still match the exact
+/// file set and content hashes captured when the confirmation dialog was displayed.
+pub fn rebase_abort_with_confirmed_snapshot(
+    engine: &GitEngine,
+    confirmed: &RebaseDirtySnapshot,
+) -> Result<String> {
+    verify_confirmed_rebase_dirty_snapshot(engine, confirmed, "abort")?;
     rebase_abort_discarding_edits(engine)
 }
 
@@ -1774,6 +2016,152 @@ mod tests {
         // Explicitly confirmed `rebase_abort_discarding_edits` succeeds cleanly.
         rebase_abort_discarding_edits(&engine).unwrap();
         assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn cp949_repo_reword_preserves_korean_subject_and_body() {
+        let engine = repo();
+        engine
+            .run_git(&["config", "i18n.commitEncoding", "cp949"])
+            .unwrap();
+        engine
+            .run_git(&["config", "i18n.logOutputEncoding", "cp949"])
+            .unwrap();
+
+        // Create two commits encoded in CP949 with Korean subjects & bodies.
+        // 한=C7D1 글=B1DB 원=BFF8 본=BABB 일=C0CF 이=C0CC
+        let msg1: Vec<u8> = vec![
+            0xC7, 0xD1, 0xB1, 0xDB, b'1', b'\n', b'\n', 0xBF, 0xF8, 0xBA, 0xBB, b'1', b'\n',
+        ];
+        let msg2: Vec<u8> = vec![
+            0xC7, 0xD1, 0xB1, 0xDB, b'2', b'\n', b'\n', 0xBF, 0xF8, 0xBA, 0xBB, b'2', b'\n',
+        ];
+        std::fs::write(engine.repo_path.join("k1.txt"), "1\n").unwrap();
+        engine.stage_all().unwrap();
+        let m1_path = engine.git_dir().join("m1_cp949.bin");
+        std::fs::write(&m1_path, &msg1).unwrap();
+        engine
+            .run_git(&["commit", "-F", &m1_path.to_string_lossy()])
+            .unwrap();
+
+        std::fs::write(engine.repo_path.join("k2.txt"), "2\n").unwrap();
+        engine.stage_all().unwrap();
+        let m2_path = engine.git_dir().join("m2_cp949.bin");
+        std::fs::write(&m2_path, &msg2).unwrap();
+        engine
+            .run_git(&["commit", "-F", &m2_path.to_string_lossy()])
+            .unwrap();
+
+        let mut items = plan_interactive_rebase(&engine, "HEAD~2").unwrap();
+        assert_eq!(items[0].subject, "한글1");
+        assert_eq!(items[1].subject, "한글2");
+        items[0].action = RebaseAction::Edit;
+        items[1].action = RebaseAction::Reword;
+        items[1].new_message = Some("바뀐 한글 제목2".into());
+
+        execute_interactive_rebase(&engine, "HEAD~2", &items).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+        rebase_continue(&engine).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+
+        let log = engine
+            .run_git(&[
+                "log",
+                "--reverse",
+                "--encoding=UTF-8",
+                "--format=%s%x1f%b",
+                "HEAD~2..HEAD",
+            ])
+            .unwrap();
+        let records: Vec<&str> = log.lines().filter(|s| !s.is_empty()).collect();
+        assert_eq!(records, vec!["한글1\x1f원본1", "바뀐 한글 제목2\x1f원본2"]);
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn rebase_skip_and_abort_refuse_edits_added_after_confirmation_snapshot() {
+        let engine = repo();
+        std::fs::write(engine.repo_path.join("extra1.txt"), "base1\n").unwrap();
+        std::fs::write(engine.repo_path.join("extra2.txt"), "base2\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("add extras", false, false).unwrap();
+
+        std::fs::write(engine.repo_path.join("step1.txt"), "s1\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("step1", false, false).unwrap();
+
+        std::fs::write(engine.repo_path.join("step2.txt"), "s2\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("step2", false, false).unwrap();
+
+        let mut items = plan_interactive_rebase(&engine, "HEAD~2").unwrap();
+        items[0].action = RebaseAction::Edit;
+        execute_interactive_rebase(&engine, "HEAD~2", &items).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+
+        // User edits `extra1.txt` before opening confirmation modal -> snapshot captures `extra1.txt`.
+        std::fs::write(engine.repo_path.join("extra1.txt"), "before-modal\n").unwrap();
+        let confirmed = unrelated_rebase_dirty_snapshot(&engine).unwrap();
+        assert_eq!(confirmed.paths(), vec!["extra1.txt"]);
+
+        // AFTER the confirmation dialog opened, user edits a NEW file `extra2.txt`.
+        std::fs::write(engine.repo_path.join("extra2.txt"), "added-after-modal\n").unwrap();
+        let err_skip = rebase_skip_with_confirmed_snapshot(&engine, &confirmed)
+            .expect_err("skip must refuse newly dirtied file added after modal opened");
+        assert!(err_skip.to_string().contains("extra2.txt"), "got: {err_skip}");
+        let err_abort = rebase_abort_with_confirmed_snapshot(&engine, &confirmed)
+            .expect_err("abort must refuse newly dirtied file added after modal opened");
+        assert!(err_abort.to_string().contains("extra2.txt"), "got: {err_abort}");
+
+        // Restore `extra2.txt`, then further modify `extra1.txt` itself -> STILL refused!
+        std::fs::write(engine.repo_path.join("extra2.txt"), "base2\n").unwrap();
+        std::fs::write(
+            engine.repo_path.join("extra1.txt"),
+            "modified-again-after-modal\n",
+        )
+        .unwrap();
+        let err_changed = rebase_abort_with_confirmed_snapshot(&engine, &confirmed)
+            .expect_err("abort must refuse file whose content changed after modal opened");
+        assert!(
+            err_changed.to_string().contains("extra1.txt"),
+            "got: {err_changed}"
+        );
+
+        // Re-snapshot with the latest state -> confirmed abort now succeeds cleanly.
+        let updated = unrelated_rebase_dirty_snapshot(&engine).unwrap();
+        rebase_abort_with_confirmed_snapshot(&engine, &updated).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Clean);
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn rebase_continue_fails_closed_when_todo_commit_cannot_be_resolved() {
+        let engine = repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "secret.env\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("gitignore", false, false).unwrap();
+
+        let mut items = plan_interactive_rebase(&engine, "HEAD~2").unwrap();
+        items[0].action = RebaseAction::Edit;
+        execute_interactive_rebase(&engine, "HEAD~2", &items).unwrap();
+        assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+
+        // Corrupt a commit hash in `git-rebase-todo` to simulate unresolved object lookup.
+        let todo_path = engine.git_dir().join("rebase-merge").join("git-rebase-todo");
+        let existing = std::fs::read_to_string(&todo_path).unwrap();
+        std::fs::write(
+            &todo_path,
+            format!("pick deadbeefdeadbeefdeadbeefdeadbeefdeadbeef broken\n{existing}"),
+        )
+        .unwrap();
+
+        let err = rebase_continue(&engine)
+            .expect_err("rebase_continue must fail closed when a pending todo commit cannot resolve");
+        assert!(err.to_string().contains("failed to resolve"), "got: {err}");
+        assert_eq!(engine.detect_repo_state(), RepoState::Rebasing);
+
+        rebase_abort(&engine).unwrap();
         let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
 }

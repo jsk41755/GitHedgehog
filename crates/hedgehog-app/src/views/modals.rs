@@ -514,7 +514,8 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         "지금 GitHedgehog를 종료하면 저장하지 않은 파일 편집 내용과 충돌 해결 초안이 모두 사라집니다.",
                     ),
                 ),
-                DestructiveAction::RebaseSkip { dirty_files } => {
+                DestructiveAction::RebaseSkip { snapshot } => {
+                    let dirty_files = snapshot.paths();
                     let target = if dirty_files.is_empty() {
                         l.t("git rebase --skip", "git rebase --skip").into()
                     } else {
@@ -543,7 +544,8 @@ pub fn render_modal_overlay(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogAp
                         warning,
                     )
                 }
-                DestructiveAction::RebaseAbort { dirty_files } => {
+                DestructiveAction::RebaseAbort { snapshot } => {
+                    let dirty_files = snapshot.paths();
                     let target = if dirty_files.is_empty() {
                         l.t("git rebase --abort", "git rebase --abort").into()
                     } else {

@@ -140,6 +140,15 @@ pub fn render_merge_editor(app: &GitHedgehogApp, cx: &mut Context<GitHedgehogApp
                                 })),
                         )
                         .child(
+                            Button::new("merge-reload-disk")
+                                .secondary()
+                                .xsmall()
+                                .label(l.t("Reload", "다시 불러오기"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reload_active_conflict_from_disk(cx);
+                                })),
+                        )
+                        .child(
                             Button::new("merge-save-resolved")
                                 .primary()
                                 .xsmall()

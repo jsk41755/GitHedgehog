@@ -3655,4 +3655,401 @@ mod integration_tests {
         let _ = std::fs::remove_dir_all(&wt_path);
         let _ = std::fs::remove_dir_all(&engine.repo_path);
     }
+
+    #[test]
+    fn discard_deleted_child_file_refuses_when_parent_path_is_a_file() {
+        let engine = file_test_repo();
+        std::fs::create_dir_all(engine.repo_path.join("dir/nested")).unwrap();
+        std::fs::write(engine.repo_path.join("dir/sub.txt"), "tracked-sub\n").unwrap();
+        std::fs::write(engine.repo_path.join("dir/nested/leaf.txt"), "tracked-leaf\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("add nested files", false, false).unwrap();
+
+        // Delete the entire `dir/` tree and create a brand-new untracked file at `dir`.
+        std::fs::remove_dir_all(engine.repo_path.join("dir")).unwrap();
+        std::fs::write(engine.repo_path.join("dir"), "PRECIOUS_NEW_FILE\n").unwrap();
+
+        // Restoring deleted `dir/sub.txt` or `dir/nested/leaf.txt` MUST fail without unlinking `dir`.
+        let err1 = engine
+            .discard_file("dir/sub.txt", false)
+            .expect_err("discard_file must refuse to unlink parent file `dir`");
+        assert!(err1.to_string().contains("dir"), "got: {err1}");
+        let err2 = engine
+            .discard_file("dir/nested/leaf.txt", false)
+            .expect_err("discard_file must refuse to unlink ancestor file `dir`");
+        assert!(err2.to_string().contains("dir"), "got: {err2}");
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("dir")).unwrap(),
+            "PRECIOUS_NEW_FILE\n"
+        );
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn stash_drop_top_rolls_back_reflog_if_refs_stash_update_fails() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join("f.txt"), "base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        for i in 1..=3 {
+            std::fs::write(engine.repo_path.join("f.txt"), format!("s{i}\n")).unwrap();
+            engine.stash_push(Some(&format!("stash-{i}")), false).unwrap();
+        }
+        let before_list: Vec<String> = engine
+            .list_stashes()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.oid)
+            .collect();
+        assert_eq!(before_list.len(), 3);
+        let before_ref = engine
+            .run_git(&["rev-parse", "--verify", "refs/stash"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(before_ref, before_list[0]);
+
+        // Simulate a failure while renaming `refs/stash.lock` -> `refs/stash` on top drop.
+        let failing_engine = engine.clone().with_failing_stash_ref_rename_for_test();
+        let err = failing_engine
+            .stash_drop_checked(0, &before_list[0])
+            .expect_err("drop must report error when refs/stash rename fails");
+        assert!(
+            err.to_string().contains("simulated") || err.to_string().contains("denied"),
+            "got: {err}"
+        );
+
+        // Both `logs/refs/stash` (`git stash list`) AND `refs/stash` MUST remain 100% consistent!
+        let after_list: Vec<String> = engine
+            .list_stashes()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.oid)
+            .collect();
+        let after_ref = engine
+            .run_git(&["rev-parse", "--verify", "refs/stash"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(
+            after_list, before_list,
+            "failed top stash drop must roll back logs/refs/stash"
+        );
+        assert_eq!(
+            after_ref, before_ref,
+            "refs/stash must still match stash@{{0}} after failed drop"
+        );
+        assert!(
+            !engine.git_common_dir().join("refs").join("stash.lock").exists(),
+            "refs/stash.lock must be cleaned up on failure"
+        );
+        assert!(
+            !engine
+                .git_common_dir()
+                .join("logs")
+                .join("refs")
+                .join("stash.lock")
+                .exists(),
+            "logs/refs/stash.lock must be cleaned up on failure"
+        );
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn cp949_repo_amend_preserves_korean_subject_and_body() {
+        let engine = file_test_repo();
+        engine
+            .run_git(&["config", "i18n.commitEncoding", "cp949"])
+            .unwrap();
+        engine
+            .run_git(&["config", "i18n.logOutputEncoding", "cp949"])
+            .unwrap();
+
+        std::fs::write(engine.repo_path.join("a.txt"), "v1\n").unwrap();
+        engine.stage_all().unwrap();
+        // Raw CP949 bytes for "한글 제목\n\n한글 본문\n"
+        // 한=C7D1, 글=B1DB, ' '=20, 제=C1A6, 목=B8F1, 본=BABB, 문=B9AE
+        let cp949_msg: Vec<u8> = vec![
+            0xC7, 0xD1, 0xB1, 0xDB, b' ', 0xC1, 0xA6, 0xB8, 0xF1, b'\n', b'\n', 0xC7, 0xD1, 0xB1, 0xDB, b' ',
+            0xBA, 0xBB, 0xB9, 0xAE, b'\n',
+        ];
+        let msg_path = engine.repo_path.join(".git").join("cp949_msg.bin");
+        std::fs::write(&msg_path, &cp949_msg).unwrap();
+        let msg_path_str = msg_path.to_string_lossy().into_owned();
+        engine.run_git(&["commit", "-F", &msg_path_str]).unwrap();
+        let _ = std::fs::remove_file(&msg_path);
+
+        // Reading via `head_commit_message()` and `load_commit_graph_with_refs()` must decode cleanly.
+        let (subj, body) = engine.head_commit_message().unwrap().unwrap();
+        assert_eq!(subj, "한글 제목");
+        assert_eq!(body, "한글 본문");
+        let graph = engine.load_commit_graph_with_refs(10, 0, None, None).unwrap();
+        assert_eq!(graph[0].subject, "한글 제목");
+        assert_eq!(graph[0].body, "한글 본문");
+
+        // Amending with UTF-8 Korean in a CP949 repo must store a valid, uncorrupted commit.
+        std::fs::write(engine.repo_path.join("a.txt"), "v2\n").unwrap();
+        engine.stage_all().unwrap();
+        engine
+            .commit("수정된 한글 제목\n\n수정된 한글 본문", true, false)
+            .unwrap();
+
+        let (amended_subj, amended_body) = engine.head_commit_message().unwrap().unwrap();
+        assert_eq!(amended_subj, "수정된 한글 제목");
+        assert_eq!(amended_body, "수정된 한글 본문");
+        let raw_utf8 = engine
+            .run_git(&["log", "-1", "--encoding=UTF-8", "--format=%s%x1f%b", "HEAD"])
+            .unwrap();
+        assert_eq!(raw_utf8.trim(), "수정된 한글 제목\x1f수정된 한글 본문");
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn discard_hunk_refuses_when_file_externally_edited_and_never_shifts_to_another_block() {
+        let engine = file_test_repo();
+        let base = [
+            "top1", "top2", "top3", "c1", "c2", "c3", "target", "d1", "d2", "d3", "mid1", "mid2", "mid3",
+            "c1", "c2", "c3", "target", "d1", "d2", "d3", "bot1",
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(engine.repo_path.join("dup.txt"), &base).unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        // Edit block 1 (`target` -> `edited`) and capture FileDiff (as UI would).
+        let edit1 = [
+            "top1", "top2", "top3", "c1", "c2", "c3", "edited", "d1", "d2", "d3", "mid1", "mid2", "mid3",
+            "c1", "c2", "c3", "target", "d1", "d2", "d3", "bot1",
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(engine.repo_path.join("dup.txt"), &edit1).unwrap();
+        let stale_diff = engine.file_diff("dup.txt", false, false).unwrap();
+        assert_eq!(stale_diff.hunks.len(), 1);
+
+        // External editor changes block 1 to `external_keep` AND changes block 2 to `edited`
+        // (same 3 lines of context before/after so raw `git apply -R` would shift and wipe block 2!).
+        let external_edit = [
+            "top1",
+            "top2",
+            "top3",
+            "c1",
+            "c2",
+            "c3",
+            "external_keep",
+            "d1",
+            "d2",
+            "d3",
+            "mid1",
+            "mid2",
+            "mid3",
+            "c1",
+            "c2",
+            "c3",
+            "edited",
+            "d1",
+            "d2",
+            "d3",
+            "bot1",
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(engine.repo_path.join("dup.txt"), &external_edit).unwrap();
+
+        let err = engine
+            .discard_hunk(&stale_diff, 0)
+            .expect_err("discard_hunk must refuse stale diff after external edit");
+        assert!(err.to_string().contains("changed on disk"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("dup.txt")).unwrap(),
+            external_edit,
+            "external edits in both blocks must remain completely untouched"
+        );
+
+        // Fresh diff discards cleanly at the exact hunk location.
+        let fresh_diff = engine.file_diff("dup.txt", false, false).unwrap();
+        assert_eq!(fresh_diff.hunks.len(), 2);
+        engine.discard_hunk(&fresh_diff, 1).unwrap();
+        let after = std::fs::read_to_string(engine.repo_path.join("dup.txt")).unwrap();
+        assert!(after.contains("external_keep"));
+        assert!(!after.contains("edited"));
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn stage_all_batches_15_dir_replaced_tracked_files_preserving_separate_conflict() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "*.ign\n").unwrap();
+        std::fs::write(engine.repo_path.join("conflict.txt"), "base\n").unwrap();
+        for i in 0..15 {
+            std::fs::write(engine.repo_path.join(format!("item_{i:02}")), format!("v{i}\n")).unwrap();
+        }
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        engine.create_branch("other", None, true).unwrap();
+        std::fs::write(engine.repo_path.join("conflict.txt"), "other\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("other edit", false, false).unwrap();
+
+        engine.checkout("main").unwrap();
+        std::fs::write(engine.repo_path.join("conflict.txt"), "main\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("main edit", false, false).unwrap();
+
+        let _ = engine.run_git(&["merge", "other"]);
+        assert_eq!(engine.conflicted_paths().unwrap(), vec!["conflict.txt"]);
+
+        // Replace all 15 tracked regular files with directories containing ignored children,
+        // plus one normal untracked file.
+        for i in 0..15 {
+            let name = format!("item_{i:02}");
+            std::fs::remove_file(engine.repo_path.join(&name)).unwrap();
+            std::fs::create_dir(engine.repo_path.join(&name)).unwrap();
+            std::fs::write(
+                engine.repo_path.join(&name).join("child.ign"),
+                format!("ignored-child-{i}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(engine.repo_path.join("extra.txt"), "extra\n").unwrap();
+
+        engine.stage_all().unwrap();
+
+        // Separate unmerged conflict MUST remain conflicted!
+        assert_eq!(engine.conflicted_paths().unwrap(), vec!["conflict.txt"]);
+        let status = engine.working_tree_status().unwrap();
+        // All 15 deleted files are staged as Deleted, ignored children stay unstaged, and `extra.txt` is Added.
+        for i in 0..15 {
+            let name = format!("item_{i:02}");
+            assert!(
+                status
+                    .staged
+                    .iter()
+                    .any(|f| f.path == name && f.kind == FileChangeKind::Deleted),
+                "expected {name} deletion to be staged"
+            );
+            assert!(
+                !status
+                    .staged
+                    .iter()
+                    .any(|f| f.path == format!("{name}/child.ign")),
+                "ignored child inside {name}/ must NOT be staged"
+            );
+        }
+        assert!(
+            status
+                .staged
+                .iter()
+                .any(|f| f.path == "extra.txt" && f.kind == FileChangeKind::Added)
+        );
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn rebase_guard_blocks_ignored_file_under_utf16_log_output_encoding_and_rebase_merges_config() {
+        let engine = file_test_repo();
+        std::fs::write(engine.repo_path.join(".gitignore"), "secret.env\n").unwrap();
+        std::fs::write(engine.repo_path.join("base.txt"), "base\n").unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("base", false, false).unwrap();
+
+        // Commit 1 adds secret.env; Commit 2 removes secret.env.
+        std::fs::write(engine.repo_path.join("secret.env"), "from-c1\n").unwrap();
+        engine.run_git(&["add", "-f", "secret.env"]).unwrap();
+        engine.commit("c1 add secret", false, false).unwrap();
+        std::fs::remove_file(engine.repo_path.join("secret.env")).unwrap();
+        engine.stage_all().unwrap();
+        engine.commit("c2 remove secret", false, false).unwrap();
+
+        // Hostile user config: UTF-16 log output + log.showRoot=false + diff.ignoreSubmodules=all.
+        engine
+            .run_git(&["config", "i18n.logOutputEncoding", "utf-16"])
+            .unwrap();
+        engine.run_git(&["config", "log.showRoot", "false"]).unwrap();
+        engine
+            .run_git(&["config", "diff.ignoreSubmodules", "all"])
+            .unwrap();
+
+        // Create ignored local `secret.env` on disk.
+        std::fs::write(engine.repo_path.join("secret.env"), "LOCAL_SECRET\n").unwrap();
+
+        // Interactive rebase squash must STILL block overwriting `secret.env`!
+        let mut items = rebase::plan_interactive_rebase(&engine, "HEAD~2").unwrap();
+        items[1].action = RebaseAction::Squash;
+        let err = rebase::execute_interactive_rebase(&engine, "HEAD~2", &items)
+            .expect_err("UTF-16 logOutputEncoding must never bypass rebase ignored-file guard");
+        assert!(err.to_string().contains("secret.env"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(engine.repo_path.join("secret.env")).unwrap(),
+            "LOCAL_SECRET\n"
+        );
+        let _ = std::fs::remove_dir_all(&engine.repo_path);
+    }
+
+    #[test]
+    fn pull_rebase_with_rebase_merges_config_blocks_ignored_file_overwrite() {
+        let remote_dir =
+            std::env::temp_dir().join(format!("hedgehog_pull_rbm_remote_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        let remote_engine = GitEngine::init_repo(&remote_dir, "main").unwrap();
+        for (k, v) in [
+            ("user.name", "Hedgehog CI"),
+            ("user.email", "ci@git-hedgehog.app"),
+            ("commit.gpgSign", "false"),
+        ] {
+            remote_engine.run_git(&["config", k, v]).unwrap();
+        }
+        std::fs::write(remote_engine.repo_path.join(".gitignore"), "secret.env\n").unwrap();
+        std::fs::write(remote_engine.repo_path.join("base.txt"), "base\n").unwrap();
+        remote_engine.stage_all().unwrap();
+        remote_engine.commit("base", false, false).unwrap();
+
+        // Clone locally so `main` tracks `origin/main`.
+        let local_dir =
+            std::env::temp_dir().join(format!("hedgehog_pull_rbm_local_{}", uuid::Uuid::new_v4()));
+        let local = GitEngine::clone_repo(&remote_dir.to_string_lossy(), &local_dir).unwrap();
+        for (k, v) in [
+            ("user.name", "Hedgehog CI"),
+            ("user.email", "ci@git-hedgehog.app"),
+            ("commit.gpgSign", "false"),
+            ("rebase.rebaseMerges", "true"),
+            ("rebase.backend", "apply"),
+        ] {
+            local.run_git(&["config", k, v]).unwrap();
+        }
+
+        // Advance remote with a new commit so pull rebase replays local commits.
+        std::fs::write(remote_engine.repo_path.join("remote.txt"), "remote\n").unwrap();
+        remote_engine.stage_all().unwrap();
+        remote_engine.commit("remote advance", false, false).unwrap();
+
+        // Local has a side branch adding `secret.env`, merged into `main`, then `secret.env` deleted.
+        local.create_branch("side", None, true).unwrap();
+        std::fs::write(local.repo_path.join("secret.env"), "from-side\n").unwrap();
+        local.run_git(&["add", "-f", "secret.env"]).unwrap();
+        local.commit("side add secret", false, false).unwrap();
+        local.checkout("main").unwrap();
+        local
+            .run_git(&["merge", "--no-ff", "-m", "merge side", "side"])
+            .unwrap();
+        std::fs::remove_file(local.repo_path.join("secret.env")).unwrap();
+        local.stage_all().unwrap();
+        local.commit("drop secret", false, false).unwrap();
+
+        // Put ignored `secret.env` on disk and run `pull(PullMode::Rebase)`.
+        std::fs::write(local.repo_path.join("secret.env"), "LOCAL_SECRET\n").unwrap();
+        let err = local
+            .pull(PullMode::Rebase)
+            .expect_err("pull(PullMode::Rebase) must block overwriting ignored secret.env");
+        assert!(err.to_string().contains("secret.env"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(local.repo_path.join("secret.env")).unwrap(),
+            "LOCAL_SECRET\n"
+        );
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&remote_dir);
+    }
 }
